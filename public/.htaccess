@@ -1,32 +1,12 @@
 # ============================================================================
-# Hostinger public_html Configuration — SiAbsen RFID (React + Vite SPA)
+# Hostinger public_html / dist Configuration — SiAbsen RFID (React + Vite SPA)
 # Gabungan: SPA Routing + Kompresi Gzip/Brotli + Browser Caching + Keamanan
 # ============================================================================
 
-Options -Indexes
-
-# 1. Blokir akses langsung ke file sensitif (.env, .git, .htaccess, dll.)
-<FilesMatch "(^\.|package\.json|schema\.sql|tsconfig\.json)">
-  <IfModule mod_authz_core.c>
-    Require all denied
-  </IfModule>
-  <IfModule !mod_authz_core.c>
-    Order allow,deny
-    Deny from all
-  </IfModule>
-</FilesMatch>
-
-# 2. SPA Routing (React Router / URL internal tidak 404 saat refresh)
+# 1. SPA Routing (React Router / URL internal tidak 404 saat refresh)
 <IfModule mod_rewrite.c>
   RewriteEngine On
   RewriteBase /
-
-  # Paksa HTTPS di produksi Hostinger
-  RewriteCond %{HTTPS} !=on
-  RewriteCond %{HTTP:X-Forwarded-Proto} !https
-  RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
-
-  # Jangan rewrite file atau direktori asli (JS, CSS, gambar, font)
   RewriteRule ^index\.html$ - [L]
   RewriteCond %{REQUEST_FILENAME} !-f
   RewriteCond %{REQUEST_FILENAME} !-d

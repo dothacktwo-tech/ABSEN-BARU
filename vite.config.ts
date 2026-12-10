@@ -6,6 +6,7 @@ import { defineConfig } from 'vite';
 
 export default defineConfig(() => {
   return {
+    base: '/',
     plugins: [
       react(),
       tailwindcss(),
@@ -41,23 +42,28 @@ export default defineConfig(() => {
       rollupOptions: {
         output: {
           manualChunks(id) {
+            // Keep Vite's tiny preload-helper in its own lightweight chunk so heavy lazy chunks are never eagerly preloaded
+            if (id.includes('vite/preload-helper')) {
+              return 'preload-helper';
+            }
             if (!id.includes('node_modules')) return undefined;
-            if (id.includes('react-dom') || id.includes('/react/')) {
+            if (
+              id.includes('node_modules/react-dom/') ||
+              id.includes('node_modules/react/') ||
+              id.includes('node_modules/scheduler/')
+            ) {
               return 'react-vendor';
             }
-            if (id.includes('@supabase/')) {
+            if (id.includes('node_modules/@supabase/')) {
               return 'supabase-vendor';
             }
-            if (id.includes('jspdf') || id.includes('html2canvas') || id.includes('canvg')) {
-              return 'pdf-vendor';
-            }
-            if (id.includes('lucide-react')) {
+            if (id.includes('node_modules/lucide-react/')) {
               return 'icons-vendor';
             }
-            if (id.includes('scrypt-js')) {
+            if (id.includes('node_modules/scrypt-js/')) {
               return 'crypto-vendor';
             }
-            return 'vendor';
+            return undefined;
           },
         },
       },

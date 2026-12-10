@@ -1,18 +1,86 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, Menu, Monitor, Printer } from 'lucide-react';
 import { LoginView } from './components/LoginView';
-import { Sidebar } from './components/Sidebar';
 import { apiFetch, setAuthToken } from './lib/api';
+import { DEFAULT_MENU_ITEMS } from './lib/defaultMenu';
 import {
   clearStudentDashboardCache,
   clearStudentSessionProfile,
   saveStudentSessionProfile,
 } from './lib/studentCache';
-import { DEFAULT_MENU_ITEMS } from './lib/supabaseService';
-import { supabaseConfigError } from './supabaseClient';
 import type { AuthUser, MenuItemConfig } from './types';
 
-// Code splitting: load heavy views on demand so initial page load stays ultra-light on Hostinger
+const SCHOOL_META_CACHE_KEY = 'siabsen_school_meta_v1';
+const DEFAULT_SCHOOL_NAME = 'SMAN 1 Lumbung';
+const DEFAULT_SCHOOL_ADDRESS =
+  'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258';
+const DEFAULT_CREATED_BY = 'Tim IT Sekolah';
+
+interface CachedSchoolMeta {
+  schoolName: string;
+  schoolAddress: string;
+  createdBy: string;
+}
+
+function readCachedSchoolMeta(): CachedSchoolMeta {
+  try {
+    if (typeof window === 'undefined') {
+      return {
+        schoolName: DEFAULT_SCHOOL_NAME,
+        schoolAddress: DEFAULT_SCHOOL_ADDRESS,
+        createdBy: DEFAULT_CREATED_BY,
+      };
+    }
+    const raw = window.localStorage.getItem(SCHOOL_META_CACHE_KEY);
+    if (!raw) {
+      return {
+        schoolName: DEFAULT_SCHOOL_NAME,
+        schoolAddress: DEFAULT_SCHOOL_ADDRESS,
+        createdBy: DEFAULT_CREATED_BY,
+      };
+    }
+    const parsed = JSON.parse(raw) as Partial<CachedSchoolMeta>;
+    return {
+      schoolName: parsed.schoolName?.trim() || DEFAULT_SCHOOL_NAME,
+      schoolAddress: parsed.schoolAddress?.trim() || DEFAULT_SCHOOL_ADDRESS,
+      createdBy: parsed.createdBy?.trim() || DEFAULT_CREATED_BY,
+    };
+  } catch {
+    return {
+      schoolName: DEFAULT_SCHOOL_NAME,
+      schoolAddress: DEFAULT_SCHOOL_ADDRESS,
+      createdBy: DEFAULT_CREATED_BY,
+    };
+  }
+}
+
+function saveCachedSchoolMeta(meta: CachedSchoolMeta): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(SCHOOL_META_CACHE_KEY, JSON.stringify(meta));
+    }
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+function getInitialSupabaseConfigError(): string | null {
+  const url = import.meta.env.VITE_SUPABASE_URL?.trim();
+  const key = (
+    import.meta.env.VITE_SUPABASE_ANON_KEY ||
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    ''
+  ).trim();
+  if (!url || !key) {
+    return 'Konfigurasi Supabase belum lengkap. Pastikan VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY sudah diisi sebelum build.';
+  }
+  return null;
+}
+
+// Code splitting: load workspace views & Sidebar on demand so initial page load stays ultra-light
+const Sidebar = lazy(() =>
+  import('./components/Sidebar').then((m) => ({ default: m.Sidebar }))
+);
 const AnalyticsView = lazy(() =>
   import('./components/AnalyticsView').then((m) => ({ default: m.AnalyticsView }))
 );
@@ -65,13 +133,11 @@ function ViewLoadingFallback() {
 }
 
 export default function App() {
-  const [booting, setBooting] = useState(true);
-  const [bootError, setBootError] = useState<string | null>(supabaseConfigError);
-  const [schoolName, setSchoolName] = useState('SMAN 1 Lumbung');
-  const [schoolAddress, setSchoolAddress] = useState(
-    'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258'
-  );
-  const [createdBy, setCreatedBy] = useState('Tim IT Sekolah');
+  const [initialMeta] = useState<CachedSchoolMeta>(() => readCachedSchoolMeta());
+  const [bootError, setBootError] = useState<string | null>(() => getInitialSupabaseConfigError());
+  const [schoolName, setSchoolName] = useState(initialMeta.schoolName);
+  const [schoolAddress, setSchoolAddress] = useState(initialMeta.schoolAddress);
+  const [createdBy, setCreatedBy] = useState(initialMeta.createdBy);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [kioskActive, setKioskActive] = useState(false);
   const [menuItems, setMenuItems] = useState<MenuItemConfig[]>(DEFAULT_MENU_ITEMS);
@@ -93,14 +159,26 @@ export default function App() {
         createdBy?: string;
         supabaseError?: string | null;
       }>('/api/auth/status');
-      setSchoolName(status.schoolName || 'SMAN 1 Lumbung');
+      const nextSchoolName = status.schoolName || DEFAULT_SCHOOL_NAME;
+      const currentMeta = readCachedSchoolMeta();
+      const nextSchoolAddress =
+        typeof status.schoolAddress === 'string' ? status.schoolAddress : currentMeta.schoolAddress;
+      const nextCreatedBy =
+        typeof status.createdBy === 'string' ? status.createdBy : currentMeta.createdBy;
+
+      setSchoolName(nextSchoolName);
       if (typeof status.schoolAddress === 'string') {
         setSchoolAddress(status.schoolAddress);
       }
       if (typeof status.createdBy === 'string') {
         setCreatedBy(status.createdBy);
       }
-      setBootError(status.supabaseError || supabaseConfigError || null);
+      saveCachedSchoolMeta({
+        schoolName: nextSchoolName,
+        schoolAddress: nextSchoolAddress,
+        createdBy: nextCreatedBy,
+      });
+      setBootError(status.supabaseError || getInitialSupabaseConfigError() || null);
     } catch (err) {
       console.error('Failed to check auth status:', err);
       setBootError(
@@ -108,13 +186,25 @@ export default function App() {
           ? err.message
           : 'Gagal terhubung ke database Supabase. Periksa koneksi internet dan konfigurasi environment.'
       );
-    } finally {
-      setBooting(false);
     }
   }, []);
 
+  // Refresh school metadata & warm Supabase chunk AFTER first paint so LoginView renders instantaneously
   useEffect(() => {
-    void fetchAuthStatus();
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const idleId = win.requestIdleCallback(() => {
+        void fetchAuthStatus();
+      }, { timeout: 600 });
+      return () => win.cancelIdleCallback?.(idleId);
+    }
+    const timer = window.setTimeout(() => {
+      void fetchAuthStatus();
+    }, 150);
+    return () => window.clearTimeout(timer);
   }, [fetchAuthStatus]);
 
   const loadWorkspaceMeta = useCallback(async () => {
@@ -124,6 +214,11 @@ export default function App() {
         apiFetch<{ school_name: string; school_address?: string; created_by?: string }>('/api/settings'),
       ]);
       setMenuItems(menuRes.items);
+      const nextSchoolName = settingsRes.school_name || schoolName;
+      const nextSchoolAddress =
+        typeof settingsRes.school_address === 'string' ? settingsRes.school_address : schoolAddress;
+      const nextCreatedBy =
+        typeof settingsRes.created_by === 'string' ? settingsRes.created_by : createdBy;
       if (settingsRes.school_name) {
         setSchoolName(settingsRes.school_name);
       }
@@ -133,10 +228,15 @@ export default function App() {
       if (typeof settingsRes.created_by === 'string') {
         setCreatedBy(settingsRes.created_by);
       }
+      saveCachedSchoolMeta({
+        schoolName: nextSchoolName,
+        schoolAddress: nextSchoolAddress,
+        createdBy: nextCreatedBy,
+      });
     } catch (err) {
       console.error('Failed to load workspace metadata:', err);
     }
-  }, []);
+  }, [createdBy, schoolAddress, schoolName]);
 
   function handleAuthenticated(authenticatedUser: AuthUser) {
     setUser(authenticatedUser);
@@ -158,14 +258,6 @@ export default function App() {
     setKioskActive(false);
     setActivePage('dashboard');
     void fetchAuthStatus();
-  }
-
-  if (booting) {
-    return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center">
-        <div className="text-xs font-medium text-slate-500">Memuat aplikasi SiAbsen RFID...</div>
-      </div>
-    );
   }
 
   // Always require login first — Kiosk mode is never publicly exposed before login
@@ -216,16 +308,18 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50/90 flex text-slate-900 overflow-x-clip">
-      <Sidebar
-        schoolName={schoolName}
-        user={user}
-        menuItems={menuItems}
-        activePage={activePage}
-        onSelectPage={setActivePage}
-        onLogout={handleLogout}
-        mobileOpen={mobileMenuOpen}
-        onCloseMobile={() => setMobileMenuOpen(false)}
-      />
+      <Suspense fallback={<div className="hidden lg:block w-[256px] shrink-0 bg-white border-r border-slate-200/90" />}>
+        <Sidebar
+          schoolName={schoolName}
+          user={user}
+          menuItems={menuItems}
+          activePage={activePage}
+          onSelectPage={setActivePage}
+          onLogout={handleLogout}
+          mobileOpen={mobileMenuOpen}
+          onCloseMobile={() => setMobileMenuOpen(false)}
+        />
+      </Suspense>
 
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Workspace Header */}

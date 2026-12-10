@@ -90,8 +90,13 @@ const CAMPAIGN_SLIDES: CampaignSlide[] = [
 
 export function StudentCampaignSlider() {
   const [activeIndex, setActiveIndex] = useState(0);
+  const [loadedIndices, setLoadedIndices] = useState<Record<number, boolean>>({ 0: true });
   const [paused, setPaused] = useState(false);
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setLoadedIndices((prev) => (prev[activeIndex] ? prev : { ...prev, [activeIndex]: true }));
+  }, [activeIndex]);
 
   useEffect(() => {
     if (paused) return;
@@ -127,10 +132,10 @@ export function StudentCampaignSlider() {
       onBlur={() => setPaused(false)}
       className={`relative overflow-hidden rounded-3xl border ${current.borderClass} ${current.fallbackBg} shadow-xs min-h-[210px] sm:min-h-[232px] flex items-stretch transition-colors duration-300`}
     >
-      {/* Background slides crossfade smoothly using opacity (compositor-only) */}
+      {/* Background slides mount on demand and crossfade smoothly using opacity */}
       {CAMPAIGN_SLIDES.map((slide, idx) => {
         const isCurrent = idx === activeIndex;
-        if (failedImages[slide.id]) return null;
+        if (failedImages[slide.id] || (!isCurrent && !loadedIndices[idx])) return null;
         return (
           <img
             key={slide.id}

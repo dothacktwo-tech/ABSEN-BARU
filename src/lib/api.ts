@@ -1,13 +1,16 @@
 import type { ClassOption } from '../types';
 import { clearStudentDashboardCache } from './studentCache';
-import {
-  buildAttendanceCsvDirect,
-  buildStudentReportCsvDirect,
-  buildStudentsTemplateCsvDirect,
-  dispatchSupabaseApi,
-  invalidateReferenceCaches,
-  setCurrentSessionUser,
-} from './supabaseService';
+
+type SupabaseServiceModule = typeof import('./supabaseService');
+
+let supabaseServicePromise: Promise<SupabaseServiceModule> | null = null;
+
+function loadSupabaseService(): Promise<SupabaseServiceModule> {
+  if (!supabaseServicePromise) {
+    supabaseServicePromise = import('./supabaseService');
+  }
+  return supabaseServicePromise;
+}
 
 // In-memory auth token store (never persisted in localStorage/sessionStorage)
 let inMemoryToken: string | null = null;
@@ -18,8 +21,12 @@ let cachedClassOptions: { data: ClassOption[]; expiresAt: number } | null = null
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
   if (!token) {
-    setCurrentSessionUser(null);
-    invalidateReferenceCaches();
+    if (supabaseServicePromise) {
+      void supabaseServicePromise.then((svc) => {
+        svc.setCurrentSessionUser(null);
+        svc.invalidateReferenceCaches();
+      });
+    }
     cachedClassOptions = null;
     clearStudentDashboardCache();
   }
@@ -46,7 +53,8 @@ export async function fetchClassOptions(force = false): Promise<ClassOption[]> {
 }
 
 export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
-  return dispatchSupabaseApi<T>(url, options);
+  const svc = await loadSupabaseService();
+  return svc.dispatchSupabaseApi<T>(url, options);
 }
 
 export type ConditionalFetchResult<T> =
@@ -57,7 +65,8 @@ export async function apiFetchConditional<T>(
   url: string,
   _etag?: string
 ): Promise<ConditionalFetchResult<T>> {
-  const data = await dispatchSupabaseApi<T>(url, { method: 'GET' });
+  const svc = await loadSupabaseService();
+  const data = await svc.dispatchSupabaseApi<T>(url, { method: 'GET' });
   return {
     notModified: false,
     etag: String(Date.now()),
@@ -78,7 +87,8 @@ function triggerCsvDownload(csvText: string, filename: string): void {
 }
 
 export async function downloadCsvExport(params: URLSearchParams): Promise<void> {
-  const csv = await buildAttendanceCsvDirect(params);
+  const svc = await loadSupabaseService();
+  const csv = await svc.buildAttendanceCsvDirect(params);
   const start = params.get('startDate') || 'rekap';
   const end = params.get('endDate') || 'absensi';
   const prefix = params.get('mode') === 'summary' ? 'rekap-total-siswa' : 'rekap-absensi';
@@ -86,12 +96,14 @@ export async function downloadCsvExport(params: URLSearchParams): Promise<void> 
 }
 
 export async function downloadStudentsTemplate(): Promise<void> {
-  const csv = buildStudentsTemplateCsvDirect();
+  const svc = await loadSupabaseService();
+  const csv = svc.buildStudentsTemplateCsvDirect();
   triggerCsvDownload(csv, 'template-upload-siswa.csv');
 }
 
 export async function downloadStudentReportCsv(params: URLSearchParams): Promise<void> {
-  const csv = await buildStudentReportCsvDirect(params);
+  const svc = await loadSupabaseService();
+  const csv = await svc.buildStudentReportCsvDirect(params);
   const includeCredentials = params.get('includeCredentials') !== '0';
   const today = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Jakarta',
