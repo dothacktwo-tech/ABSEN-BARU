@@ -66,7 +66,7 @@ interface SupabaseStatusResponse {
     projectUrl: string;
     projectRef: string;
     keyPrefix: string;
-    keyFormat: 'publishable' | 'anon' | 'missing';
+    keyFormat: 'service_role' | 'publishable' | 'anon' | 'missing';
   };
   reachable: boolean;
   allTablesReady: boolean;
@@ -731,8 +731,18 @@ export function SupabaseSettingsView() {
                 {status?.config.keyPrefix || 'Tidak tersedia'}
               </span>
               {status?.config.keyFormat !== 'missing' && (
-                <span className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[11px] font-semibold text-sky-700">
-                  {status?.config.keyFormat === 'publishable' ? 'Publishable Key' : 'Anon Key'}
+                <span
+                  className={`rounded border px-1.5 py-0.5 text-[11px] font-semibold ${
+                    status?.config.keyFormat === 'service_role'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                      : 'border-sky-200 bg-sky-50 text-sky-700'
+                  }`}
+                >
+                  {status?.config.keyFormat === 'service_role'
+                    ? 'Service Role Key (Aman · Server-Only)'
+                    : status?.config.keyFormat === 'publishable'
+                      ? 'Publishable Key'
+                      : 'Anon Key'}
                 </span>
               )}
             </div>

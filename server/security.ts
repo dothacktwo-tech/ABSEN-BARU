@@ -73,17 +73,146 @@ export function createRateLimitMiddleware(options: {
   };
 }
 
-export function securityHeadersMiddleware(_req: Request, res: Response, next: NextFunction): void {
+function parseAllowedOrigins(): Set<string> {
+  const raw = process.env.ALLOWED_ORIGINS || '';
+  const origins = new Set<string>();
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim().replace(/\/+$/, '');
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        origins.add(parsed.origin.toLowerCase());
+      }
+    } catch {
+      // ignore malformed origin entries
+    }
+  }
+  return origins;
+}
+
+const ALLOWED_ORIGINS = parseAllowedOrigins();
+
+export function isTrustedRequestOrigin(originHeader: string | undefined, hostHeader: string | undefined): boolean {
+  if (!originHeader) return true;
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+    return false;
+  }
+  const normalizedOrigin = parsedOrigin.origin.toLowerCase();
+  if (ALLOWED_ORIGINS.has(normalizedOrigin)) {
+    return true;
+  }
+  const normalizedHost = (hostHeader || '').trim().toLowerCase();
+  if (normalizedHost && parsedOrigin.host.toLowerCase() === normalizedHost) {
+    return true;
+  }
+  return false;
+}
+
+export function sensitivePathBlockerMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const reqPath = (req.path || '/').toLowerCase();
+  const isBlocked =
+    reqPath.startsWith('/.env') ||
+    reqPath.startsWith('/.git') ||
+    reqPath.startsWith('/.aistudio') ||
+    reqPath.startsWith('/data/') ||
+    reqPath === '/data' ||
+    reqPath.startsWith('/server/') ||
+    reqPath === '/server' ||
+    reqPath === '/server.ts' ||
+    reqPath === '/schema.sql' ||
+    reqPath === '/schema.production-rls.sql' ||
+    reqPath === '/package.json' ||
+    reqPath === '/package-lock.json' ||
+    reqPath === '/bun.lock' ||
+    reqPath.endsWith('.db') ||
+    reqPath.endsWith('.db-wal') ||
+    reqPath.endsWith('.db-shm') ||
+    reqPath.endsWith('.sqlite');
+
+  if (isBlocked) {
+    res.status(404).end();
+    return;
+  }
+  next();
+}
+
+export function corsAndOriginGuardMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const forwardedHost =
+    typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : req.headers.host;
+
+  if (origin) {
+    if (!isTrustedRequestOrigin(origin, forwardedHost)) {
+      res.status(403).json({ error: 'Origin permintaan tidak diizinkan.' });
+      return;
+    }
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, If-None-Match');
+    res.setHeader('Access-Control-Max-Age', '600');
+  }
+
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
+  next();
+}
+
+export function securityHeadersMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const isProduction = process.env.NODE_ENV === 'production';
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const isHttps = req.secure || forwardedProto === 'https';
+
   // Prevent MIME-type sniffing
   res.setHeader('X-Content-Type-Options', 'nosniff');
   // Restrict referrer leakage to external origins
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   // Restrict unused sensitive browser hardware APIs
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
-  // Prevent cross-origin window handle leakage while remaining compatible with preview iframes
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+  // Disable DNS prefetch leakage
   res.setHeader('X-DNS-Prefetch-Control', 'off');
+  // Enforce HTTPS via HSTS when served over TLS in production (Hostinger SSL)
+  if (isProduction && isHttps) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  // Apply Content Security Policy in production to mitigate XSS & unauthorized exfiltration
+  if (isProduction) {
+    res.setHeader(
+      'Content-Security-Policy',
+      [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' https://fonts.gstatic.com data:",
+        "img-src 'self' data: blob:",
+        "connect-src 'self' https://*.supabase.co wss://*.supabase.co ws: wss:",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "form-action 'self'",
+      ].join('; ')
+    );
+  }
   next();
 }
+
+export const apiGlobalLimiter = createRateLimitMiddleware({
+  namespace: 'api-global',
+  maxAttempts: 300,
+  windowMs: 60 * 1000,
+  message: 'Terlalu banyak permintaan API dari alamat IP Anda.',
+});
 
 export function computePasswordVersion(passwordHash: string | null | undefined): string {
   const material = passwordHash && passwordHash.length > 0 ? passwordHash : 'default-nisn';

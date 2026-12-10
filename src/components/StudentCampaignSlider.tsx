@@ -136,6 +136,8 @@ export function StudentCampaignSlider() {
             key={slide.id}
             src={slide.image}
             alt={slide.alt}
+            loading={idx === 0 ? 'eager' : 'lazy'}
+            decoding="async"
             referrerPolicy="no-referrer"
             onError={() =>
               setFailedImages((prev) => ({

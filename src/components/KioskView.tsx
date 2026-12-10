@@ -20,14 +20,19 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { apiFetch, getAuthToken, setAuthToken } from '../lib/api';
+import { apiFetch } from '../lib/api';
 import {
   initKioskVoice,
   playKioskTone,
   stopKioskVoice,
   triggerKioskAudioFeedback,
 } from '../lib/kioskVoice';
-import { useDebounce } from '../lib/useDebounce';
+import {
+  processRfidTapDirect,
+  subscribeAttendanceRealtime,
+  subscribeLiveTaps,
+} from '../lib/supabaseService';
+import { useSearchDebounce } from '../lib/useDebounce';
 import type {
   AuthUser,
   ClassOption,
@@ -185,7 +190,7 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
   const [absentLimit, setAbsentLimit] = useState(10);
   const [absentClassFilter, setAbsentClassFilter] = useState('');
   const [absentSearch, setAbsentSearch] = useState('');
-  const debouncedAbsentSearch = useDebounce(absentSearch, 300);
+  const debouncedAbsentSearch = useSearchDebounce(absentSearch, 450, 3);
   const [absentLoading, setAbsentLoading] = useState(true);
   const [copiedGroupKey, setCopiedGroupKey] = useState<string | null>(null);
   const [isStandby, setIsStandby] = useState(false);
@@ -239,28 +244,7 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
     };
   }, [scheduleStandby]);
 
-  // Keep Kiosk session alive indefinitely without forced logout or expiration
-  useEffect(() => {
-    let active = true;
-    async function keepKioskAlive() {
-      try {
-        const res = await apiFetch<{ token: string }>('/api/auth/refresh', { method: 'POST' });
-        if (active && res.token) {
-          setAuthToken(res.token);
-        }
-      } catch {
-        // Ignore transient network errors so Kiosk remains active on screen
-      }
-    }
-    void keepKioskAlive();
-    const refreshInterval = window.setInterval(() => {
-      void keepKioskAlive();
-    }, 10 * 60 * 1000);
-    return () => {
-      active = false;
-      window.clearInterval(refreshInterval);
-    };
-  }, []);
+  // Static Supabase mode keeps session active in memory without unnecessary polling intervals
 
   useEffect(() => {
     initKioskVoice();
@@ -345,25 +329,7 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
 
     try {
       lastLocalTapRef.current = { uid: cleaned, at: Date.now() };
-      const token = getAuthToken();
-      const res = await fetch('/api/rfid/kiosk-tap', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({ rfid_uid: cleaned }),
-      });
-      const json = (await res.json()) as {
-        status: string;
-        action?: string;
-        message: string;
-        student_name?: string;
-        class_name?: string;
-        time?: string;
-        attendance_status?: string;
-        late_detail?: string | null;
-      };
+      const json = await processRfidTapDirect(cleaned, { simulated: false });
 
       setLastFeedback({ ...json, rfid_uid: cleaned });
 
@@ -374,13 +340,16 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
       clearFeedbackTimerRef.current = window.setTimeout(() => {
         setLastFeedback(null);
       }, 9000);
-    } catch {
-      setLastFeedback({ status: 'error', message: 'Koneksi ke server absensi terputus.' });
+    } catch (err) {
+      setLastFeedback({
+        status: 'error',
+        message: err instanceof Error ? err.message : 'Koneksi ke database absensi terputus.',
+      });
       if (soundEnabledRef.current) playKioskTone('error');
     } finally {
       submittingRef.current = false;
     }
-  }, []);
+  }, [scheduleStandby]);
 
   // Silent background HID listener so USB RFID readers work directly without any visible input box
   // Automatically ignores keystrokes while operator is typing inside the search/filter input
@@ -419,114 +388,54 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
   }, [submitTap]);
 
-  // Smart WebSocket: keep max 15 latest taps while keeping connection & token alive 24/7
+  // Realtime Supabase subscription + local tap emitter (zero polling & zero WebSocket 404 on static hosting)
   useEffect(() => {
-    if (!getAuthToken()) return;
+    setWsConnected(true);
+    let realtimeTimer: number | undefined;
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    let socket: WebSocket | null = null;
-    let reconnectTimer: number | undefined;
-    let pingTimer: number | undefined;
-    let closedByCleanup = false;
+    const unsubTap = subscribeLiveTaps((tap) => {
+      scheduleStandby(true);
+      setStatusData((prev) => {
+        if (!prev) return prev;
+        const deduped = [tap, ...prev.recentTaps.filter((item) => item.id !== tap.id)].slice(0, 15);
+        const isNewCheckIn = tap.action === 'check_in' && tap.status === 'success';
+        const nextCheckedIn = isNewCheckIn
+          ? Math.min(prev.summary.totalStudents, prev.summary.checkedInCount + 1)
+          : prev.summary.checkedInCount;
+        const nextBelumAbsen = isNewCheckIn
+          ? Math.max(0, prev.summary.belumAbsen - 1)
+          : prev.summary.belumAbsen;
+        return {
+          ...prev,
+          recentTaps: deduped,
+          summary: {
+            ...prev.summary,
+            checkedInCount: nextCheckedIn,
+            belumAbsen: nextBelumAbsen,
+          },
+        };
+      });
 
-    function connect() {
-      const latestToken = getAuthToken();
-      if (!latestToken) return;
-      const wsUrl = `${protocol}//${window.location.host}/ws?mode=kiosk&token=${encodeURIComponent(latestToken)}`;
-      socket = new WebSocket(wsUrl);
-      socket.onopen = () => {
-        setWsConnected(true);
-        if (pingTimer) window.clearInterval(pingTimer);
-        pingTimer = window.setInterval(() => {
-          if (socket && socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ type: 'ping' }));
-          }
-        }, 25_000);
-      };
-      socket.onclose = () => {
-        setWsConnected(false);
-        if (pingTimer) window.clearInterval(pingTimer);
-        if (!closedByCleanup) {
-          reconnectTimer = window.setTimeout(connect, 4000);
-        }
-      };
-      socket.onmessage = (event) => {
-        try {
-          const parsed = JSON.parse(event.data) as { type: string; payload?: TapEvent };
-          if (parsed.type === 'rfid:tap' && parsed.payload) {
-            scheduleStandby(true);
-            const tap = parsed.payload;
-            setStatusData((prev) => {
-              if (!prev) return prev;
-              const deduped = [tap, ...prev.recentTaps.filter((item) => item.id !== tap.id)].slice(0, 15);
-              const isNewCheckIn = tap.action === 'check_in' && tap.status === 'success';
-              const nextCheckedIn = isNewCheckIn
-                ? Math.min(prev.summary.totalStudents, prev.summary.checkedInCount + 1)
-                : prev.summary.checkedInCount;
-              const nextBelumAbsen = isNewCheckIn
-                ? Math.max(0, prev.summary.belumAbsen - 1)
-                : prev.summary.belumAbsen;
-              return {
-                ...prev,
-                recentTaps: deduped,
-                summary: {
-                  ...prev.summary,
-                  checkedInCount: nextCheckedIn,
-                  belumAbsen: nextBelumAbsen,
-                },
-              };
-            });
+      if (tap.action === 'check_in' && tap.status === 'success' && tap.student_id) {
+        // Optimistically remove tapped student from absent list without re-fetching all students
+        setAbsentStudents((prev) => prev.filter((s) => s.id !== tap.student_id));
+      }
+    });
 
-            if (tap.action === 'check_in' && tap.status === 'success') {
-              void loadAbsentStudents();
-            }
+    const unsubRealtime = subscribeAttendanceRealtime(() => {
+      if (document.hidden) return;
+      if (realtimeTimer) window.clearTimeout(realtimeTimer);
+      realtimeTimer = window.setTimeout(() => {
+        void loadKioskStatus();
+        void loadAbsentStudents();
+      }, 800);
+    });
 
-            // Also announce voice feedback when taps arrive from external hardware RFID readers (ESP32/NodeMCU)
-            const recentLocal = lastLocalTapRef.current;
-            const isDuplicateOfLocal =
-              Boolean(recentLocal) &&
-              Boolean(tap.rfid_uid) &&
-              recentLocal!.uid === tap.rfid_uid?.toUpperCase() &&
-              Date.now() - recentLocal!.at < 2500;
-
-            if (!isDuplicateOfLocal) {
-              setLastFeedback({
-                status: tap.status,
-                message: tap.message,
-                student_name: tap.student_name,
-                class_name: tap.class_name,
-                time: tap.tap_time,
-                attendance_status: tap.attendance_status,
-                rfid_uid: tap.rfid_uid,
-                late_detail: tap.late_detail ?? null,
-              });
-              if (clearFeedbackTimerRef.current) {
-                window.clearTimeout(clearFeedbackTimerRef.current);
-              }
-              clearFeedbackTimerRef.current = window.setTimeout(() => {
-                setLastFeedback(null);
-              }, 9000);
-
-              if (soundEnabledRef.current) {
-                triggerKioskAudioFeedback(tap);
-              }
-            }
-          } else if (parsed.type === 'attendance:updated' && !document.hidden) {
-            void loadKioskStatus();
-            void loadAbsentStudents();
-          }
-        } catch {
-          // ignore malformed messages
-        }
-      };
-    }
-
-    connect();
     return () => {
-      closedByCleanup = true;
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      if (pingTimer) window.clearInterval(pingTimer);
-      socket?.close();
+      setWsConnected(false);
+      if (realtimeTimer) window.clearTimeout(realtimeTimer);
+      unsubTap();
+      unsubRealtime();
     };
   }, [loadKioskStatus, loadAbsentStudents, scheduleStandby]);
 

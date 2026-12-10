@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -6,12 +7,19 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { WebSocketServer } from 'ws';
 import { verifySessionToken } from './server/auth.ts';
 import {
+  closeDatabaseSafely,
   findAndDeactivateExpiredPasswordStudents,
   runMigrationsAndSeed,
 } from './server/db.ts';
 import { apiRouter } from './server/routes/api.ts';
 import { rfidRouter } from './server/routes/rfid.ts';
-import { securityHeadersMiddleware } from './server/security.ts';
+import {
+  apiGlobalLimiter,
+  corsAndOriginGuardMiddleware,
+  isTrustedRequestOrigin,
+  securityHeadersMiddleware,
+  sensitivePathBlockerMiddleware,
+} from './server/security.ts';
 import {
   pushPendingLocalChangesToSupabase,
   syncFromSupabaseToLocal,
@@ -45,6 +53,34 @@ function gzipApiMiddleware(req: Request, res: Response, next: NextFunction): voi
   next();
 }
 
+function resolveTrustProxySetting(): number | boolean {
+  const raw = process.env.TRUST_PROXY?.trim();
+  if (!raw) return 1;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  const num = Number(raw);
+  return Number.isInteger(num) && num >= 0 && num <= 5 ? num : 1;
+}
+
+function mountStaticProductionFrontend(app: express.Express, distDir: string): void {
+  app.use(
+    express.static(distDir, {
+      dotfiles: 'deny',
+      maxAge: '7d',
+      etag: true,
+      setHeaders(res, filePath) {
+        if (path.basename(filePath) === 'index.html') {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    })
+  );
+  app.get('*', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
+
 async function startServer(): Promise<void> {
   runMigrationsAndSeed();
 
@@ -52,19 +88,33 @@ async function startServer(): Promise<void> {
     syncFromSupabaseToLocal({ force: true }),
     new Promise((resolve) => setTimeout(resolve, 6000)),
   ]).catch((err) => {
-    console.error('Initial Supabase hydration warning:', err);
+    console.error('Initial Supabase hydration warning:', err instanceof Error ? err.message : 'sync error');
   });
 
   const app = express();
-  const port = Number(process.env.PORT || 3000);
-  const isProduction = process.env.NODE_ENV === 'production';
+  const rawPort = process.env.PORT?.trim() || '3000';
+  const isNumericPort = /^\d+$/.test(rawPort);
+  const port: number | string = isNumericPort ? Number(rawPort) : rawPort;
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const hasDistBuild = fs.existsSync(path.join(distDir, 'index.html'));
+  const isDevLifecycle =
+    process.env.npm_lifecycle_event === 'dev' || process.env.NODE_ENV === 'development';
+  const isProduction =
+    process.env.NODE_ENV === 'production' || (!isDevLifecycle && hasDistBuild);
+
+  if (isProduction && process.env.NODE_ENV !== 'production') {
+    process.env.NODE_ENV = 'production';
+  }
 
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  app.set('trust proxy', resolveTrustProxySetting());
+  app.use(sensitivePathBlockerMiddleware);
   app.use(securityHeadersMiddleware);
   app.use(express.json({ limit: '1mb' }));
 
-  // Compress API responses over 1KB to minimize server bandwidth
+  // Protect API endpoints with strict origin/CORS guard, global rate limiting, and gzip compression
+  app.use('/api', corsAndOriginGuardMiddleware);
+  app.use('/api', apiGlobalLimiter);
   app.use('/api', gzipApiMiddleware);
 
   // Mount API routes
@@ -76,14 +126,20 @@ async function startServer(): Promise<void> {
 
   const server = http.createServer(app);
 
-  // Handle WebSocket upgrades strictly on /ws so other paths never trigger spurious WS handshakes
-  const wss = new WebSocketServer({ noServer: true });
+  // Handle WebSocket upgrades strictly on /ws with Origin verification to prevent CSWSH
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
   registerWebSocketServer(wss);
 
   server.on('upgrade', (req, socket, head) => {
     try {
       const reqUrl = new URL(req.url || '/', 'http://localhost');
-      if (reqUrl.pathname === '/ws') {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      const host =
+        typeof req.headers['x-forwarded-host'] === 'string'
+          ? req.headers['x-forwarded-host'].split(',')[0].trim()
+          : req.headers.host;
+
+      if (reqUrl.pathname === '/ws' && isTrustedRequestOrigin(origin, host)) {
         wss.handleUpgrade(req, socket, head, (ws) => {
           wss.emit('connection', ws, req);
         });
@@ -158,12 +214,13 @@ async function startServer(): Promise<void> {
   });
 
   if (!isProduction) {
-    // Serve a lightweight no-WebSocket /@vite/client stub because HMR is disabled in this environment.
-    // This preserves Vite CSS style injection while preventing @vite/client WebSocket errors on port 24678.
-    app.get('/@vite/client', (_req, res) => {
-      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.send(`
+    try {
+      // Serve a lightweight no-WebSocket /@vite/client stub because HMR is disabled in this environment.
+      // This preserves Vite CSS style injection while preventing @vite/client WebSocket errors on port 24678.
+      app.get('/@vite/client', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(`
 const sheetsMap = new Map();
 export function updateStyle(id, content) {
   let style = sheetsMap.get(id);
@@ -199,37 +256,51 @@ export function createHotContext() {
 }
 export class ErrorOverlay {}
 `);
-    });
+      });
 
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: false,
-        ws: false,
-        watch: null,
-      },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(
-      express.static(distDir, {
-        maxAge: '7d',
-        etag: true,
-        setHeaders(res, filePath) {
-          if (path.basename(filePath) === 'index.html') {
-            res.setHeader('Cache-Control', 'no-cache');
-          }
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: false,
+          watch: null,
         },
-      })
-    );
-    app.get('*', (_req, res) => {
-      res.setHeader('Cache-Control', 'no-cache');
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } catch (viteErr) {
+      if (hasDistBuild) {
+        mountStaticProductionFrontend(app, distDir);
+      } else {
+        throw viteErr;
+      }
+    }
+  } else {
+    mountStaticProductionFrontend(app, distDir);
   }
+
+  // Centralized error handler: prevent stack trace & internal detail leaks in production
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    const isJsonSyntaxError =
+      err instanceof SyntaxError && 'status' in err && Number((err as { status?: number }).status) === 400;
+    if (isJsonSyntaxError) {
+      res.status(400).json({ error: 'Format data JSON permintaan tidak valid.' });
+      return;
+    }
+    const statusCode =
+      typeof err === 'object' && err !== null && 'status' in err
+        ? Number((err as { status?: number }).status)
+        : 500;
+    const safeStatus = statusCode >= 400 && statusCode < 600 ? statusCode : 500;
+    if (safeStatus >= 500) {
+      console.error('[Server Error]', err instanceof Error ? err.message : 'Unexpected server error');
+    }
+    res.status(safeStatus).json({
+      error: safeStatus === 413 ? 'Ukuran data permintaan melebihi batas maksimum.' : 'Terjadi kesalahan pada server.',
+    });
+  });
 
   const sweepExpiredPasswords = () => {
     try {
@@ -238,7 +309,7 @@ export class ErrorOverlay {}
         void syncStudentToSupabase(id);
       }
     } catch (err) {
-      console.error('Password expiry sweep error:', err);
+      console.error('Password expiry sweep error:', err instanceof Error ? err.message : 'sweep error');
     }
   };
   sweepExpiredPasswords();
@@ -252,14 +323,54 @@ export class ErrorOverlay {}
   }, 60_000);
   supabaseBgSyncTimer.unref();
 
-  server.listen(port, '0.0.0.0', () => {
+  const onListening = () => {
+    const addr = typeof port === 'number' ? `http://0.0.0.0:${port}` : String(port);
     console.log(
-      `SiAbsen RFID server listening on http://0.0.0.0:${port} (${isProduction ? 'production' : 'development'})`
+      `SiAbsen RFID server listening on ${addr} (${isProduction ? 'production' : 'development'})`
     );
-  });
+  };
+
+  if (typeof port === 'number') {
+    server.listen(port, '0.0.0.0', onListening);
+  } else {
+    server.listen(port, onListening);
+  }
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Server] Menerima sinyal ${signal}, menutup koneksi & database dengan aman...`);
+    clearInterval(expiryTimer);
+    clearInterval(supabaseBgSyncTimer);
+    wss.clients.forEach((client) => {
+      try {
+        client.close(1001, 'Server restarting');
+      } catch {
+        // ignore
+      }
+    });
+    server.close(() => {
+      closeDatabaseSafely();
+      process.exit(0);
+    });
+    const forceTimer = setTimeout(() => {
+      closeDatabaseSafely();
+      process.exit(0);
+    }, 5000);
+    forceTimer.unref();
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
+process.on('unhandledRejection', (reason) => {
+  console.error('[UnhandledRejection]', reason instanceof Error ? reason.message : 'Unexpected async error');
+});
+
 startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  console.error('Failed to start server:', err instanceof Error ? err.message : err);
+  closeDatabaseSafely();
   process.exit(1);
 });

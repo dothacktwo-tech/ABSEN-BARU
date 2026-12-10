@@ -1,15 +1,25 @@
 import type { ClassOption } from '../types';
 import { clearStudentDashboardCache } from './studentCache';
+import {
+  buildAttendanceCsvDirect,
+  buildStudentReportCsvDirect,
+  buildStudentsTemplateCsvDirect,
+  dispatchSupabaseApi,
+  invalidateReferenceCaches,
+  setCurrentSessionUser,
+} from './supabaseService';
 
 // In-memory auth token store (never persisted in localStorage/sessionStorage)
 let inMemoryToken: string | null = null;
 
-// Short-lived in-memory cache for lightweight class dropdown options to avoid redundant DB queries
+// Short-lived in-memory cache for lightweight class dropdown options to avoid redundant Supabase queries
 let cachedClassOptions: { data: ClassOption[]; expiresAt: number } | null = null;
 
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
   if (!token) {
+    setCurrentSessionUser(null);
+    invalidateReferenceCaches();
     cachedClassOptions = null;
     clearStudentDashboardCache();
   }
@@ -36,44 +46,7 @@ export async function fetchClassOptions(force = false): Promise<ClassOption[]> {
 }
 
 export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
-  const headers = new Headers(options.headers);
-  if (inMemoryToken) {
-    headers.set('Authorization', `Bearer ${inMemoryToken}`);
-  }
-  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-
-  const response = await fetch(url, {
-    ...options,
-    headers,
-  });
-
-  if (response.status === 204) {
-    return undefined as T;
-  }
-
-  const contentType = response.headers.get('content-type') || '';
-  if (!contentType.includes('application/json')) {
-    if (!response.ok) {
-      throw new Error(`Permintaan gagal (${response.status})`);
-    }
-    return (await response.text()) as unknown as T;
-  }
-
-  const data = (await response.json()) as Record<string, unknown>;
-  if (!response.ok) {
-    const errMsg =
-      (typeof data.error === 'string' && data.error) ||
-      (typeof data.message === 'string' && data.message) ||
-      `Permintaan gagal (${response.status})`;
-    const error = new Error(errMsg) as Error & { status?: number; payload?: unknown };
-    error.status = response.status;
-    error.payload = data;
-    throw error;
-  }
-
-  return data as T;
+  return dispatchSupabaseApi<T>(url, options);
 }
 
 export type ConditionalFetchResult<T> =
@@ -82,102 +55,43 @@ export type ConditionalFetchResult<T> =
 
 export async function apiFetchConditional<T>(
   url: string,
-  etag?: string
+  _etag?: string
 ): Promise<ConditionalFetchResult<T>> {
-  const headers = new Headers();
-  if (inMemoryToken) {
-    headers.set('Authorization', `Bearer ${inMemoryToken}`);
-  }
-  if (etag) {
-    headers.set('If-None-Match', etag);
-  }
+  const data = await dispatchSupabaseApi<T>(url, { method: 'GET' });
+  return {
+    notModified: false,
+    etag: String(Date.now()),
+    data,
+  };
+}
 
-  const response = await fetch(url, { headers });
-  const responseEtag = response.headers.get('etag') || etag || '';
-
-  if (response.status === 304) {
-    return { notModified: true, etag: responseEtag };
-  }
-
-  const contentType = response.headers.get('content-type') || '';
-  if (!contentType.includes('application/json')) {
-    if (!response.ok) {
-      throw new Error(`Permintaan gagal (${response.status})`);
-    }
-    return { notModified: false, etag: responseEtag, data: (await response.text()) as unknown as T };
-  }
-
-  const data = (await response.json()) as Record<string, unknown>;
-  if (!response.ok) {
-    const errMsg =
-      (typeof data.error === 'string' && data.error) ||
-      (typeof data.message === 'string' && data.message) ||
-      `Permintaan gagal (${response.status})`;
-    const error = new Error(errMsg) as Error & { status?: number; payload?: unknown };
-    error.status = response.status;
-    error.payload = data;
-    throw error;
-  }
-
-  return { notModified: false, etag: responseEtag, data: data as T };
+function triggerCsvDownload(csvText: string, filename: string): void {
+  const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(objectUrl);
 }
 
 export async function downloadCsvExport(params: URLSearchParams): Promise<void> {
-  const headers = new Headers();
-  if (inMemoryToken) {
-    headers.set('Authorization', `Bearer ${inMemoryToken}`);
-  }
-  const res = await fetch(`/api/attendance/export?${params.toString()}`, { headers });
-  if (!res.ok) {
-    throw new Error('Gagal mengunduh laporan CSV.');
-  }
-  const blob = await res.blob();
-  const objectUrl = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = objectUrl;
+  const csv = await buildAttendanceCsvDirect(params);
   const start = params.get('startDate') || 'rekap';
   const end = params.get('endDate') || 'absensi';
   const prefix = params.get('mode') === 'summary' ? 'rekap-total-siswa' : 'rekap-absensi';
-  link.download = `${prefix}-${start}-sd-${end}.csv`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(objectUrl);
+  triggerCsvDownload(csv, `${prefix}-${start}-sd-${end}.csv`);
 }
 
 export async function downloadStudentsTemplate(): Promise<void> {
-  const headers = new Headers();
-  if (inMemoryToken) {
-    headers.set('Authorization', `Bearer ${inMemoryToken}`);
-  }
-  const res = await fetch('/api/students/template', { headers });
-  if (!res.ok) {
-    throw new Error('Gagal mengunduh template upload siswa.');
-  }
-  const blob = await res.blob();
-  const objectUrl = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = objectUrl;
-  link.download = 'template-upload-siswa.csv';
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(objectUrl);
+  const csv = buildStudentsTemplateCsvDirect();
+  triggerCsvDownload(csv, 'template-upload-siswa.csv');
 }
 
 export async function downloadStudentReportCsv(params: URLSearchParams): Promise<void> {
-  const headers = new Headers();
-  if (inMemoryToken) {
-    headers.set('Authorization', `Bearer ${inMemoryToken}`);
-  }
-  const res = await fetch(`/api/reports/students/export?${params.toString()}`, { headers });
-  if (!res.ok) {
-    throw new Error('Gagal mengunduh laporan data siswa (CSV).');
-  }
-  const blob = await res.blob();
-  const objectUrl = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = objectUrl;
+  const csv = await buildStudentReportCsvDirect(params);
   const includeCredentials = params.get('includeCredentials') !== '0';
   const today = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Jakarta',
@@ -185,10 +99,5 @@ export async function downloadStudentReportCsv(params: URLSearchParams): Promise
     month: '2-digit',
     day: '2-digit',
   }).format(new Date());
-  link.download = `laporan-data-siswa-${includeCredentials ? 'dan-akun-' : ''}${today}.csv`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(objectUrl);
+  triggerCsvDownload(csv, `laporan-data-siswa-${includeCredentials ? 'dan-akun-' : ''}${today}.csv`);
 }
-

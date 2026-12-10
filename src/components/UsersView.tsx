@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Pencil, Plus, Search, Trash2, UserCog, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
-import { useDebounce } from '../lib/useDebounce';
+import { useSearchDebounce } from '../lib/useDebounce';
 import type { AuthUser, PaginationMeta, UserItem, UserRole } from '../types';
 import { ConfirmModal } from './ConfirmModal';
 import { Pagination } from './Pagination';
@@ -22,7 +22,7 @@ export function UsersView({ currentUser }: UsersViewProps) {
   const [page, setPage] = useState(1);
   const [limit, setLimit] = useState(10);
   const [search, setSearch] = useState('');
-  const debouncedSearch = useDebounce(search, 300);
+  const debouncedSearch = useSearchDebounce(search, 450, 3);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
@@ -97,20 +97,26 @@ export function UsersView({ currentUser }: UsersViewProps) {
     setFeedback('');
     try {
       if (editingUser) {
-        await apiFetch(`/api/users/${editingUser.id}`, {
+        const updated = await apiFetch<UserItem>(`/api/users/${editingUser.id}`, {
           method: 'PUT',
           body: JSON.stringify({ name: name.trim(), email: email.trim(), phone: phone.trim(), role, password }),
         });
+        setUsers((prev) => prev.map((u) => (u.id === editingUser.id ? updated : u)));
         setFeedback(`Akun ${name.trim()} berhasil diperbarui.`);
       } else {
-        await apiFetch('/api/users', {
+        const created = await apiFetch<UserItem>('/api/users', {
           method: 'POST',
           body: JSON.stringify({ name: name.trim(), email: email.trim(), phone: phone.trim(), role, password }),
         });
+        setUsers((prev) => [created, ...prev].slice(0, limit));
+        setPagination((prev) => ({
+          ...prev,
+          total: prev.total + 1,
+          totalPages: Math.max(1, Math.ceil((prev.total + 1) / prev.limit)),
+        }));
         setFeedback(`Akun ${name.trim()} berhasil ditambahkan.`);
       }
       setModalOpen(false);
-      await loadUsers();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan user.');
     } finally {
@@ -124,9 +130,17 @@ export function UsersView({ currentUser }: UsersViewProps) {
     setError('');
     try {
       await apiFetch(`/api/users/${deleteTarget.id}`, { method: 'DELETE' });
+      setUsers((prev) => prev.filter((u) => u.id !== deleteTarget.id));
+      setPagination((prev) => {
+        const nextTotal = Math.max(0, prev.total - 1);
+        return {
+          ...prev,
+          total: nextTotal,
+          totalPages: Math.max(1, Math.ceil(nextTotal / prev.limit)),
+        };
+      });
       setFeedback(`Akun ${deleteTarget.name} telah dihapus.`);
       setDeleteTarget(null);
-      await loadUsers();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menghapus user.');
     } finally {

@@ -15,32 +15,45 @@ function readTrimmedServerEnv(keys: string[]): string {
 }
 
 const supabaseUrl = readTrimmedServerEnv([
-  'VITE_SUPABASE_URL',
   'SUPABASE_URL',
+  'VITE_SUPABASE_URL',
   'NEXT_PUBLIC_SUPABASE_URL',
 ]);
 
-const supabaseKey = readTrimmedServerEnv([
-  'VITE_SUPABASE_PUBLISHABLE_KEY',
-  'VITE_SUPABASE_ANON_KEY',
+const serviceRoleKey = readTrimmedServerEnv([
+  'SUPABASE_SERVICE_ROLE_KEY',
+  'SUPABASE_SECRET_KEY',
+]);
+
+const fallbackPublicKey = readTrimmedServerEnv([
   'SUPABASE_PUBLISHABLE_KEY',
   'SUPABASE_ANON_KEY',
+  'VITE_SUPABASE_PUBLISHABLE_KEY',
+  'VITE_SUPABASE_ANON_KEY',
   'NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
   'NEXT_PUBLIC_SUPABASE_ANON_KEY',
 ]);
 
+const isUsingServiceRoleKey = serviceRoleKey.length > 0;
+const supabaseKey = isUsingServiceRoleKey ? serviceRoleKey : fallbackPublicKey;
+
 const missingVars: string[] = [];
 if (!supabaseUrl) {
-  missingVars.push('VITE_SUPABASE_URL');
+  missingVars.push('SUPABASE_URL (atau VITE_SUPABASE_URL)');
 }
 if (!supabaseKey) {
-  missingVars.push('VITE_SUPABASE_PUBLISHABLE_KEY (atau VITE_SUPABASE_ANON_KEY)');
+  missingVars.push('SUPABASE_SERVICE_ROLE_KEY (atau SUPABASE_ANON_KEY)');
 }
 
 if (missingVars.length > 0) {
   console.error(
     `[Supabase Server] Variabel environment belum diisi: ${missingVars.join(', ')}. ` +
       'Periksa file .env dan pastikan tidak ada spasi di awal/akhir nilai.'
+  );
+} else if (!isUsingServiceRoleKey && process.env.NODE_ENV === 'production') {
+  console.warn(
+    '[Supabase Security] Disarankan menggunakan SUPABASE_SERVICE_ROLE_KEY (server-only) di environment production Hostinger ' +
+      'serta menjalankan schema.production-rls.sql agar akses anon langsung ke tabel database ditutup.'
   );
 }
 
@@ -170,10 +183,17 @@ export function getRecentSyncLogs(): SyncActivityLog[] {
 
 export function getSupabaseSchemaSql(): string {
   const schemaPath = path.resolve(process.cwd(), 'schema.sql');
-  if (fs.existsSync(schemaPath)) {
-    return fs.readFileSync(schemaPath, 'utf8');
+  const baseSql = fs.existsSync(schemaPath)
+    ? fs.readFileSync(schemaPath, 'utf8')
+    : '-- schema.sql tidak ditemukan';
+
+  if (isUsingServiceRoleKey) {
+    const rlsHardeningPath = path.resolve(process.cwd(), 'schema.production-rls.sql');
+    if (fs.existsSync(rlsHardeningPath)) {
+      return `${baseSql}\n\n${fs.readFileSync(rlsHardeningPath, 'utf8')}`;
+    }
   }
-  return '-- schema.sql tidak ditemukan';
+  return baseSql;
 }
 
 export function getSupabasePublicConfigInfo(): {
@@ -181,7 +201,7 @@ export function getSupabasePublicConfigInfo(): {
   projectUrl: string;
   projectRef: string;
   keyPrefix: string;
-  keyFormat: 'publishable' | 'anon' | 'missing';
+  keyFormat: 'service_role' | 'publishable' | 'anon' | 'missing';
 } {
   let projectRef = '';
   try {
@@ -193,16 +213,21 @@ export function getSupabasePublicConfigInfo(): {
     projectRef = '';
   }
 
-  let keyFormat: 'publishable' | 'anon' | 'missing' = 'missing';
-  if (supabaseKey.startsWith('sb_publishable_')) {
+  let keyFormat: 'service_role' | 'publishable' | 'anon' | 'missing' = 'missing';
+  if (isUsingServiceRoleKey) {
+    keyFormat = 'service_role';
+  } else if (supabaseKey.startsWith('sb_publishable_')) {
     keyFormat = 'publishable';
   } else if (supabaseKey.length > 0) {
     keyFormat = 'anon';
   }
 
-  const keyPrefix = supabaseKey
-    ? `${supabaseKey.slice(0, Math.min(18, supabaseKey.length))}...`
-    : '';
+  // Never expose any prefix characters of server-side service_role/secret keys
+  const keyPrefix = isUsingServiceRoleKey
+    ? '•••••••••••••••• (Server-Only)'
+    : supabaseKey
+      ? `${supabaseKey.slice(0, Math.min(18, supabaseKey.length))}...`
+      : '';
 
   return {
     configured: isServerSupabaseConfigured,
@@ -253,9 +278,11 @@ export function validateSupabasePostgresUri(rawInput: unknown): {
   }
 
   const host = parsed.hostname.toLowerCase();
+  const hasSafeHostnameChars = /^[a-z0-9.-]+$/.test(host) && !host.includes('..');
   const isAllowedSupabaseHost =
-    (host.endsWith('.supabase.co') && host.length > '.supabase.co'.length) ||
-    (host.endsWith('.supabase.com') && host.length > '.supabase.com'.length);
+    hasSafeHostnameChars &&
+    ((host.endsWith('.supabase.co') && host.length > '.supabase.co'.length) ||
+      (host.endsWith('.supabase.com') && host.length > '.supabase.com'.length));
 
   if (!isAllowedSupabaseHost) {
     return {

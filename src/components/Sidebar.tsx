@@ -1,6 +1,8 @@
+import { useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   CalendarCheck,
+  ChevronDown,
   ClipboardList,
   Clock,
   Database,
@@ -57,6 +59,40 @@ const MENU_ACCENTS: Record<string, { iconBg: string; iconColor: string }> = {
   'menu-manager': { iconBg: 'bg-fuchsia-50 group-hover:bg-fuchsia-100/80', iconColor: 'text-fuchsia-600' },
 };
 
+export interface MenuCategoryDefinition {
+  id: string;
+  label: string;
+  itemIds: string[];
+}
+
+export const MENU_CATEGORIES: MenuCategoryDefinition[] = [
+  {
+    id: 'utama',
+    label: 'Utama & Operasional',
+    itemIds: ['dashboard', 'manual', 'announcements'],
+  },
+  {
+    id: 'master',
+    label: 'Data Master',
+    itemIds: ['classes', 'students', 'users'],
+  },
+  {
+    id: 'laporan',
+    label: 'Laporan & Analitik',
+    itemIds: ['reports', 'student-reports', 'analytics'],
+  },
+  {
+    id: 'sistem',
+    label: 'Pengaturan Sistem',
+    itemIds: ['settings', 'supabase', 'menu-manager'],
+  },
+];
+
+export function getMenuCategoryLabel(menuId: string): string {
+  const found = MENU_CATEGORIES.find((cat) => cat.itemIds.includes(menuId));
+  return found ? found.label : 'Lainnya';
+}
+
 export function Sidebar({
   schoolName,
   user,
@@ -67,14 +103,55 @@ export function Sidebar({
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
-  const visibleItems = menuItems
-    .filter(
-      (item) =>
-        item.visible &&
-        (user.role === 'admin' || user.role === 'teacher' || user.role === 'piket') &&
-        item.roles.includes(user.role)
-    )
-    .sort((a, b) => a.order - b.order);
+  const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
+
+  const visibleItems = useMemo(
+    () =>
+      menuItems
+        .filter(
+          (item) =>
+            item.visible &&
+            (user.role === 'admin' || user.role === 'teacher' || user.role === 'piket') &&
+            item.roles.includes(user.role)
+        )
+        .sort((a, b) => a.order - b.order),
+    [menuItems, user.role]
+  );
+
+  const groupedCategories = useMemo(() => {
+    const groups: Array<{ id: string; label: string; items: MenuItemConfig[] }> = [];
+    const assignedIds = new Set<string>();
+
+    for (const cat of MENU_CATEGORIES) {
+      const catItems = visibleItems.filter((item) => cat.itemIds.includes(item.id));
+      if (catItems.length > 0) {
+        catItems.forEach((item) => assignedIds.add(item.id));
+        groups.push({ id: cat.id, label: cat.label, items: catItems });
+      }
+    }
+
+    const uncategorized = visibleItems.filter((item) => !assignedIds.has(item.id));
+    if (uncategorized.length > 0) {
+      groups.push({ id: 'lainnya', label: 'Lainnya', items: uncategorized });
+    }
+
+    return groups;
+  }, [visibleItems]);
+
+  // Ensure the category containing the currently active page is always expanded
+  useEffect(() => {
+    const activeCat = groupedCategories.find((g) => g.items.some((it) => it.id === activePage));
+    if (activeCat && collapsedCategories[activeCat.id]) {
+      setCollapsedCategories((prev) => ({ ...prev, [activeCat.id]: false }));
+    }
+  }, [activePage, groupedCategories, collapsedCategories]);
+
+  function toggleCategory(catId: string) {
+    setCollapsedCategories((prev) => ({
+      ...prev,
+      [catId]: !prev[catId],
+    }));
+  }
 
   const sidebarBody = (
     <div className="flex h-full flex-col bg-white border-r border-slate-200/90 select-none">
@@ -116,39 +193,71 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Navigation Links */}
-      <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-1" aria-label="Menu Utama">
-        {visibleItems.map((item) => {
-          const IconComponent = ICON_MAP[item.icon] || LayoutGrid;
-          const isActive = activePage === item.id;
-          const accent = MENU_ACCENTS[item.id] ?? {
-            iconBg: 'bg-slate-100',
-            iconColor: 'text-slate-600',
-          };
+      {/* Categorized Navigation Links */}
+      <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-4" aria-label="Menu Utama">
+        {groupedCategories.map((group, groupIndex) => {
+          const isCollapsed = Boolean(collapsedCategories[group.id]);
+          const hasActiveItem = group.items.some((it) => it.id === activePage);
 
           return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                onSelectPage(item.id);
-                onCloseMobile();
-              }}
-              className={`group w-full flex items-center gap-3 px-2.5 py-2 rounded-xl text-[13.5px] transition-all whitespace-nowrap shrink-0 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 ${
-                isActive
-                  ? 'bg-gradient-to-r from-sky-500 to-indigo-600 text-white font-semibold shadow-sm'
-                  : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900'
-              }`}
+            <div
+              key={group.id}
+              className={groupIndex > 0 ? 'pt-3 border-t border-slate-100' : undefined}
             >
-              <span
-                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors ${
-                  isActive ? 'bg-white/20 text-white' : `${accent.iconBg} ${accent.iconColor}`
-                }`}
+              <button
+                type="button"
+                onClick={() => toggleCategory(group.id)}
+                aria-expanded={!isCollapsed}
+                className="w-full flex items-center justify-between gap-2 px-2.5 pb-1.5 text-[10.5px] font-bold uppercase tracking-wider text-slate-400 hover:text-slate-600 transition-colors"
               >
-                <IconComponent className="h-[16px] w-[16px] shrink-0" />
-              </span>
-              <span className="truncate">{item.label}</span>
-            </button>
+                <span className={hasActiveItem ? 'text-sky-600' : undefined}>{group.label}</span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 shrink-0 transition-transform duration-150 ${
+                    isCollapsed ? '-rotate-90' : ''
+                  }`}
+                />
+              </button>
+
+              {!isCollapsed && (
+                <div className="space-y-1">
+                  {group.items.map((item) => {
+                    const IconComponent = ICON_MAP[item.icon] || LayoutGrid;
+                    const isActive = activePage === item.id;
+                    const accent = MENU_ACCENTS[item.id] ?? {
+                      iconBg: 'bg-slate-100',
+                      iconColor: 'text-slate-600',
+                    };
+
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          onSelectPage(item.id);
+                          onCloseMobile();
+                        }}
+                        className={`group w-full flex items-center gap-3 px-2.5 py-2 rounded-xl text-[13.5px] transition-all whitespace-nowrap shrink-0 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 ${
+                          isActive
+                            ? 'bg-gradient-to-r from-sky-500 to-indigo-600 text-white font-semibold shadow-sm'
+                            : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900'
+                        }`}
+                      >
+                        <span
+                          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                            isActive
+                              ? 'bg-white/20 text-white'
+                              : `${accent.iconBg} ${accent.iconColor}`
+                          }`}
+                        >
+                          <IconComponent className="h-[16px] w-[16px] shrink-0" />
+                        </span>
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           );
         })}
       </nav>
@@ -187,7 +296,7 @@ export function Sidebar({
   return (
     <>
       {/* Desktop Sidebar */}
-      <aside className="print:hidden hidden lg:block w-[248px] shrink-0 h-screen sticky top-0">
+      <aside className="print:hidden hidden lg:block w-[256px] shrink-0 h-screen sticky top-0">
         {sidebarBody}
       </aside>
 
@@ -199,7 +308,7 @@ export function Sidebar({
             onClick={onCloseMobile}
             aria-hidden="true"
           />
-          <aside className="relative z-10 w-[264px] max-w-[82vw] h-full">{sidebarBody}</aside>
+          <aside className="relative z-10 w-[268px] max-w-[82vw] h-full">{sidebarBody}</aside>
         </div>
       )}
     </>

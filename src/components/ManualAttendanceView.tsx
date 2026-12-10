@@ -11,7 +11,7 @@ import {
   Unlock,
 } from 'lucide-react';
 import { apiFetch, fetchClassOptions } from '../lib/api';
-import { useDebounce } from '../lib/useDebounce';
+import { useSearchDebounce } from '../lib/useDebounce';
 import type {
   AuthUser,
   CardIssueReason,
@@ -53,9 +53,12 @@ function getTodayJakarta(): string {
 
 interface ManualSaveResponse {
   saved: boolean;
+  log_id?: number | null;
   student_id: number;
   date: string;
-  status: string;
+  status: 'hadir' | 'terlambat' | 'izin' | 'sakit' | 'alpa';
+  check_in_time?: string | null;
+  check_out_time?: string | null;
   card_issue_reason: CardIssueReason;
   notes: string;
   is_locked: boolean;
@@ -102,7 +105,7 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
   const [classId, setClassId] = useState('');
   const [statusFilter, setStatusFilter] = useState<RosterStatusFilter>('');
   const [search, setSearch] = useState('');
-  const debouncedSearch = useDebounce(search, 300);
+  const debouncedSearch = useSearchDebounce(search, 450, 3);
   const [page, setPage] = useState(1);
   const [limit, setLimit] = useState(10);
 
@@ -255,7 +258,44 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
         });
       }
 
-      await loadRoster();
+      // Update local React state directly from returned mutation response (saves full-table egress)
+      setRoster((prev) =>
+        prev.map((row) =>
+          row.student_id === student.student_id
+            ? {
+                ...row,
+                log_id: res.log_id ?? row.log_id ?? Date.now(),
+                status: res.status,
+                check_in_time: res.check_in_time ?? row.check_in_time,
+                check_out_time: res.check_out_time ?? row.check_out_time,
+                card_issue_reason: res.card_issue_reason,
+                notes: res.notes,
+                is_locked: res.is_locked,
+                missed_card_count: res.missed_card_count,
+                is_active: res.is_active,
+                deactivated_reason: res.deactivated_reason,
+                late_minutes: res.late_minutes ?? null,
+                late_detail: res.late_detail ?? null,
+              }
+            : row
+        )
+      );
+      if (student.status !== res.status) {
+        setSummary((prev) => {
+          const nextBy = { ...prev.byStatus };
+          if (student.status) nextBy[student.status] = Math.max(0, nextBy[student.status] - 1);
+          nextBy[res.status] = (nextBy[res.status] || 0) + 1;
+          const nextSudah = student.status ? prev.sudahCount : prev.sudahCount + 1;
+          return {
+            ...prev,
+            sudahCount: nextSudah,
+            belumCount: Math.max(0, prev.total - nextSudah),
+            hadirCount: nextBy.hadir + nextBy.terlambat,
+            izinSakitCount: nextBy.izin + nextBy.sakit,
+            byStatus: nextBy,
+          };
+        });
+      }
     } catch (err) {
       setFeedback({
         tone: 'danger',
@@ -275,13 +315,17 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
         method: 'POST',
         body: JSON.stringify({ student_id: student.student_id, date }),
       });
+      setRoster((prev) =>
+        prev.map((row) =>
+          row.student_id === student.student_id ? { ...row, is_locked: !unlock } : row
+        )
+      );
       setFeedback({
         tone: unlock ? 'warning' : 'success',
         message: unlock
           ? `Kunci absensi ${student.full_name} dibuka. Silakan perbarui status atau catatan, lalu simpan agar terkunci kembali.`
           : `Absensi ${student.full_name} dikunci kembali.`,
       });
-      await loadRoster();
     } catch (err) {
       setFeedback({
         tone: 'danger',

@@ -1,47 +1,72 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Menu, Monitor, Printer } from 'lucide-react';
-import { AnalyticsView } from './components/AnalyticsView';
-import { AnnouncementsView } from './components/AnnouncementsView';
-import { ClassesView } from './components/ClassesView';
-import { DashboardView } from './components/DashboardView';
-import { KioskView } from './components/KioskView';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { AlertTriangle, Menu, Monitor, Printer } from 'lucide-react';
 import { LoginView } from './components/LoginView';
-import { ManualAttendanceView } from './components/ManualAttendanceView';
-import { MenuManagerView } from './components/MenuManagerView';
-import { ReportsView } from './components/ReportsView';
-import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
-import { StudentDashboardView } from './components/StudentDashboardView';
-import { StudentReportView } from './components/StudentReportView';
-import { StudentsView } from './components/StudentsView';
-import { SupabaseSettingsView } from './components/SupabaseSettingsView';
-import { UsersView } from './components/UsersView';
 import { apiFetch, setAuthToken } from './lib/api';
 import {
   clearStudentDashboardCache,
   clearStudentSessionProfile,
   saveStudentSessionProfile,
 } from './lib/studentCache';
-import './lib/supabaseClient';
+import { DEFAULT_MENU_ITEMS } from './lib/supabaseService';
+import { supabaseConfigError } from './supabaseClient';
 import type { AuthUser, MenuItemConfig } from './types';
 
-const FALLBACK_MENU: MenuItemConfig[] = [
-  { id: 'dashboard', label: 'Dashboard', icon: 'LayoutGrid', visible: true, order: 1, roles: ['admin', 'piket', 'teacher'] },
-  { id: 'classes', label: 'Data Kelas', icon: 'School', visible: true, order: 2, roles: ['admin', 'piket', 'teacher'] },
-  { id: 'students', label: 'Data Siswa', icon: 'Users', visible: true, order: 3, roles: ['admin', 'piket', 'teacher'] },
-  { id: 'manual', label: 'Absensi Manual', icon: 'CalendarCheck', visible: true, order: 4, roles: ['admin', 'piket'] },
-  { id: 'users', label: 'Data User', icon: 'UserCog', visible: true, order: 5, roles: ['admin'] },
-  { id: 'announcements', label: 'Pengumuman', icon: 'Megaphone', visible: true, order: 6, roles: ['admin'] },
-  { id: 'reports', label: 'Rekap Absensi', icon: 'ClipboardList', visible: true, order: 7, roles: ['admin', 'piket', 'teacher'] },
-  { id: 'student-reports', label: 'Laporan Data Siswa', icon: 'FileText', visible: true, order: 8, roles: ['admin'] },
-  { id: 'analytics', label: 'Analitik & Grafik', icon: 'BarChart3', visible: true, order: 9, roles: ['admin', 'piket', 'teacher'] },
-  { id: 'settings', label: 'Pengaturan Absensi', icon: 'Clock', visible: true, order: 10, roles: ['admin'] },
-  { id: 'supabase', label: 'Pengaturan Supabase', icon: 'Database', visible: true, order: 11, roles: ['admin'] },
-  { id: 'menu-manager', label: 'Kelola Menu', icon: 'SlidersHorizontal', visible: true, order: 12, roles: ['admin'] },
-];
+// Code splitting: load heavy views on demand so initial page load stays ultra-light on Hostinger
+const AnalyticsView = lazy(() =>
+  import('./components/AnalyticsView').then((m) => ({ default: m.AnalyticsView }))
+);
+const AnnouncementsView = lazy(() =>
+  import('./components/AnnouncementsView').then((m) => ({ default: m.AnnouncementsView }))
+);
+const ClassesView = lazy(() =>
+  import('./components/ClassesView').then((m) => ({ default: m.ClassesView }))
+);
+const DashboardView = lazy(() =>
+  import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const KioskView = lazy(() =>
+  import('./components/KioskView').then((m) => ({ default: m.KioskView }))
+);
+const ManualAttendanceView = lazy(() =>
+  import('./components/ManualAttendanceView').then((m) => ({ default: m.ManualAttendanceView }))
+);
+const MenuManagerView = lazy(() =>
+  import('./components/MenuManagerView').then((m) => ({ default: m.MenuManagerView }))
+);
+const ReportsView = lazy(() =>
+  import('./components/ReportsView').then((m) => ({ default: m.ReportsView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const StudentDashboardView = lazy(() =>
+  import('./components/StudentDashboardView').then((m) => ({ default: m.StudentDashboardView }))
+);
+const StudentReportView = lazy(() =>
+  import('./components/StudentReportView').then((m) => ({ default: m.StudentReportView }))
+);
+const StudentsView = lazy(() =>
+  import('./components/StudentsView').then((m) => ({ default: m.StudentsView }))
+);
+const SupabaseSettingsView = lazy(() =>
+  import('./components/SupabaseSettingsView').then((m) => ({ default: m.SupabaseSettingsView }))
+);
+const UsersView = lazy(() =>
+  import('./components/UsersView').then((m) => ({ default: m.UsersView }))
+);
+
+function ViewLoadingFallback() {
+  return (
+    <div className="flex min-h-[260px] items-center justify-center rounded-2xl border border-slate-200/80 bg-white/80 p-8">
+      <div className="text-xs font-medium text-slate-500">Memuat halaman...</div>
+    </div>
+  );
+}
 
 export default function App() {
   const [booting, setBooting] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(supabaseConfigError);
   const [schoolName, setSchoolName] = useState('SMAN 1 Lumbung');
   const [schoolAddress, setSchoolAddress] = useState(
     'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258'
@@ -49,7 +74,7 @@ export default function App() {
   const [createdBy, setCreatedBy] = useState('Tim IT Sekolah');
   const [user, setUser] = useState<AuthUser | null>(null);
   const [kioskActive, setKioskActive] = useState(false);
-  const [menuItems, setMenuItems] = useState<MenuItemConfig[]>(FALLBACK_MENU);
+  const [menuItems, setMenuItems] = useState<MenuItemConfig[]>(DEFAULT_MENU_ITEMS);
   const [activePage, setActivePage] = useState('dashboard');
   const [registerSignal, setRegisterSignal] = useState(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -66,6 +91,7 @@ export default function App() {
         schoolName: string;
         schoolAddress?: string;
         createdBy?: string;
+        supabaseError?: string | null;
       }>('/api/auth/status');
       setSchoolName(status.schoolName || 'SMAN 1 Lumbung');
       if (typeof status.schoolAddress === 'string') {
@@ -74,8 +100,14 @@ export default function App() {
       if (typeof status.createdBy === 'string') {
         setCreatedBy(status.createdBy);
       }
+      setBootError(status.supabaseError || supabaseConfigError || null);
     } catch (err) {
       console.error('Failed to check auth status:', err);
+      setBootError(
+        err instanceof Error
+          ? err.message
+          : 'Gagal terhubung ke database Supabase. Periksa koneksi internet dan konfigurasi environment.'
+      );
     } finally {
       setBooting(false);
     }
@@ -84,42 +116,6 @@ export default function App() {
   useEffect(() => {
     void fetchAuthStatus();
   }, [fetchAuthStatus]);
-
-  // Keep authenticated sessions alive continuously without forced logout or timeout
-  useEffect(() => {
-    if (!user) return;
-    let active = true;
-
-    async function refreshSession() {
-      try {
-        const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/refresh', {
-          method: 'POST',
-        });
-        if (active && res.token) {
-          setAuthToken(res.token);
-        }
-      } catch {
-        // Keep session active silently; retry on next interval or interaction
-      }
-    }
-
-    const intervalId = window.setInterval(() => {
-      void refreshSession();
-    }, 15 * 60 * 1000);
-
-    function handleVisibility() {
-      if (!document.hidden) {
-        void refreshSession();
-      }
-    }
-
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => {
-      active = false;
-      window.clearInterval(intervalId);
-      document.removeEventListener('visibilitychange', handleVisibility);
-    };
-  }, [user]);
 
   const loadWorkspaceMeta = useCallback(async () => {
     try {
@@ -175,18 +171,30 @@ export default function App() {
   // Always require login first — Kiosk mode is never publicly exposed before login
   if (!user) {
     return (
-      <LoginView
-        initialMode="staff"
-        schoolName={schoolName}
-        schoolAddress={schoolAddress}
-        createdBy={createdBy}
-        onAuthenticated={handleAuthenticated}
-      />
+      <>
+        {bootError && (
+          <div className="bg-amber-50 border-b border-amber-200 px-4 py-2.5 text-center text-xs font-medium text-amber-800 flex items-center justify-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+            <span>{bootError}</span>
+          </div>
+        )}
+        <LoginView
+          initialMode="staff"
+          schoolName={schoolName}
+          schoolAddress={schoolAddress}
+          createdBy={createdBy}
+          onAuthenticated={handleAuthenticated}
+        />
+      </>
     );
   }
 
   if (user.role === 'student') {
-    return <StudentDashboardView user={user} onLogout={handleLogout} />;
+    return (
+      <Suspense fallback={<ViewLoadingFallback />}>
+        <StudentDashboardView user={user} onLogout={handleLogout} />
+      </Suspense>
+    );
   }
 
   const canOperateKiosk = user.role === 'admin' || user.role === 'piket';
@@ -194,11 +202,13 @@ export default function App() {
   // Kiosk mode is strictly gated to authenticated Administrator & Guru Piket sessions
   if (kioskActive && canOperateKiosk) {
     return (
-      <KioskView
-        operator={user}
-        onBackToDashboard={() => setKioskActive(false)}
-        onLogout={handleLogout}
-      />
+      <Suspense fallback={<ViewLoadingFallback />}>
+        <KioskView
+          operator={user}
+          onBackToDashboard={() => setKioskActive(false)}
+          onLogout={handleLogout}
+        />
+      </Suspense>
     );
   }
 
@@ -241,7 +251,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-            {canOperateKiosk && activePage !== 'students' && (
+            {user.role === 'admin' && activePage !== 'students' && (
               <button
                 type="button"
                 onClick={() => {
@@ -276,40 +286,42 @@ export default function App() {
           </div>
         </header>
 
-        {/* Main Content Viewport */}
+        {/* Main Content Viewport with Lazy-Loaded Route Views */}
         <main className="flex-1 min-w-0 p-3.5 sm:p-6 lg:p-8 max-w-[1360px] w-full mx-auto print:p-0 print:max-w-none">
-          {activePage === 'dashboard' && (
-            <DashboardView currentUser={user} onNavigate={setActivePage} />
-          )}
-          {activePage === 'classes' && <ClassesView currentUser={user} />}
-          {activePage === 'students' && (
-            <StudentsView
-              currentUser={user}
-              openRegisterSignal={registerSignal}
-              onOpenStudentReport={() => setActivePage('student-reports')}
-            />
-          )}
-          {activePage === 'manual' && canOperateKiosk && <ManualAttendanceView currentUser={user} />}
-          {activePage === 'users' && user.role === 'admin' && <UsersView currentUser={user} />}
-          {activePage === 'announcements' && user.role === 'admin' && <AnnouncementsView />}
-          {activePage === 'reports' && <ReportsView schoolName={schoolName} />}
-          {activePage === 'student-reports' && user.role === 'admin' && (
-            <StudentReportView schoolName={schoolName} />
-          )}
-          {activePage === 'analytics' && <AnalyticsView />}
-          {activePage === 'settings' && user.role === 'admin' && (
-            <SettingsView
-              onSettingsUpdated={(meta) => {
-                setSchoolName(meta.school_name);
-                if (meta.school_address !== undefined) setSchoolAddress(meta.school_address);
-                if (meta.created_by !== undefined) setCreatedBy(meta.created_by);
-              }}
-            />
-          )}
-          {activePage === 'supabase' && user.role === 'admin' && <SupabaseSettingsView />}
-          {activePage === 'menu-manager' && user.role === 'admin' && (
-            <MenuManagerView menuItems={menuItems} onMenuSaved={setMenuItems} />
-          )}
+          <Suspense fallback={<ViewLoadingFallback />}>
+            {activePage === 'dashboard' && (
+              <DashboardView currentUser={user} onNavigate={setActivePage} />
+            )}
+            {activePage === 'classes' && <ClassesView currentUser={user} />}
+            {activePage === 'students' && (
+              <StudentsView
+                currentUser={user}
+                openRegisterSignal={registerSignal}
+                onOpenStudentReport={() => setActivePage('student-reports')}
+              />
+            )}
+            {activePage === 'manual' && canOperateKiosk && <ManualAttendanceView currentUser={user} />}
+            {activePage === 'users' && user.role === 'admin' && <UsersView currentUser={user} />}
+            {activePage === 'announcements' && user.role === 'admin' && <AnnouncementsView />}
+            {activePage === 'reports' && <ReportsView schoolName={schoolName} />}
+            {activePage === 'student-reports' && user.role === 'admin' && (
+              <StudentReportView schoolName={schoolName} />
+            )}
+            {activePage === 'analytics' && <AnalyticsView />}
+            {activePage === 'settings' && user.role === 'admin' && (
+              <SettingsView
+                onSettingsUpdated={(meta) => {
+                  setSchoolName(meta.school_name);
+                  if (meta.school_address !== undefined) setSchoolAddress(meta.school_address);
+                  if (meta.created_by !== undefined) setCreatedBy(meta.created_by);
+                }}
+              />
+            )}
+            {activePage === 'supabase' && user.role === 'admin' && <SupabaseSettingsView />}
+            {activePage === 'menu-manager' && user.role === 'admin' && (
+              <MenuManagerView menuItems={menuItems} onMenuSaved={setMenuItems} />
+            )}
+          </Suspense>
         </main>
       </div>
     </div>

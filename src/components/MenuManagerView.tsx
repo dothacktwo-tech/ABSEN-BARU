@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { ArrowDown, ArrowUp, Check, Eye, EyeOff, Save } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { MenuItemConfig } from '../types';
+import { getMenuCategoryLabel } from './Sidebar';
 
 interface MenuManagerViewProps {
   menuItems: MenuItemConfig[];
@@ -100,6 +101,8 @@ export function MenuManagerView({ menuItems, onMenuSaved }: MenuManagerViewProps
                   className="w-full max-w-xs rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-medium text-slate-800 focus:border-sky-500 focus:outline-none"
                 />
                 <span className="text-[11px] text-slate-400 hidden sm:inline">
+                  <span className="font-semibold text-sky-600">{getMenuCategoryLabel(item.id)}</span>
+                  {' · '}
                   {item.roles
                     .map((r) =>
                       r === 'admin' ? 'Admin' : r === 'piket' ? 'Guru Piket' : 'Wali Kelas'

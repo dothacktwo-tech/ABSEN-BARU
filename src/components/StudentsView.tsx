@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   CreditCard,
@@ -21,7 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, fetchClassOptions, invalidateClassOptionsCache } from '../lib/api';
-import { useDebounce } from '../lib/useDebounce';
+import { useSearchDebounce } from '../lib/useDebounce';
 import type {
   AuthUser,
   ClassOption,
@@ -30,10 +30,13 @@ import type {
   StudentItem,
   StudentPasswordRequest,
 } from '../types';
-import { BulkImportStudentsModal } from './BulkImportStudentsModal';
 import { ConfirmModal } from './ConfirmModal';
 import { Pagination } from './Pagination';
 import { TableSkeletonRows } from './Skeleton';
+
+const BulkImportStudentsModal = lazy(() =>
+  import('./BulkImportStudentsModal').then((m) => ({ default: m.BulkImportStudentsModal }))
+);
 
 interface StudentsViewProps {
   currentUser: AuthUser;
@@ -57,7 +60,7 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
   const [page, setPage] = useState(1);
   const [limit, setLimit] = useState(10);
   const [search, setSearch] = useState('');
-  const debouncedSearch = useDebounce(search, 300);
+  const debouncedSearch = useSearchDebounce(search, 450, 3);
   const [filterClassId, setFilterClassId] = useState('');
   const [filterStatus, setFilterStatus] = useState('');
   const [loading, setLoading] = useState(true);
@@ -68,7 +71,7 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
   const [reqPage, setReqPage] = useState(1);
   const [reqLimit, setReqLimit] = useState(5);
   const [reqSearch, setReqSearch] = useState('');
-  const debouncedReqSearch = useDebounce(reqSearch, 300);
+  const debouncedReqSearch = useSearchDebounce(reqSearch, 450, 3);
   const [reqPagination, setReqPagination] = useState<PaginationMeta>({
     page: 1,
     limit: 5,
@@ -468,20 +471,28 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
           : {}),
       };
       if (editingStudent) {
-        await apiFetch(`/api/students/${editingStudent.id}`, {
+        const updated = await apiFetch<StudentItem>(`/api/students/${editingStudent.id}`, {
           method: 'PUT',
           body: JSON.stringify(payload),
         });
+        setStudents((prev) => prev.map((s) => (s.id === editingStudent.id ? updated : s)));
         setFeedback(`Data siswa ${payload.full_name} berhasil diperbarui.`);
       } else {
-        await apiFetch('/api/students', {
+        const created = await apiFetch<StudentItem>('/api/students', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
+        setStudents((prev) => [created, ...prev].slice(0, limit));
+        setPagination((prev) => ({
+          ...prev,
+          total: prev.total + 1,
+          totalPages: Math.max(1, Math.ceil((prev.total + 1) / prev.limit)),
+        }));
+        if (created.rfid_uid) setTotalRegisteredCards((c) => c + 1);
+        if (created.is_active) setTotalActiveStudents((c) => c + 1);
         setFeedback(`Siswa ${payload.full_name} berhasil didaftarkan.`);
       }
       setModalOpen(false);
-      await Promise.all([loadData(), loadPasswordRequests()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan data siswa.');
     } finally {
@@ -495,6 +506,17 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
     setError('');
     try {
       await apiFetch(`/api/students/${deleteTarget.id}`, { method: 'DELETE' });
+      setStudents((prev) => prev.filter((s) => s.id !== deleteTarget.id));
+      setPagination((prev) => {
+        const nextTotal = Math.max(0, prev.total - 1);
+        return {
+          ...prev,
+          total: nextTotal,
+          totalPages: Math.max(1, Math.ceil(nextTotal / prev.limit)),
+        };
+      });
+      if (deleteTarget.rfid_uid) setTotalRegisteredCards((c) => Math.max(0, c - 1));
+      if (deleteTarget.is_active) setTotalActiveStudents((c) => Math.max(0, c - 1));
       setFeedback(`Data siswa ${deleteTarget.full_name} telah dihapus.`);
       setSelectedIds((prev) => {
         if (!prev.has(deleteTarget.id)) return prev;
@@ -503,7 +525,6 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
         return next;
       });
       setDeleteTarget(null);
-      await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menghapus siswa.');
     } finally {
@@ -1441,16 +1462,20 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
         onConfirm={() => void handleVerifyAllPending()}
       />
 
-      <BulkImportStudentsModal
-        open={bulkModalOpen}
-        onClose={() => setBulkModalOpen(false)}
-        onImported={(summaryMsg) => {
-          setFeedback(summaryMsg);
-          invalidateClassOptionsCache();
-          void fetchClassOptions(true).then(setClasses);
-          void loadData();
-        }}
-      />
+      {bulkModalOpen && (
+        <Suspense fallback={null}>
+          <BulkImportStudentsModal
+            open={bulkModalOpen}
+            onClose={() => setBulkModalOpen(false)}
+            onImported={(summaryMsg) => {
+              setFeedback(summaryMsg);
+              invalidateClassOptionsCache();
+              void fetchClassOptions(true).then(setClasses);
+              void loadData();
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

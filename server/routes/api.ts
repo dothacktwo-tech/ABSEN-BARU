@@ -2750,7 +2750,7 @@ apiRouter.post('/students/bulk-delete', requireAuth, requireAdmin, async (req, r
   });
 });
 
-apiRouter.post('/students', requireAuth, requireRoles('admin', 'piket'), async (req: AuthRequest, res) => {
+apiRouter.post('/students', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const nisn = typeof req.body?.nisn === 'string' ? req.body.nisn.trim() : '';
   const fullName = typeof req.body?.full_name === 'string' ? req.body.full_name.trim() : '';

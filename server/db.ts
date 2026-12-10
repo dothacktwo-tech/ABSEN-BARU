@@ -3,20 +3,55 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const DATA_DIR = path.resolve(process.cwd(), 'data');
+const configuredDataDir = process.env.DATA_DIR?.trim();
+export const DATA_DIR = configuredDataDir
+  ? path.resolve(configuredDataDir)
+  : path.resolve(process.cwd(), 'data');
+
 if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+} else {
+  try {
+    fs.chmodSync(DATA_DIR, 0o700);
+  } catch {
+    // Ignore chmod failures on filesystems that do not support POSIX modes
+  }
 }
 
 const DB_PATH = path.join(DATA_DIR, 'siabsen.db');
 export const db = new DatabaseSync(DB_PATH);
 
-// Enable WAL mode, foreign keys, and in-memory temp store to minimize disk I/O
+try {
+  if (fs.existsSync(DB_PATH)) {
+    fs.chmodSync(DB_PATH, 0o600);
+  }
+} catch {
+  // Ignore chmod failures on restricted filesystems
+}
+
+// Enable WAL mode, busy timeout, foreign keys, and in-memory temp store for Hostinger production stability
+db.exec('PRAGMA busy_timeout = 5000;');
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA synchronous = NORMAL;');
 db.exec('PRAGMA foreign_keys = ON;');
 db.exec('PRAGMA temp_store = MEMORY;');
 db.exec('PRAGMA cache_size = -16000;');
+
+let dbClosed = false;
+export function closeDatabaseSafely(): void {
+  if (dbClosed) return;
+  dbClosed = true;
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Ignore checkpoint errors during shutdown
+  }
+  try {
+    db.close();
+  } catch {
+    // Ignore close errors during shutdown
+  }
+}
 
 export type StaffRole = 'admin' | 'teacher' | 'piket';
 

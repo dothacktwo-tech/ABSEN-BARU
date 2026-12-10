@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Pencil, Plus, School, Search, Trash2, X } from 'lucide-react';
 import { apiFetch, invalidateClassOptionsCache } from '../lib/api';
-import { useDebounce } from '../lib/useDebounce';
+import { useSearchDebounce } from '../lib/useDebounce';
 import type { AuthUser, ClassItem, PaginationMeta, UserItem } from '../types';
 import { ConfirmModal } from './ConfirmModal';
 import { Pagination } from './Pagination';
@@ -24,7 +24,7 @@ export function ClassesView({ currentUser }: ClassesViewProps) {
   const [page, setPage] = useState(1);
   const [limit, setLimit] = useState(10);
   const [search, setSearch] = useState('');
-  const debouncedSearch = useDebounce(search, 300);
+  const debouncedSearch = useSearchDebounce(search, 450, 3);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
@@ -100,21 +100,31 @@ export function ClassesView({ currentUser }: ClassesViewProps) {
         homeroom_teacher_id: teacherId ? Number(teacherId) : null,
       };
       if (editingClass) {
-        await apiFetch(`/api/classes/${editingClass.id}`, {
+        const updated = await apiFetch<ClassItem>(`/api/classes/${editingClass.id}`, {
           method: 'PUT',
           body: JSON.stringify(payload),
         });
+        setClasses((prev) =>
+          prev.map((c) =>
+            c.id === editingClass.id ? { ...updated, student_count: c.student_count } : c
+          )
+        );
         setFeedback(`Kelas ${payload.class_name} berhasil diperbarui.`);
       } else {
-        await apiFetch('/api/classes', {
+        const created = await apiFetch<ClassItem>('/api/classes', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
+        setClasses((prev) => [created, ...prev].slice(0, limit));
+        setPagination((prev) => ({
+          ...prev,
+          total: prev.total + 1,
+          totalPages: Math.max(1, Math.ceil((prev.total + 1) / prev.limit)),
+        }));
         setFeedback(`Kelas ${payload.class_name} berhasil ditambahkan.`);
       }
       invalidateClassOptionsCache();
       setModalOpen(false);
-      await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan kelas.');
     } finally {
@@ -129,9 +139,17 @@ export function ClassesView({ currentUser }: ClassesViewProps) {
     try {
       await apiFetch(`/api/classes/${deleteTarget.id}`, { method: 'DELETE' });
       invalidateClassOptionsCache();
+      setClasses((prev) => prev.filter((c) => c.id !== deleteTarget.id));
+      setPagination((prev) => {
+        const nextTotal = Math.max(0, prev.total - 1);
+        return {
+          ...prev,
+          total: nextTotal,
+          totalPages: Math.max(1, Math.ceil(nextTotal / prev.limit)),
+        };
+      });
       setFeedback(`Kelas ${deleteTarget.class_name} telah dihapus.`);
       setDeleteTarget(null);
-      await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menghapus kelas.');
     } finally {

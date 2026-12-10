@@ -1055,6 +1055,7 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
               {!heroImgFailed && (
                 <img
                   src={heroImageSrc}
+                  decoding="async"
                   alt={
                     isFemale
                       ? 'Ilustrasi siswi SMA berhijab mengenakan seragam putih abu-abu di lingkungan sekolah'
@@ -1182,6 +1183,8 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                   <img
                     src={bannerPengumumanImg}
                     alt={`Suasana papan pengumuman dan koridor utama ${schoolName} yang cerah`}
+                    loading="lazy"
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     onError={() => setPengumumanImgFailed(true)}
                     className="absolute inset-0 h-full w-full object-cover object-right select-none"
@@ -1326,6 +1329,8 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                         <img
                           src={bannerKartuRfidImg}
                           alt="Ilustrasi kartu presensi RFID dan mesin pembaca kartu di meja sekolah"
+                          loading="lazy"
+                          decoding="async"
                           referrerPolicy="no-referrer"
                           onError={() => setKartuImgFailed(true)}
                           className="h-full w-full object-cover object-center select-none"
@@ -1725,6 +1730,8 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                       <img
                         src={bannerPrestasiImg}
                         alt="Siswa berprestasi di depan lemari piala penghargaan sekolah"
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         onError={() => setPrestasiImgFailed(true)}
                         className="absolute inset-0 h-full w-full object-cover object-center select-none"

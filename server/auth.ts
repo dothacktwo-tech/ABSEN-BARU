@@ -1,34 +1,32 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
-import { DATA_DIR, db } from './db.ts';
+import { db } from './db.ts';
 import { computePasswordVersion } from './security.ts';
 
 function resolveSessionSecret(): string {
   const fromEnv = process.env.SESSION_SECRET?.trim();
-  if (fromEnv && fromEnv.length >= 16) {
+  if (fromEnv && fromEnv.length >= 32) {
     return fromEnv;
   }
-
-  const secretFile = path.join(DATA_DIR, '.session_secret');
-  try {
-    if (fs.existsSync(secretFile)) {
-      const existing = fs.readFileSync(secretFile, 'utf8').trim();
-      if (existing.length >= 32) {
-        return existing;
-      }
-    }
-    const generated = crypto.randomBytes(32).toString('hex');
-    fs.mkdirSync(path.dirname(secretFile), { recursive: true });
-    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
-    return generated;
-  } catch {
-    return crypto.randomBytes(32).toString('hex');
+  if (process.env.NODE_ENV === 'production') {
+    console.warn(
+      '[Security] SESSION_SECRET belum diatur atau kurang dari 32 karakter. ' +
+        'Menggunakan kunci acak di memori (sesi akan direset saat server restart). ' +
+        'Atur SESSION_SECRET di environment production Hostinger.'
+    );
   }
+  return crypto.randomBytes(32).toString('hex');
 }
 
 const SESSION_SECRET = resolveSessionSecret();
+
+function resolveSessionTtlMs(): number {
+  const rawHours = Number(process.env.SESSION_TTL_HOURS);
+  const hours = Number.isFinite(rawHours) && rawHours >= 1 && rawHours <= 168 ? rawHours : 24;
+  return hours * 60 * 60 * 1000;
+}
+
+const SESSION_TTL_MS = resolveSessionTtlMs();
 
 export type StaffRole = 'admin' | 'teacher' | 'piket';
 export type AuthRole = StaffRole | 'student';
@@ -98,14 +96,15 @@ export function signSessionToken(
     }
   }
 
+  const now = Date.now();
   const payload: TokenPayload = {
     uid: user.id,
     email: resolvedEmail || undefined,
     nisn: resolvedNisn || undefined,
     role: user.role,
     pv,
-    iat: Date.now(),
-    exp: null,
+    iat: now,
+    exp: now + SESSION_TTL_MS,
   };
   const encodedPayload = base64UrlEncode(JSON.stringify(payload));
   const signature = crypto

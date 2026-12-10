@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { useSearchDebounce } from '../lib/useDebounce';
 import type { AnnouncementCategory, AnnouncementItem } from '../types';
 
 const CATEGORY_LABELS: Record<AnnouncementCategory, string> = {
@@ -57,6 +58,7 @@ export function AnnouncementsView() {
   const [serverSummary, setServerSummary] = useState<AnnouncementSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
+  const debouncedSearch = useSearchDebounce(search, 450, 3);
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [categoryFilter, setCategoryFilter] = useState<'all' | AnnouncementCategory>('all');
   const [selectedPreviewId, setSelectedPreviewId] = useState<number | null>(null);
@@ -85,7 +87,7 @@ export function AnnouncementsView() {
     try {
       const params = new URLSearchParams();
       if (statusFilter !== 'all') params.set('status', statusFilter);
-      if (search.trim()) params.set('search', search.trim());
+      if (debouncedSearch) params.set('search', debouncedSearch);
       const query = params.toString();
       const res = await apiFetch<{
         items: AnnouncementItem[];
@@ -100,13 +102,10 @@ export function AnnouncementsView() {
     } finally {
       setLoading(false);
     }
-  }, [search, statusFilter]);
+  }, [debouncedSearch, statusFilter]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void loadAnnouncements();
-    }, 180);
-    return () => window.clearTimeout(timer);
+    void loadAnnouncements();
   }, [loadAnnouncements]);
 
   // 3-second simulated toast countdown for admin preview
@@ -198,6 +197,8 @@ export function AnnouncementsView() {
             }),
           }
         );
+        setItems((prev) => prev.map((it) => (it.id === editingItem.id ? saved.item : it)));
+        setServerSummary(null);
         setSelectedPreviewId(saved.item.id);
         setFeedback('Pengumuman berhasil diperbarui.');
       } else {
@@ -210,6 +211,8 @@ export function AnnouncementsView() {
             is_active: isActive,
           }),
         });
+        setItems((prev) => [saved.item, ...prev]);
+        setServerSummary(null);
         setSelectedPreviewId(saved.item.id);
         if (statusFilter !== 'all' && ((isActive && statusFilter === 'inactive') || (!isActive && statusFilter === 'active'))) {
           setStatusFilter('all');
@@ -220,7 +223,6 @@ export function AnnouncementsView() {
         setFeedback('Pengumuman baru berhasil diterbitkan ke dashboard siswa.');
       }
       setModalOpen(false);
-      await loadAnnouncements();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Gagal menyimpan pengumuman.');
     } finally {
@@ -234,7 +236,7 @@ export function AnnouncementsView() {
     setError('');
     try {
       const nextActive = item.is_active === false;
-      await apiFetch(`/api/announcements/${item.id}`, {
+      const saved = await apiFetch<{ item: AnnouncementItem }>(`/api/announcements/${item.id}`, {
         method: 'PUT',
         body: JSON.stringify({
           title: item.title,
@@ -243,12 +245,13 @@ export function AnnouncementsView() {
           is_active: nextActive,
         }),
       });
+      setItems((prev) => prev.map((it) => (it.id === item.id ? saved.item : it)));
+      setServerSummary(null);
       setFeedback(
         nextActive
           ? `Pengumuman "${item.title}" kini aktif tampil di dashboard siswa.`
           : `Pengumuman "${item.title}" disembunyikan dari dashboard siswa.`
       );
-      await loadAnnouncements();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal mengubah status pengumuman.');
     } finally {
@@ -262,12 +265,13 @@ export function AnnouncementsView() {
     setError('');
     try {
       await apiFetch(`/api/announcements/${id}`, { method: 'DELETE' });
+      setItems((prev) => prev.filter((it) => it.id !== id));
+      setServerSummary(null);
       setConfirmDeleteId(null);
       if (selectedPreviewId === id) {
         setSelectedPreviewId(null);
       }
       setFeedback('Pengumuman berhasil dihapus.');
-      await loadAnnouncements();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menghapus pengumuman.');
     } finally {

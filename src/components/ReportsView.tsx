@@ -13,8 +13,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, downloadCsvExport, fetchClassOptions } from '../lib/api';
 import { formatAttendanceNotesWithLate, formatLateStatusText } from '../lib/attendanceFormat';
-import { generateAndDownloadReportPdf } from '../lib/reportPdf';
-import { useDebounce } from '../lib/useDebounce';
+import { useSearchDebounce } from '../lib/useDebounce';
 import type {
   AttendanceRecord,
   ClassOption,
@@ -512,7 +511,7 @@ export function ReportsView({ schoolName = 'SMAN 1 Lumbung' }: ReportsViewProps)
   const [classId, setClassId] = useState('');
   const [status, setStatus] = useState('');
   const [search, setSearch] = useState('');
-  const debouncedSearch = useDebounce(search, 300);
+  const debouncedSearch = useSearchDebounce(search, 450, 3);
 
   const [summaryPage, setSummaryPage] = useState(1);
   const [summaryLimit, setSummaryLimit] = useState(10);
@@ -666,13 +665,14 @@ export function ReportsView({ schoolName = 'SMAN 1 Lumbung' }: ReportsViewProps)
     }
   }
 
-  function handleDownloadPdf() {
+  async function handleDownloadPdf() {
     if (!printPayload) return;
     setDownloadingPdf(true);
     setPdfNotice('');
     setPrintError('');
 
     try {
+      const { generateAndDownloadReportPdf } = await import('../lib/reportPdf');
       const periodText = `${formatIndonesianDate(printPayload.data.startDate)} s.d. ${formatIndonesianDate(printPayload.data.endDate)}`;
       const filename =
         printPayload.mode === 'summary'

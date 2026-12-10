@@ -16,8 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, downloadStudentReportCsv, fetchClassOptions } from '../lib/api';
-import { generateAndDownloadStudentReportPdf } from '../lib/reportPdf';
-import { useDebounce } from '../lib/useDebounce';
+import { useSearchDebounce } from '../lib/useDebounce';
 import type {
   ClassOption,
   PaginationMeta,
@@ -379,7 +378,7 @@ export function StudentReportView({ schoolName = 'SMAN 1 Lumbung' }: StudentRepo
   const [statusFilter, setStatusFilter] = useState('');
   const [passwordFilter, setPasswordFilter] = useState('');
   const [search, setSearch] = useState('');
-  const debouncedSearch = useDebounce(search, 300);
+  const debouncedSearch = useSearchDebounce(search, 450, 3);
 
   const [page, setPage] = useState(1);
   const [limit, setLimit] = useState(15);
@@ -525,12 +524,13 @@ export function StudentReportView({ schoolName = 'SMAN 1 Lumbung' }: StudentRepo
     }
   }
 
-  function handleDownloadPdf() {
+  async function handleDownloadPdf() {
     if (!printPayload) return;
     setDownloadingPdf(true);
     setPdfNotice('');
     setErrorMsg('');
     try {
+      const { generateAndDownloadStudentReportPdf } = await import('../lib/reportPdf');
       const filename = generateAndDownloadStudentReportPdf(
         {
           schoolName,

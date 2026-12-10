@@ -15,8 +15,13 @@ import {
   UserX,
   Users,
 } from 'lucide-react';
-import { apiFetch, getAuthToken } from '../lib/api';
+import { apiFetch } from '../lib/api';
 import { formatAttendanceNotesWithLate } from '../lib/attendanceFormat';
+import {
+  processRfidTapDirect,
+  subscribeAttendanceRealtime,
+  subscribeLiveTaps,
+} from '../lib/supabaseService';
 import type {
   AttendanceRecord,
   AuthUser,
@@ -116,62 +121,32 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
     void loadDashboard();
   }, [loadDashboard]);
 
-  // Throttled WebSocket updates to prevent bursty DB queries when multiple cards tap rapidly
+  // Realtime Supabase subscription + local tap emitter (works natively on static Hostinger hosting)
   useEffect(() => {
-    const token = getAuthToken();
-    if (!token) return;
-
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
-    let socket: WebSocket | null = null;
-    let reconnectTimer: number | undefined;
-    let closedByCleanup = false;
-
-    function connect() {
-      socket = new WebSocket(wsUrl);
-      socket.onopen = () => setWsConnected(true);
-      socket.onclose = () => {
-        setWsConnected(false);
-        if (!closedByCleanup) {
-          reconnectTimer = window.setTimeout(connect, 4000);
-        }
-      };
-      socket.onerror = () => {
-        setWsConnected(false);
-      };
-      socket.onmessage = (event) => {
-        try {
-          const parsed = JSON.parse(event.data) as { type: string; payload?: TapEvent };
-          if (parsed.type === 'rfid:tap' && parsed.payload) {
-            const tap = parsed.payload;
-            setData((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    liveFeed: [tap, ...prev.liveFeed.filter((item) => item.id !== tap.id)].slice(0, 15),
-                  }
-                : prev
-            );
-          }
-          if ((parsed.type === 'rfid:tap' || parsed.type === 'attendance:updated') && !document.hidden) {
-            if (wsRefreshTimerRef.current) window.clearTimeout(wsRefreshTimerRef.current);
-            wsRefreshTimerRef.current = window.setTimeout(() => {
-              void loadDashboard(true);
-            }, 500);
-          }
-        } catch {
-          // ignore malformed messages
-        }
-      };
-    }
-
-    connect();
+    setWsConnected(true);
+    const unsubTap = subscribeLiveTaps((tap) => {
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              liveFeed: [tap, ...prev.liveFeed.filter((item) => item.id !== tap.id)].slice(0, 15),
+            }
+          : prev
+      );
+    });
+    const unsubRealtime = subscribeAttendanceRealtime(() => {
+      if (document.hidden) return;
+      if (wsRefreshTimerRef.current) window.clearTimeout(wsRefreshTimerRef.current);
+      wsRefreshTimerRef.current = window.setTimeout(() => {
+        void loadDashboard(true);
+      }, 600);
+    });
 
     return () => {
-      closedByCleanup = true;
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      setWsConnected(false);
       if (wsRefreshTimerRef.current) window.clearTimeout(wsRefreshTimerRef.current);
-      socket?.close();
+      unsubTap();
+      unsubRealtime();
     };
   }, [loadDashboard]);
 
@@ -181,26 +156,9 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
     setSimUid(cleaned);
     setSimLoading(true);
     try {
-      const res = await fetch('/api/rfid/simulate-tap', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${getAuthToken() || ''}`,
-        },
-        body: JSON.stringify({ rfid_uid: cleaned }),
-      });
-      const json = (await res.json()) as {
-        status?: string;
-        student_name?: string;
-        class_name?: string;
-        time?: string;
-        attendance_status?: string;
-        message?: string;
-        late_detail?: string | null;
-        simulated?: boolean;
-      };
+      const json = await processRfidTapDirect(cleaned, { simulated: false });
       setSimResult({
-        ok: res.ok,
+        ok: json.ok,
         status: json.status,
         student_name: json.student_name,
         class_name: json.class_name,
@@ -209,11 +167,14 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
         message: json.message,
         late_detail: json.late_detail ?? null,
       });
-      if (!json.simulated) {
+      if (json.ok) {
         await loadDashboard(true);
       }
-    } catch {
-      setSimResult({ ok: false, message: 'Gagal menghubungi endpoint RFID.' });
+    } catch (err) {
+      setSimResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Gagal menghubungi Supabase untuk tap RFID.',
+      });
     } finally {
       setSimLoading(false);
     }
