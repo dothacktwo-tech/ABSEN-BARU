@@ -245,6 +245,9 @@ export function runMigrationsAndSeed(): void {
   if (!settingsCols.some((c) => c.name === 'synced_to_supabase')) {
     db.exec('ALTER TABLE settings ADD COLUMN synced_to_supabase INTEGER NOT NULL DEFAULT 1');
   }
+  if (!settingsCols.some((c) => c.name === 'student_idle_timeout_minutes')) {
+    db.exec('ALTER TABLE settings ADD COLUMN student_idle_timeout_minutes INTEGER NOT NULL DEFAULT 15');
+  }
 
   const classCols = db.prepare('PRAGMA table_info(classes)').all() as Array<{ name: string }>;
   if (!classCols.some((c) => c.name === 'synced_to_supabase')) {

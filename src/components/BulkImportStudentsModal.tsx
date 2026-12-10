@@ -1,21 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   CreditCard,
   Download,
+  FilePlus2,
   FileSpreadsheet,
   KeyRound,
+  Loader2,
+  Lock,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   Upload,
   X,
 } from 'lucide-react';
-import { apiFetch, downloadStudentsTemplate } from '../lib/api';
+import {
+  apiFetch,
+  bulkImportStudents,
+  downloadStudentsTemplate,
+  type BulkImportProgress,
+} from '../lib/api';
+import type { BulkImportMode, BulkMatchBy } from '../lib/bulkStudentEngine';
 
 interface ParsedStudentRow {
   nis: string;
+  old_nis?: string;
   full_name: string;
   gender: string;
   class_name: string;
@@ -27,15 +39,21 @@ interface ParsedStudentRow {
 interface ValidationItem {
   row: number;
   nisn: string;
+  old_nisn?: string;
   full_name: string;
   gender: 'L' | 'P';
   class_name: string;
   username: string;
   has_custom_password: boolean;
   password_mode: 'default_nisn' | 'custom' | 'keep_existing';
+  password_protected?: boolean;
   rfid_uid: string | null;
   action: 'create' | 'update' | 'skip' | 'error';
   existing_student_id?: number;
+  existing_nisn?: string;
+  existing_full_name?: string;
+  match_by?: BulkMatchBy;
+  is_nis_correction?: boolean;
   reason?: string;
   changes: string[];
 }
@@ -46,10 +64,15 @@ interface ValidationSummary {
   toUpdate: number;
   toSkip: number;
   invalid: number;
+  existingMatched: number;
+  nisCorrections: number;
+  rfidAdditions: number;
+  protectedPasswords?: number;
   newClasses: string[];
 }
 
 interface ValidationResponse {
+  mode: BulkImportMode;
   summary: ValidationSummary;
   items: ValidationItem[];
 }
@@ -127,9 +150,9 @@ function parseStudentsCsv(rawText: string): ParsedStudentRow[] {
       h.includes('username')
   );
 
-  // Header index mapping (falls back to standard 7-col or legacy 3-col positional order)
   let colMap = {
     nis: 0,
+    old_nis: -1,
     full_name: 1,
     gender: 2,
     class_name: 3,
@@ -142,7 +165,14 @@ function parseStudentsCsv(rawText: string): ParsedStudentRow[] {
     const findIdx = (predicates: Array<(h: string) => boolean>): number =>
       normalizedHeaders.findIndex((h) => predicates.some((fn) => fn(h)));
 
-    const nisIdx = findIdx([(h) => h === 'nis' || h === 'nisn' || h.includes('nis')]);
+    const oldNisIdx = findIdx([
+      (h) => h === 'nislama' || h === 'nisnlama' || h === 'oldnis' || h === 'oldnisn',
+    ]);
+    const nisIdx = findIdx([
+      (h) =>
+        (h === 'nis' || h === 'nisn' || h === 'nisbaru' || h === 'nisnbaru') ||
+        (h.includes('nis') && !h.includes('lama') && !h.includes('old')),
+    ]);
     const nameIdx = findIdx([(h) => h.includes('nama') || h === 'name' || h === 'fullname']);
     const genderIdx = findIdx([
       (h) =>
@@ -160,11 +190,17 @@ function parseStudentsCsv(rawText: string): ParsedStudentRow[] {
     ]);
 
     const isLegacyThreeCol =
-      firstCells.length <= 3 && genderIdx === -1 && userIdx === -1 && passIdx === -1 && rfidIdx === -1;
+      firstCells.length <= 3 &&
+      oldNisIdx === -1 &&
+      genderIdx === -1 &&
+      userIdx === -1 &&
+      passIdx === -1 &&
+      rfidIdx === -1;
 
     if (isLegacyThreeCol) {
       colMap = {
         nis: nisIdx >= 0 ? nisIdx : 0,
+        old_nis: -1,
         full_name: nameIdx >= 0 ? nameIdx : 1,
         gender: -1,
         class_name: classIdx >= 0 ? classIdx : 2,
@@ -175,18 +211,19 @@ function parseStudentsCsv(rawText: string): ParsedStudentRow[] {
     } else {
       colMap = {
         nis: nisIdx >= 0 ? nisIdx : 0,
+        old_nis: oldNisIdx,
         full_name: nameIdx >= 0 ? nameIdx : 1,
         gender: genderIdx,
-        class_name: classIdx >= 0 ? classIdx : genderIdx >= 0 ? 3 : 2,
+        class_name: classIdx,
         username: userIdx,
         password: passIdx,
         rfid_uid: rfidIdx,
       };
     }
   } else if (firstCells.length <= 3) {
-    // Legacy headerless 3-column CSV: NIS, Nama, Kelas
     colMap = {
       nis: 0,
+      old_nis: -1,
       full_name: 1,
       gender: -1,
       class_name: 2,
@@ -202,8 +239,10 @@ function parseStudentsCsv(rawText: string): ParsedStudentRow[] {
 
   return dataLines.map((line) => {
     const cols = splitCsvLine(line, delimiter);
+    const oldNisVal = readCol(cols, colMap.old_nis);
     return {
       nis: readCol(cols, colMap.nis),
+      ...(oldNisVal ? { old_nis: oldNisVal } : {}),
       full_name: readCol(cols, colMap.full_name),
       gender: readCol(cols, colMap.gender),
       class_name: readCol(cols, colMap.class_name),
@@ -214,6 +253,21 @@ function parseStudentsCsv(rawText: string): ParsedStudentRow[] {
   });
 }
 
+function formatMatchSource(matchBy?: BulkMatchBy): string {
+  switch (matchBy) {
+    case 'old_nis':
+      return 'Cocok via NIS Lama';
+    case 'rfid':
+      return 'Cocok via RFID';
+    case 'name_class':
+      return 'Cocok via Nama & Kelas';
+    case 'name':
+      return 'Cocok via Nama';
+    default:
+      return '';
+  }
+}
+
 export function BulkImportStudentsModal({
   open,
   onClose,
@@ -222,22 +276,19 @@ export function BulkImportStudentsModal({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [fileName, setFileName] = useState('');
   const [rows, setRows] = useState<ParsedStudentRow[]>([]);
-  const [updateExisting, setUpdateExisting] = useState(true);
-  const [resetBlankPassword, setResetBlankPassword] = useState(false);
+  // Primary upload mode: create_only (Upload Baru), fill_empty (Update Saja / Lengkapi Kosong), overwrite (Ubah Data Lama)
+  const [importMode, setImportMode] = useState<BulkImportMode>('create_only');
   const [downloading, setDownloading] = useState(false);
   const [validating, setValidating] = useState(false);
   const [validation, setValidation] = useState<ValidationResponse | null>(null);
   const [previewFilter, setPreviewFilter] = useState<PreviewFilter>('all');
   const [importing, setImporting] = useState(false);
+  const [progress, setProgress] = useState<BulkImportProgress | null>(null);
   const [error, setError] = useState('');
   const [result, setResult] = useState<BulkResult | null>(null);
 
   const runServerValidation = useCallback(
-    async (
-      targetRows: ParsedStudentRow[],
-      shouldUpdateExisting: boolean,
-      shouldResetBlankPassword: boolean
-    ) => {
+    async (targetRows: ParsedStudentRow[], targetMode: BulkImportMode) => {
       if (targetRows.length === 0) {
         setValidation(null);
         return;
@@ -248,8 +299,8 @@ export function BulkImportStudentsModal({
         const res = await apiFetch<ValidationResponse>('/api/students/bulk/validate', {
           method: 'POST',
           body: JSON.stringify({
-            updateExisting: shouldUpdateExisting,
-            resetBlankPassword: shouldResetBlankPassword,
+            importMode: targetMode,
+            resetBlankPassword: false,
             rows: targetRows,
           }),
         });
@@ -264,11 +315,11 @@ export function BulkImportStudentsModal({
     []
   );
 
-  // Re-validate automatically whenever file rows or update options change
+  // Re-validate automatically whenever file rows or import mode change
   useEffect(() => {
-    if (!open || rows.length === 0 || result) return;
-    void runServerValidation(rows, updateExisting, resetBlankPassword);
-  }, [open, rows, updateExisting, resetBlankPassword, result, runServerValidation]);
+    if (!open || rows.length === 0 || result || importing) return;
+    void runServerValidation(rows, importMode);
+  }, [open, rows, importMode, result, importing, runServerValidation]);
 
   const filteredItems = useMemo(() => {
     if (!validation) return [];
@@ -324,7 +375,6 @@ export function BulkImportStudentsModal({
       setError('Gagal membaca file dari perangkat Anda.');
     };
     reader.readAsText(file, 'UTF-8');
-    // Allow selecting the same file again after edits
     e.target.value = '';
   }
 
@@ -335,15 +385,27 @@ export function BulkImportStudentsModal({
 
     setImporting(true);
     setError('');
+    setProgress({
+      phase: 'preparing',
+      label: `Menyiapkan proses untuk ${rows.length} baris data siswa...`,
+      processed: 0,
+      total: rows.length,
+      percent: 2,
+      created: 0,
+      updated: 0,
+      skipped: 0,
+      failed: 0,
+    });
     try {
-      const res = await apiFetch<BulkResult>('/api/students/bulk', {
-        method: 'POST',
-        body: JSON.stringify({
-          updateExisting,
-          resetBlankPassword,
-          rows,
-        }),
-      });
+      const res = await bulkImportStudents(
+        {
+          importMode,
+          rows: rows as unknown as Array<Record<string, unknown>>,
+        },
+        (nextProgress) => {
+          setProgress(nextProgress);
+        }
+      );
       setResult(res);
       onImported(
         `Upload selesai: ${res.created} siswa baru ditambahkan, ${res.updated} diperbarui, ${res.skipped} dilewati.`
@@ -356,10 +418,12 @@ export function BulkImportStudentsModal({
   }
 
   function handleResetAndClose() {
+    if (importing) return;
     setFileName('');
     setRows([]);
     setValidation(null);
     setPreviewFilter('all');
+    setProgress(null);
     setResult(null);
     setError('');
     onClose();
@@ -368,6 +432,23 @@ export function BulkImportStudentsModal({
   const actionableCount = validation
     ? validation.summary.toCreate + validation.summary.toUpdate
     : 0;
+  const isUpdateIntent = importMode !== 'create_only';
+
+  function getSubmitLabel(): string {
+    if (importing) return 'Memproses...';
+    if (validating) return 'Memeriksa Data...';
+    if (!validation) return 'Upload Siswa';
+    if (validation.summary.toCreate > 0 && validation.summary.toUpdate > 0) {
+      return `Proses ${validation.summary.toCreate} Baru & ${validation.summary.toUpdate} Update`;
+    }
+    if (validation.summary.toUpdate > 0) {
+      return `Simpan ${validation.summary.toUpdate} Update Data`;
+    }
+    if (validation.summary.toCreate > 0) {
+      return `Tambah ${validation.summary.toCreate} Siswa Baru`;
+    }
+    return 'Tidak Ada Perubahan';
+  }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-3 sm:p-4">
@@ -376,16 +457,17 @@ export function BulkImportStudentsModal({
         <div className="flex items-start justify-between gap-3 px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-100 bg-gradient-to-r from-sky-50/70 via-white to-indigo-50/50">
           <div className="min-w-0 flex-1">
             <h2 className="text-sm sm:text-base font-bold text-slate-900 leading-snug break-words">
-              Upload & Update Masal Data Siswa (7 Kolom)
+              Upload Baru & Update Masal Data Siswa
             </h2>
             <p className="text-xs text-slate-600 mt-0.5 leading-relaxed break-words">
-              Format lengkap: NIS, Nama, Jenis Kelamin, Kelas, Username, Password (kosong = default NISN), dan Nomor RFID — dengan pengecekan otomatis sebelum diproses.
+              Pilih mode Upload Baru atau Update Data. Seluruh riwayat absensi siswa tetap aman dan tidak pernah berubah maupun tertukar saat data diperbarui.
             </p>
           </div>
           <button
             type="button"
+            disabled={importing}
             onClick={handleResetAndClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 shrink-0"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40 shrink-0"
             aria-label="Tutup modal"
           >
             <X className="h-4 w-4" />
@@ -394,24 +476,86 @@ export function BulkImportStudentsModal({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 sm:space-y-5">
-          {/* Step 1: Download Template */}
-          <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/50 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3.5">
+          {/* Step 1: Choose Upload Intent (Upload Baru vs Update Data) */}
+          <div className="space-y-2">
+            <div className="text-xs font-bold text-slate-900">
+              1. Pilih Jenis Proses Upload
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={importing}
+                onClick={() => setImportMode('create_only')}
+                className={`text-left rounded-xl border p-3.5 transition-all ${
+                  !isUpdateIntent
+                    ? 'border-emerald-400 bg-emerald-50/70 ring-2 ring-emerald-500/20'
+                    : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <div
+                    className={`flex h-7 w-7 items-center justify-center rounded-lg shrink-0 ${
+                      !isUpdateIntent
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    <FilePlus2 className="h-4 w-4" />
+                  </div>
+                  <div className="text-xs font-bold text-slate-900">Upload Data Baru</div>
+                </div>
+                <p className="mt-1.5 text-[11.5px] text-slate-600 leading-relaxed">
+                  Menambahkan siswa baru. Jika file berisi data siswa yang sudah ada, sistem akan menampilkan pilihan konfirmasi sebelum diproses.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                disabled={importing}
+                onClick={() => {
+                  if (!isUpdateIntent) setImportMode('fill_empty');
+                }}
+                className={`text-left rounded-xl border p-3.5 transition-all ${
+                  isUpdateIntent
+                    ? 'border-sky-400 bg-sky-50/70 ring-2 ring-sky-500/20'
+                    : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <div
+                    className={`flex h-7 w-7 items-center justify-center rounded-lg shrink-0 ${
+                      isUpdateIntent
+                        ? 'bg-sky-600 text-white'
+                        : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    <RefreshCw className="h-4 w-4" />
+                  </div>
+                  <div className="text-xs font-bold text-slate-900">Update Data Siswa</div>
+                </div>
+                <p className="mt-1.5 text-[11.5px] text-slate-600 leading-relaxed">
+                  Melengkapi kolom yang masih kosong (misal Nomor RFID) atau mengoreksi data keliru (seperti NIS/Nama/Kelas) tanpa mengubah riwayat absensi.
+                </p>
+              </button>
+            </div>
+          </div>
+
+          {/* Step 2: Download Template & Pick File */}
+          <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/45 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3.5">
             <div className="flex items-start gap-3 min-w-0 sm:flex-1">
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-100 text-emerald-700">
                 <FileSpreadsheet className="h-5 w-5" />
               </div>
               <div className="min-w-0 flex-1">
                 <div className="text-xs font-bold text-slate-900 break-words">
-                  1. Unduh Template Resmi (7 Kolom)
+                  2. Unduh Template & Unggah File CSV (Excel)
                 </div>
                 <p className="mt-1 text-[11.5px] text-slate-600 leading-relaxed break-words">
-                  Urutan kolom:{' '}
+                  Kolom standar:{' '}
                   <span className="font-mono font-semibold text-slate-800 break-words">
                     NIS, Nama, Jenis Kelamin, Kelas, Username, Password, Nomor RFID
                   </span>
-                  . Jika <span className="font-semibold">Username</span> atau{' '}
-                  <span className="font-semibold">Password</span> dikosongkan, sistem otomatis mengisi default menggunakan{' '}
-                  <span className="font-semibold text-emerald-800">NISN</span>.
+                  . Untuk update sebagian (misal isi RFID), kolom lain boleh dikosongkan dan tidak akan menghapus data lama.
                 </p>
               </div>
             </div>
@@ -426,11 +570,7 @@ export function BulkImportStudentsModal({
             </button>
           </div>
 
-          {/* Step 2: Upload File */}
           <div>
-            <div className="text-xs font-bold text-slate-900 mb-2">
-              2. Pilih File CSV / Excel (CSV UTF-8) yang Sudah Diisi
-            </div>
             <input
               ref={fileInputRef}
               type="file"
@@ -440,8 +580,9 @@ export function BulkImportStudentsModal({
             />
             <button
               type="button"
+              disabled={importing}
               onClick={() => fileInputRef.current?.click()}
-              className="w-full rounded-xl border-2 border-dashed border-slate-300 hover:border-sky-400 hover:bg-sky-50/40 px-4 py-5 text-center transition-colors"
+              className="w-full rounded-xl border-2 border-dashed border-slate-300 hover:border-sky-400 hover:bg-sky-50/40 disabled:opacity-60 disabled:cursor-not-allowed px-4 py-5 text-center transition-colors"
             >
               <Upload className="h-6 w-6 text-sky-600 mx-auto mb-1.5" />
               <div className="text-xs font-semibold text-slate-800">
@@ -459,6 +600,67 @@ export function BulkImportStudentsModal({
             <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-700 flex items-start gap-2">
               <AlertCircle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
               <span>{error}</span>
+            </div>
+          )}
+
+          {/* Live Upload / Update Progress Panel */}
+          {importing && progress && (
+            <div className="rounded-xl border border-sky-200 bg-gradient-to-br from-sky-50/90 via-white to-indigo-50/70 p-4 space-y-3 shadow-xs">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Loader2 className="h-4 w-4 text-sky-600 animate-spin shrink-0" />
+                  <span className="text-xs font-bold text-slate-900 truncate">
+                    {progress.label}
+                  </span>
+                </div>
+                <span className="text-sm font-extrabold text-sky-700 tabular-nums shrink-0">
+                  {progress.percent}%
+                </span>
+              </div>
+
+              {/* Animated Progress Bar */}
+              <div className="h-2.5 w-full rounded-full bg-slate-200/80 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-sky-500 via-indigo-500 to-emerald-500 transition-all duration-200 ease-out"
+                  style={{ width: `${progress.percent}%` }}
+                />
+              </div>
+
+              {/* Current Student & Live Counters */}
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-[11.5px] tabular-nums">
+                <div className="text-slate-600 truncate">
+                  {progress.currentName ? (
+                    <>
+                      Sedang diproses:{' '}
+                      <span className="font-semibold text-slate-900">
+                        {progress.currentName}
+                      </span>{' '}
+                      <span className="font-mono text-slate-500">({progress.currentNisn})</span>
+                    </>
+                  ) : (
+                    'Mohon tunggu, jangan tutup jendela ini hingga proses selesai...'
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  <span className="text-slate-700">
+                    Data: <strong>{progress.processed}/{progress.total}</strong>
+                  </span>
+                  <span className="text-emerald-700">
+                    Baru: <strong>{progress.created}</strong>
+                  </span>
+                  <span className="text-sky-700">
+                    Update: <strong>{progress.updated}</strong>
+                  </span>
+                  <span className="text-amber-700">
+                    Lewati: <strong>{progress.skipped}</strong>
+                  </span>
+                  {progress.failed > 0 && (
+                    <span className="text-rose-700">
+                      Error: <strong>{progress.failed}</strong>
+                    </span>
+                  )}
+                </div>
+              </div>
             </div>
           )}
 
@@ -482,6 +684,9 @@ export function BulkImportStudentsModal({
                   Dilewati: <strong>{result.skipped}</strong>
                 </span>
               </div>
+              <p className="text-[11.5px] text-emerald-800/90">
+                Seluruh riwayat absensi siswa sebelumnya tetap terjaga utuh dan otomatis mengikuti data siswa terbaru.
+              </p>
               {result.errors.length > 0 && (
                 <div className="mt-2 max-h-32 overflow-y-auto rounded-lg border border-amber-200 bg-white p-2.5 text-[11.5px] text-amber-900 space-y-1">
                   {result.errors.map((e, i) => (
@@ -494,20 +699,20 @@ export function BulkImportStudentsModal({
             </div>
           )}
 
-          {/* Step 3: Server Pre-Check & Preview */}
+          {/* Step 3: Existing Data Confirmation + Validation Preview */}
           {rows.length > 0 && !result && (
             <div className="space-y-3.5">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
                 <div className="flex items-center gap-2 min-w-0">
                   <ShieldCheck className="h-4 w-4 text-sky-600 shrink-0" />
                   <span className="text-xs font-bold text-slate-900 break-words">
-                    3. Hasil Pengecekan Data Sebelum Upload / Update ({rows.length} baris)
+                    3. Pengecekan & Konfirmasi Data ({rows.length} baris)
                   </span>
                 </div>
                 <button
                   type="button"
-                  disabled={validating}
-                  onClick={() => void runServerValidation(rows, updateExisting, resetBlankPassword)}
+                  disabled={validating || importing}
+                  onClick={() => void runServerValidation(rows, importMode)}
                   className="inline-flex w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${validating ? 'animate-spin text-sky-600' : ''}`} />
@@ -515,30 +720,124 @@ export function BulkImportStudentsModal({
                 </button>
               </div>
 
-              {/* Options */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 flex flex-col sm:flex-row sm:flex-wrap gap-3 sm:items-center sm:justify-between">
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={updateExisting}
-                    onChange={(e) => setUpdateExisting(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
-                  />
-                  <span>Perbarui data siswa jika NIS sudah terdaftar</span>
-                </label>
+              {validating && !importing && (
+                <div className="rounded-xl border border-sky-200 bg-sky-50/60 px-4 py-3 flex items-center gap-2.5 text-xs text-sky-800">
+                  <Loader2 className="h-4 w-4 text-sky-600 animate-spin shrink-0" />
+                  <span>Memeriksa {rows.length} baris data siswa terhadap database...</span>
+                </div>
+              )}
 
-                {updateExisting && (
-                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={resetBlankPassword}
-                      onChange={(e) => setResetBlankPassword(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
-                    />
-                    <span>Reset password ke default (NISN) jika kolom Password dikosongkan saat update</span>
-                  </label>
-                )}
-              </div>
+              {/* Automatic Confirmation Panel whenever existing students are found (or when in Update mode) */}
+              {validation && (validation.summary.existingMatched > 0 || isUpdateIntent) && (
+                <div className="rounded-xl border border-amber-300/90 bg-amber-50/70 p-4 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-bold text-amber-950">
+                        {validation.summary.existingMatched > 0
+                          ? `Konfirmasi: Ditemukan ${validation.summary.existingMatched} Data Siswa yang Sudah Terdaftar`
+                          : 'Pengaturan Mode Update Data Siswa'}
+                      </div>
+                      <p className="mt-0.5 text-[11.5px] text-amber-900/90 leading-relaxed">
+                        Pilih apakah data yang sudah ada ingin dilewati, hanya dilengkapi kolom kosongnya (seperti Nomor RFID), atau diubah dengan data baru. Hanya kolom yang berbeda yang diperbarui, dan riwayat absensi siswa tetap aman.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                    <button
+                      type="button"
+                      disabled={importing}
+                      onClick={() => setImportMode('create_only')}
+                      className={`text-left rounded-xl border p-3 transition-all ${
+                        importMode === 'create_only'
+                          ? 'border-amber-500 bg-white ring-2 ring-amber-400/35 shadow-xs'
+                          : 'border-amber-200/80 bg-white/75 hover:bg-white'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-900">
+                          Lewati Data Lama
+                        </span>
+                        <span
+                          className={`h-3.5 w-3.5 rounded-full border-2 shrink-0 ${
+                            importMode === 'create_only'
+                              ? 'border-amber-600 bg-amber-600'
+                              : 'border-slate-300'
+                          }`}
+                        />
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-600 leading-relaxed">
+                        Mode Upload Baru saja. Siswa yang sudah terdaftar dilewati, hanya siswa baru yang ditambahkan.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={importing}
+                      onClick={() => setImportMode('fill_empty')}
+                      className={`text-left rounded-xl border p-3 transition-all ${
+                        importMode === 'fill_empty'
+                          ? 'border-sky-500 bg-white ring-2 ring-sky-400/35 shadow-xs'
+                          : 'border-amber-200/80 bg-white/75 hover:bg-white'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-900">
+                          Update Saja (Isi Kosong)
+                        </span>
+                        <span
+                          className={`h-3.5 w-3.5 rounded-full border-2 shrink-0 ${
+                            importMode === 'fill_empty'
+                              ? 'border-sky-600 bg-sky-600'
+                              : 'border-slate-300'
+                          }`}
+                        />
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-600 leading-relaxed">
+                        Hanya melengkapi kolom yang masih kosong (misal Nomor RFID belum terisi). Data lama yang sudah ada tidak diubah.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={importing}
+                      onClick={() => setImportMode('overwrite')}
+                      className={`text-left rounded-xl border p-3 transition-all ${
+                        importMode === 'overwrite'
+                          ? 'border-indigo-500 bg-white ring-2 ring-indigo-400/35 shadow-xs'
+                          : 'border-amber-200/80 bg-white/75 hover:bg-white'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-900">
+                          Ubah Data Lama
+                        </span>
+                        <span
+                          className={`h-3.5 w-3.5 rounded-full border-2 shrink-0 ${
+                            importMode === 'overwrite'
+                              ? 'border-indigo-600 bg-indigo-600'
+                              : 'border-slate-300'
+                          }`}
+                        />
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-600 leading-relaxed">
+                        Mengoreksi/mengubah data yang keliru (NIS, Nama, Kelas, JK, RFID) dengan data baru. Riwayat absensi tetap utuh.
+                      </p>
+                    </button>
+                  </div>
+
+                  <div className="rounded-lg border border-emerald-200/80 bg-emerald-50/80 px-3 py-2 text-[11.5px] text-emerald-900 flex items-start gap-2">
+                    <Lock className="h-3.5 w-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Perlindungan Password Aktif:</strong>{' '}
+                      {validation.summary.protectedPasswords && validation.summary.protectedPasswords > 0
+                        ? `${validation.summary.protectedPasswords} siswa yang sudah mengganti password default ke password baru otomatis dilindungi dan tidak akan direset kembali ke default saat update.`
+                        : 'Siswa yang sudah mengganti password default ke password baru otomatis dilindungi dan tidak akan direset kembali ke default saat update.'}
+                    </span>
+                  </div>
+                </div>
+              )}
 
               {/* Validation Summary Strip */}
               {validation && (
@@ -569,6 +868,19 @@ export function BulkImportStudentsModal({
                       </div>
                     </div>
                   </div>
+
+                  {/* Attendance History Protection Callout for NIS Corrections / Swaps */}
+                  {validation.summary.nisCorrections > 0 && (
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-900 flex items-start gap-2">
+                      <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
+                      <span>
+                        <strong>
+                          Terdeteksi {validation.summary.nisCorrections} koreksi/pertukaran NIS — Riwayat Absensi Aman:
+                        </strong>{' '}
+                        Hanya nomor NIS dan kolom yang keliru yang diperbarui pada ID siswa yang sama. Data riwayat absensi masing-masing siswa tidak akan berubah maupun tertukar.
+                      </span>
+                    </div>
+                  )}
 
                   {validation.summary.newClasses.length > 0 && (
                     <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/60 px-3.5 py-2.5 text-xs text-indigo-900 flex items-start gap-2">
@@ -644,13 +956,26 @@ export function BulkImportStudentsModal({
                                   : item.action === 'skip'
                                     ? 'bg-amber-50/40'
                                     : '';
+                            const matchBadge = formatMatchSource(item.match_by);
                             return (
                               <tr key={item.row} className={rowBg}>
                                 <td className="py-2 px-2.5 text-center font-mono text-slate-400 tabular-nums">
                                   {item.row}
                                 </td>
                                 <td className="py-2 px-3 font-mono text-slate-700 tabular-nums whitespace-nowrap">
-                                  {item.nisn || '-'}
+                                  {item.is_nis_correction && item.existing_nisn ? (
+                                    <span className="inline-flex items-center gap-1">
+                                      <span className="line-through text-slate-400">
+                                        {item.existing_nisn}
+                                      </span>
+                                      <ArrowRight className="h-3 w-3 text-indigo-500 shrink-0" />
+                                      <span className="font-bold text-indigo-700">
+                                        {item.nisn}
+                                      </span>
+                                    </span>
+                                  ) : (
+                                    item.nisn || '-'
+                                  )}
                                 </td>
                                 <td className="py-2 px-3 font-medium text-slate-900 whitespace-nowrap">
                                   {item.full_name || '-'}
@@ -666,13 +991,24 @@ export function BulkImportStudentsModal({
                                 </td>
                                 <td className="py-2 px-3 whitespace-nowrap">
                                   <span className="inline-flex items-center gap-1 text-[11px] font-medium">
-                                    <KeyRound className="h-3 w-3 text-slate-400 shrink-0" />
-                                    {item.password_mode === 'custom' ? (
-                                      <span className="text-emerald-700">Kustom (••••)</span>
-                                    ) : item.password_mode === 'keep_existing' ? (
-                                      <span className="text-slate-500">Tetap</span>
+                                    {item.password_protected ? (
+                                      <>
+                                        <Lock className="h-3 w-3 text-emerald-600 shrink-0" />
+                                        <span className="text-emerald-700 font-semibold">
+                                          Terjaga (Password Baru)
+                                        </span>
+                                      </>
                                     ) : (
-                                      <span className="text-sky-700">Default (NISN)</span>
+                                      <>
+                                        <KeyRound className="h-3 w-3 text-slate-400 shrink-0" />
+                                        {item.password_mode === 'custom' ? (
+                                          <span className="text-emerald-700">Kustom (••••)</span>
+                                        ) : item.password_mode === 'keep_existing' ? (
+                                          <span className="text-slate-500">Tetap</span>
+                                        ) : (
+                                          <span className="text-sky-700">Default (NISN)</span>
+                                        )}
+                                      </>
                                     )}
                                   </span>
                                 </td>
@@ -686,7 +1022,7 @@ export function BulkImportStudentsModal({
                                     <span className="text-slate-400 font-sans">-</span>
                                   )}
                                 </td>
-                                <td className="py-2 px-3 min-w-[210px]">
+                                <td className="py-2 px-3 min-w-[230px]">
                                   {item.action === 'create' && (
                                     <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
                                       <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
@@ -695,7 +1031,16 @@ export function BulkImportStudentsModal({
                                   )}
                                   {item.action === 'update' && (
                                     <div className="text-sky-800">
-                                      <span className="font-semibold">Update</span>
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="font-semibold">
+                                          {item.is_nis_correction ? 'Koreksi NIS' : 'Update'}
+                                        </span>
+                                        {matchBadge && (
+                                          <span className="text-[10.5px] font-medium text-indigo-700">
+                                            ({matchBadge})
+                                          </span>
+                                        )}
+                                      </div>
                                       {item.reason && (
                                         <span className="text-[11px] text-sky-700 block">
                                           {item.reason}
@@ -724,7 +1069,7 @@ export function BulkImportStudentsModal({
                   </div>
                   {filteredItems.length > 100 && (
                     <p className="text-[11px] text-slate-500">
-                      Menampilkan 100 baris pertama dari {filteredItems.length} baris pada filter ini. Seluruh baris tetap diperiksa oleh server.
+                      Menampilkan 100 baris pertama dari {filteredItems.length} baris pada filter ini. Seluruh baris tetap diperiksa oleh sistem.
                     </p>
                   )}
                 </>
@@ -738,13 +1083,14 @@ export function BulkImportStudentsModal({
           <div className="text-[11.5px] text-slate-500 leading-relaxed break-words">
             {validation && !result && validation.summary.invalid > 0
               ? `${validation.summary.invalid} baris error/bentrok akan dilewati otomatis saat proses berjalan.`
-              : 'Password yang dikosongkan otomatis menggunakan NISN siswa.'}
+              : 'Riwayat absensi siswa terikat pada ID internal, sehingga tetap aman saat NIS atau data lain diperbarui.'}
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2.5 w-full sm:w-auto">
             <button
               type="button"
+              disabled={importing}
               onClick={handleResetAndClose}
-              className="flex-1 sm:flex-none rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-4 py-2 text-xs font-semibold text-slate-700 whitespace-nowrap"
+              className="flex-1 sm:flex-none rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-slate-700 whitespace-nowrap"
             >
               {result ? 'Tutup' : 'Batal'}
             </button>
@@ -755,15 +1101,15 @@ export function BulkImportStudentsModal({
                 onClick={() => void handleImport()}
                 className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-sky-500 to-indigo-600 hover:from-sky-600 hover:to-indigo-700 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white shadow-xs transition-all whitespace-nowrap"
               >
-                <Upload className="h-3.5 w-3.5 shrink-0" />
+                {importing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Upload className="h-3.5 w-3.5 shrink-0" />
+                )}
                 <span>
-                  {importing
-                    ? 'Memproses...'
-                    : validating
-                      ? 'Memeriksa Data...'
-                      : validation
-                        ? `Proses ${validation.summary.toCreate} Baru & ${validation.summary.toUpdate} Update`
-                        : 'Upload Siswa'}
+                  {importing && progress
+                    ? `Memproses ${progress.percent}% (${progress.processed}/${progress.total})`
+                    : getSubmitLabel()}
                 </span>
               </button>
             )}

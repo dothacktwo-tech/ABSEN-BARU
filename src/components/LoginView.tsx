@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Clock,
   Eye,
   EyeOff,
   HelpCircle,
@@ -22,6 +23,8 @@ interface LoginViewProps {
   schoolName: string;
   schoolAddress?: string;
   createdBy?: string;
+  sessionNotice?: string | null;
+  onDismissSessionNotice?: () => void;
   onAuthenticated: (user: AuthUser) => void;
   onBackToKiosk?: () => void;
 }
@@ -31,10 +34,16 @@ export function LoginView({
   schoolName,
   schoolAddress,
   createdBy,
+  sessionNotice,
+  onDismissSessionNotice,
   onAuthenticated,
   onBackToKiosk,
 }: LoginViewProps) {
   const [mode, setMode] = useState<LoginMode>(initialMode);
+
+  useEffect(() => {
+    setMode(initialMode);
+  }, [initialMode]);
 
   // Staff fields
   const [email, setEmail] = useState('');
@@ -273,6 +282,24 @@ export function LoginView({
                   : 'Masukkan username akun Anda (tanpa perlu domain email) dan password untuk melanjutkan.'}
               </p>
             </div>
+
+            {sessionNotice && (
+              <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-900 flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2">
+                  <Clock className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span className="leading-relaxed">{sessionNotice}</span>
+                </div>
+                {onDismissSessionNotice && (
+                  <button
+                    type="button"
+                    onClick={onDismissSessionNotice}
+                    className="text-[11px] font-semibold text-amber-700 hover:text-amber-900 shrink-0"
+                  >
+                    Tutup
+                  </button>
+                )}
+              </div>
+            )}
 
             {error && (
               <div className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-700">

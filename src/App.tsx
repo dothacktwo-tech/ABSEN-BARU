@@ -1,8 +1,15 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, Menu, Monitor, Printer } from 'lucide-react';
-import { LoginView } from './components/LoginView';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Clock, LogOut, Menu, Monitor, Printer } from 'lucide-react';
+import { LoginView, type LoginMode } from './components/LoginView';
 import { apiFetch, setAuthToken } from './lib/api';
 import { DEFAULT_MENU_ITEMS } from './lib/defaultMenu';
+import {
+  AUTH_SESSION_STORAGE_KEY,
+  clearPersistedSession,
+  readPersistedSession,
+  updatePersistedActivePage,
+  updatePersistedLastActivity,
+} from './lib/sessionStore';
 import {
   clearStudentDashboardCache,
   clearStudentSessionProfile,
@@ -15,11 +22,13 @@ const DEFAULT_SCHOOL_NAME = 'SMAN 1 Lumbung';
 const DEFAULT_SCHOOL_ADDRESS =
   'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258';
 const DEFAULT_CREATED_BY = 'Tim IT Sekolah';
+const DEFAULT_STUDENT_IDLE_MINUTES = 15;
 
 interface CachedSchoolMeta {
   schoolName: string;
   schoolAddress: string;
   createdBy: string;
+  studentIdleTimeoutMinutes: number;
 }
 
 function readCachedSchoolMeta(): CachedSchoolMeta {
@@ -29,6 +38,7 @@ function readCachedSchoolMeta(): CachedSchoolMeta {
         schoolName: DEFAULT_SCHOOL_NAME,
         schoolAddress: DEFAULT_SCHOOL_ADDRESS,
         createdBy: DEFAULT_CREATED_BY,
+        studentIdleTimeoutMinutes: DEFAULT_STUDENT_IDLE_MINUTES,
       };
     }
     const raw = window.localStorage.getItem(SCHOOL_META_CACHE_KEY);
@@ -37,19 +47,28 @@ function readCachedSchoolMeta(): CachedSchoolMeta {
         schoolName: DEFAULT_SCHOOL_NAME,
         schoolAddress: DEFAULT_SCHOOL_ADDRESS,
         createdBy: DEFAULT_CREATED_BY,
+        studentIdleTimeoutMinutes: DEFAULT_STUDENT_IDLE_MINUTES,
       };
     }
     const parsed = JSON.parse(raw) as Partial<CachedSchoolMeta>;
+    const idleMin =
+      typeof parsed.studentIdleTimeoutMinutes === 'number' &&
+      Number.isFinite(parsed.studentIdleTimeoutMinutes) &&
+      parsed.studentIdleTimeoutMinutes >= 0
+        ? parsed.studentIdleTimeoutMinutes
+        : DEFAULT_STUDENT_IDLE_MINUTES;
     return {
       schoolName: parsed.schoolName?.trim() || DEFAULT_SCHOOL_NAME,
       schoolAddress: parsed.schoolAddress?.trim() || DEFAULT_SCHOOL_ADDRESS,
       createdBy: parsed.createdBy?.trim() || DEFAULT_CREATED_BY,
+      studentIdleTimeoutMinutes: idleMin,
     };
   } catch {
     return {
       schoolName: DEFAULT_SCHOOL_NAME,
       schoolAddress: DEFAULT_SCHOOL_ADDRESS,
       createdBy: DEFAULT_CREATED_BY,
+      studentIdleTimeoutMinutes: DEFAULT_STUDENT_IDLE_MINUTES,
     };
   }
 }
@@ -134,16 +153,32 @@ function ViewLoadingFallback() {
 
 export default function App() {
   const [initialMeta] = useState<CachedSchoolMeta>(() => readCachedSchoolMeta());
+  const [initialSession] = useState(() => readPersistedSession());
   const [bootError, setBootError] = useState<string | null>(() => getInitialSupabaseConfigError());
   const [schoolName, setSchoolName] = useState(initialMeta.schoolName);
   const [schoolAddress, setSchoolAddress] = useState(initialMeta.schoolAddress);
   const [createdBy, setCreatedBy] = useState(initialMeta.createdBy);
-  const [user, setUser] = useState<AuthUser | null>(null);
+  const [studentIdleTimeoutMinutes, setStudentIdleTimeoutMinutes] = useState(
+    initialMeta.studentIdleTimeoutMinutes
+  );
+  const [user, setUser] = useState<AuthUser | null>(() => {
+    if (initialSession?.user.role === 'student') {
+      saveStudentSessionProfile(initialSession.user);
+    }
+    return initialSession?.user ?? null;
+  });
   const [kioskActive, setKioskActive] = useState(false);
   const [menuItems, setMenuItems] = useState<MenuItemConfig[]>(DEFAULT_MENU_ITEMS);
-  const [activePage, setActivePage] = useState('dashboard');
+  const [activePage, setActivePage] = useState(() => initialSession?.activePage || 'dashboard');
   const [registerSignal, setRegisterSignal] = useState(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [loginModeHint, setLoginModeHint] = useState<LoginMode>('staff');
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+
+  // Student idle auto-logout countdown state
+  const [idleWarningSeconds, setIdleWarningSeconds] = useState<number | null>(null);
+  const lastStudentActivityRef = useRef<number>(initialSession?.lastActivityAt ?? Date.now());
+  const lastActivityPersistRef = useRef<number>(0);
 
   useEffect(() => {
     if (schoolName) {
@@ -157,6 +192,7 @@ export default function App() {
         schoolName: string;
         schoolAddress?: string;
         createdBy?: string;
+        studentIdleTimeoutMinutes?: number;
         supabaseError?: string | null;
       }>('/api/auth/status');
       const nextSchoolName = status.schoolName || DEFAULT_SCHOOL_NAME;
@@ -165,6 +201,12 @@ export default function App() {
         typeof status.schoolAddress === 'string' ? status.schoolAddress : currentMeta.schoolAddress;
       const nextCreatedBy =
         typeof status.createdBy === 'string' ? status.createdBy : currentMeta.createdBy;
+      const nextIdleMinutes =
+        typeof status.studentIdleTimeoutMinutes === 'number' &&
+        Number.isFinite(status.studentIdleTimeoutMinutes) &&
+        status.studentIdleTimeoutMinutes >= 0
+          ? status.studentIdleTimeoutMinutes
+          : currentMeta.studentIdleTimeoutMinutes;
 
       setSchoolName(nextSchoolName);
       if (typeof status.schoolAddress === 'string') {
@@ -173,10 +215,12 @@ export default function App() {
       if (typeof status.createdBy === 'string') {
         setCreatedBy(status.createdBy);
       }
+      setStudentIdleTimeoutMinutes(nextIdleMinutes);
       saveCachedSchoolMeta({
         schoolName: nextSchoolName,
         schoolAddress: nextSchoolAddress,
         createdBy: nextCreatedBy,
+        studentIdleTimeoutMinutes: nextIdleMinutes,
       });
       setBootError(status.supabaseError || getInitialSupabaseConfigError() || null);
     } catch (err) {
@@ -189,8 +233,9 @@ export default function App() {
     }
   }, []);
 
-  // Refresh school metadata & warm Supabase chunk AFTER first paint so LoginView renders instantaneously
+  // Only call /api/auth/status on boot when not already logged in as staff (staff loads /api/settings directly)
   useEffect(() => {
+    if (initialSession && initialSession.user.role !== 'student') return;
     const win = window as Window & {
       requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
       cancelIdleCallback?: (id: number) => void;
@@ -205,13 +250,18 @@ export default function App() {
       void fetchAuthStatus();
     }, 150);
     return () => window.clearTimeout(timer);
-  }, [fetchAuthStatus]);
+  }, [fetchAuthStatus, initialSession]);
 
   const loadWorkspaceMeta = useCallback(async () => {
     try {
       const [menuRes, settingsRes] = await Promise.all([
         apiFetch<{ items: MenuItemConfig[] }>('/api/menu'),
-        apiFetch<{ school_name: string; school_address?: string; created_by?: string }>('/api/settings'),
+        apiFetch<{
+          school_name: string;
+          school_address?: string;
+          created_by?: string;
+          student_idle_timeout_minutes?: number;
+        }>('/api/settings'),
       ]);
       setMenuItems(menuRes.items);
       const nextSchoolName = settingsRes.school_name || schoolName;
@@ -219,45 +269,200 @@ export default function App() {
         typeof settingsRes.school_address === 'string' ? settingsRes.school_address : schoolAddress;
       const nextCreatedBy =
         typeof settingsRes.created_by === 'string' ? settingsRes.created_by : createdBy;
-      if (settingsRes.school_name) {
-        setSchoolName(settingsRes.school_name);
-      }
-      if (typeof settingsRes.school_address === 'string') {
-        setSchoolAddress(settingsRes.school_address);
-      }
-      if (typeof settingsRes.created_by === 'string') {
-        setCreatedBy(settingsRes.created_by);
-      }
+      const nextIdleMinutes =
+        typeof settingsRes.student_idle_timeout_minutes === 'number' &&
+        Number.isFinite(settingsRes.student_idle_timeout_minutes)
+          ? settingsRes.student_idle_timeout_minutes
+          : studentIdleTimeoutMinutes;
+
+      if (settingsRes.school_name) setSchoolName(settingsRes.school_name);
+      if (typeof settingsRes.school_address === 'string') setSchoolAddress(settingsRes.school_address);
+      if (typeof settingsRes.created_by === 'string') setCreatedBy(settingsRes.created_by);
+      setStudentIdleTimeoutMinutes(nextIdleMinutes);
       saveCachedSchoolMeta({
         schoolName: nextSchoolName,
         schoolAddress: nextSchoolAddress,
         createdBy: nextCreatedBy,
+        studentIdleTimeoutMinutes: nextIdleMinutes,
       });
     } catch (err) {
       console.error('Failed to load workspace metadata:', err);
     }
-  }, [createdBy, schoolAddress, schoolName]);
+  }, [createdBy, schoolAddress, schoolName, studentIdleTimeoutMinutes]);
+
+  const handleSelectPage = useCallback((pageId: string) => {
+    setActivePage(pageId);
+    updatePersistedActivePage(pageId);
+  }, []);
+
+  const handleLogout = useCallback(
+    (reason: 'manual' | 'idle' = 'manual', idleDurationMinutes?: number) => {
+      const wasStudent = user?.role === 'student' || initialSession?.user.role === 'student';
+      clearPersistedSession();
+      setAuthToken(null);
+      clearStudentSessionProfile();
+      clearStudentDashboardCache();
+      setIdleWarningSeconds(null);
+      setUser(null);
+      setKioskActive(false);
+      setActivePage('dashboard');
+      if (reason === 'idle') {
+        const mins = idleDurationMinutes ?? studentIdleTimeoutMinutes;
+        setLoginModeHint('student');
+        setSessionNotice(
+          `Sesi login siswa ditutup otomatis karena tidak ada aktivitas selama ${mins} menit. Silakan login kembali untuk melanjutkan.`
+        );
+      } else {
+        setLoginModeHint(wasStudent ? 'student' : 'staff');
+        setSessionNotice(null);
+      }
+      void fetchAuthStatus();
+    },
+    [fetchAuthStatus, initialSession, studentIdleTimeoutMinutes, user?.role]
+  );
+
+  // Student idle auto-logout monitor (configurable by Admin; 0 = disabled)
+  useEffect(() => {
+    if (!user || user.role !== 'student' || studentIdleTimeoutMinutes <= 0) {
+      setIdleWarningSeconds(null);
+      return;
+    }
+
+    const timeoutMs = studentIdleTimeoutMinutes * 60 * 1000;
+    const warningWindowMs = Math.min(60_000, Math.max(15_000, Math.floor(timeoutMs * 0.25)));
+
+    // Respect persisted lastActivityAt on page reload so idle sessions close cleanly even after sleeping/reopening tab
+    const persisted = readPersistedSession();
+    const baseActivity =
+      persisted && persisted.user.id === user.id && persisted.lastActivityAt
+        ? persisted.lastActivityAt
+        : Date.now();
+    lastStudentActivityRef.current = baseActivity;
+
+    if (Date.now() - baseActivity >= timeoutMs) {
+      handleLogout('idle', studentIdleTimeoutMinutes);
+      return;
+    }
+
+    const markActivity = () => {
+      const now = Date.now();
+      lastStudentActivityRef.current = now;
+      setIdleWarningSeconds((prev) => (prev !== null ? null : prev));
+      if (now - lastActivityPersistRef.current >= 4000) {
+        lastActivityPersistRef.current = now;
+        updatePersistedLastActivity(now);
+      }
+    };
+
+    const events: Array<keyof WindowEventMap> = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'touchstart',
+      'scroll',
+      'click',
+    ];
+    for (const ev of events) {
+      window.addEventListener(ev, markActivity, { passive: true });
+    }
+
+    const intervalId = window.setInterval(() => {
+      const elapsed = Date.now() - lastStudentActivityRef.current;
+      const remaining = timeoutMs - elapsed;
+      if (remaining <= 0) {
+        window.clearInterval(intervalId);
+        handleLogout('idle', studentIdleTimeoutMinutes);
+        return;
+      }
+      if (remaining <= warningWindowMs) {
+        setIdleWarningSeconds(Math.max(1, Math.ceil(remaining / 1000)));
+      } else {
+        setIdleWarningSeconds((prev) => (prev !== null ? null : prev));
+      }
+    }, 1000);
+
+    return () => {
+      window.clearInterval(intervalId);
+      for (const ev of events) {
+        window.removeEventListener(ev, markActivity);
+      }
+    };
+  }, [user, studentIdleTimeoutMinutes, handleLogout]);
+
+  // Verify restored session against live database after refresh (revokes deleted/deactivated/password-changed accounts)
+  useEffect(() => {
+    if (!initialSession) return;
+    let cancelled = false;
+
+    if (initialSession.user.role !== 'student') {
+      void loadWorkspaceMeta();
+    }
+
+    void (async () => {
+      try {
+        const res = await apiFetch<{ user: AuthUser }>('/api/auth/me');
+        if (cancelled) return;
+        setUser(res.user);
+        if (res.user.role === 'student') {
+          saveStudentSessionProfile(res.user);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        const status = (err as Error & { status?: number })?.status;
+        if (status === 401 || status === 403) {
+          handleLogout('manual');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [initialSession, loadWorkspaceMeta, handleLogout]);
+
+  // Sync sign-out cleanly across multiple open browser tabs
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === AUTH_SESSION_STORAGE_KEY && !e.newValue) {
+        setAuthToken(null);
+        clearStudentSessionProfile();
+        clearStudentDashboardCache();
+        setIdleWarningSeconds(null);
+        setUser(null);
+        setKioskActive(false);
+        setActivePage('dashboard');
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
   function handleAuthenticated(authenticatedUser: AuthUser) {
+    const now = Date.now();
+    lastStudentActivityRef.current = now;
+    lastActivityPersistRef.current = now;
+    updatePersistedLastActivity(now);
+    setSessionNotice(null);
+    setIdleWarningSeconds(null);
     setUser(authenticatedUser);
     setKioskActive(false);
     setActivePage('dashboard');
+    updatePersistedActivePage('dashboard');
     if (authenticatedUser.role === 'student') {
       saveStudentSessionProfile(authenticatedUser);
+      void fetchAuthStatus();
     } else {
       clearStudentSessionProfile();
       void loadWorkspaceMeta();
     }
   }
 
-  function handleLogout() {
-    setAuthToken(null);
-    clearStudentSessionProfile();
-    clearStudentDashboardCache();
-    setUser(null);
-    setKioskActive(false);
-    setActivePage('dashboard');
-    void fetchAuthStatus();
+  function handleKeepStudentSessionAlive() {
+    const now = Date.now();
+    lastStudentActivityRef.current = now;
+    lastActivityPersistRef.current = now;
+    updatePersistedLastActivity(now);
+    setIdleWarningSeconds(null);
   }
 
   // Always require login first — Kiosk mode is never publicly exposed before login
@@ -271,10 +476,12 @@ export default function App() {
           </div>
         )}
         <LoginView
-          initialMode="staff"
+          initialMode={loginModeHint}
           schoolName={schoolName}
           schoolAddress={schoolAddress}
           createdBy={createdBy}
+          sessionNotice={sessionNotice}
+          onDismissSessionNotice={() => setSessionNotice(null)}
           onAuthenticated={handleAuthenticated}
         />
       </>
@@ -283,9 +490,57 @@ export default function App() {
 
   if (user.role === 'student') {
     return (
-      <Suspense fallback={<ViewLoadingFallback />}>
-        <StudentDashboardView user={user} onLogout={handleLogout} />
-      </Suspense>
+      <>
+        <Suspense fallback={<ViewLoadingFallback />}>
+          <StudentDashboardView user={user} onLogout={() => handleLogout('manual')} />
+        </Suspense>
+
+        {idleWarningSeconds !== null && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-[2px] p-4">
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="w-full max-w-md rounded-2xl border border-amber-200 bg-white p-6 shadow-2xl"
+            >
+              <div className="flex items-start gap-3">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-amber-200 bg-amber-50 text-amber-600">
+                  <Clock className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">
+                    Sesi Akan Ditutup Otomatis
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                    Tidak ada aktivitas terdeteksi pada portal siswa. Demi keamanan akun Anda, sesi akan keluar otomatis dalam{' '}
+                    <strong className="font-mono text-amber-700 tabular-nums">
+                      {idleWarningSeconds} detik
+                    </strong>
+                    .
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-6 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => handleLogout('manual')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 transition-colors"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>Keluar Sekarang</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleKeepStudentSessionAlive}
+                  className="rounded-lg bg-sky-600 hover:bg-sky-700 px-4 py-2 text-xs font-semibold text-white transition-colors"
+                >
+                  Tetap Masuk
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </>
     );
   }
 
@@ -298,7 +553,7 @@ export default function App() {
         <KioskView
           operator={user}
           onBackToDashboard={() => setKioskActive(false)}
-          onLogout={handleLogout}
+          onLogout={() => handleLogout('manual')}
         />
       </Suspense>
     );
@@ -314,8 +569,8 @@ export default function App() {
           user={user}
           menuItems={menuItems}
           activePage={activePage}
-          onSelectPage={setActivePage}
-          onLogout={handleLogout}
+          onSelectPage={handleSelectPage}
+          onLogout={() => handleLogout('manual')}
           mobileOpen={mobileMenuOpen}
           onCloseMobile={() => setMobileMenuOpen(false)}
         />
@@ -349,7 +604,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setActivePage('students');
+                  handleSelectPage('students');
                   setRegisterSignal((prev) => prev + 1);
                 }}
                 className="hidden sm:inline-flex items-center justify-center rounded-lg border border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100/80 px-3 py-2 text-xs font-semibold text-indigo-700 transition-colors whitespace-nowrap shrink-0"
@@ -370,7 +625,7 @@ export default function App() {
             {user.role === 'teacher' && activePage !== 'reports' && (
               <button
                 type="button"
-                onClick={() => setActivePage('reports')}
+                onClick={() => handleSelectPage('reports')}
                 className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50/70 hover:bg-teal-100/80 px-3 py-2 text-xs font-semibold text-teal-700 transition-colors whitespace-nowrap shrink-0"
               >
                 <Printer className="h-3.5 w-3.5 shrink-0" />
@@ -384,14 +639,14 @@ export default function App() {
         <main className="flex-1 min-w-0 p-3.5 sm:p-6 lg:p-8 max-w-[1360px] w-full mx-auto print:p-0 print:max-w-none">
           <Suspense fallback={<ViewLoadingFallback />}>
             {activePage === 'dashboard' && (
-              <DashboardView currentUser={user} onNavigate={setActivePage} />
+              <DashboardView currentUser={user} onNavigate={handleSelectPage} />
             )}
             {activePage === 'classes' && <ClassesView currentUser={user} />}
             {activePage === 'students' && (
               <StudentsView
                 currentUser={user}
                 openRegisterSignal={registerSignal}
-                onOpenStudentReport={() => setActivePage('student-reports')}
+                onOpenStudentReport={() => handleSelectPage('student-reports')}
               />
             )}
             {activePage === 'manual' && canOperateKiosk && <ManualAttendanceView currentUser={user} />}
@@ -408,6 +663,9 @@ export default function App() {
                   setSchoolName(meta.school_name);
                   if (meta.school_address !== undefined) setSchoolAddress(meta.school_address);
                   if (meta.created_by !== undefined) setCreatedBy(meta.created_by);
+                  if (meta.student_idle_timeout_minutes !== undefined) {
+                    setStudentIdleTimeoutMinutes(meta.student_idle_timeout_minutes);
+                  }
                 }}
               />
             )}

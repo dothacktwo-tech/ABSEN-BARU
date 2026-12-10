@@ -37,6 +37,26 @@ import type {
   UserRole,
 } from '../types';
 import { hashPasswordBrowser, verifyPasswordBrowser } from './cryptoBrowser';
+import {
+  APP_RELEASE_DATE,
+  APP_UPDATES,
+  APP_VERSION,
+  buildIncrementalMigrationSql,
+  MANAGED_SUPABASE_TABLE_SPECS,
+  SUPABASE_FULL_SCHEMA_SQL,
+} from './appVersion';
+import {
+  computeTwoPhaseSwapPlan,
+  resolveBulkImportMode,
+  validateBulkStudentBatch,
+  type ExistingStudentRecord,
+} from './bulkStudentEngine';
+import {
+  clearPersistedSession,
+  readPersistedSession,
+  savePersistedSession,
+  updatePersistedSessionUser,
+} from './sessionStore';
 
 // ============================================================================
 // Column Projections (NEVER use select('*') — minimal columns for low egress)
@@ -60,16 +80,50 @@ const COLS = {
   pengumuman: 'id, judul, isi, kategori, aktif, dibuat_oleh, created_at, updated_at',
   hariLibur: 'id, tanggal, nama, kategori',
   pengaturan:
+    'id, nama_sekolah, alamat_sekolah, created_by, batas_jam_masuk, mulai_jam_pulang, hari_sekolah, student_idle_timeout_minutes',
+  pengaturanBase:
     'id, nama_sekolah, alamat_sekolah, created_by, batas_jam_masuk, mulai_jam_pulang, hari_sekolah',
 } as const;
+
+const IDLE_TIMEOUT_LOCAL_FALLBACK_KEY = 'siabsen_student_idle_timeout_minutes_v1';
+const DEFAULT_STUDENT_IDLE_TIMEOUT_MINUTES = 15;
+
+function clampIdleTimeoutMinutes(raw: unknown, fallback = DEFAULT_STUDENT_IDLE_TIMEOUT_MINUTES): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  const rounded = Math.round(num);
+  if (rounded <= 0) return 0;
+  return Math.min(180, Math.max(1, rounded));
+}
+
+function readLocalIdleTimeoutFallback(): number {
+  try {
+    if (typeof window === 'undefined') return DEFAULT_STUDENT_IDLE_TIMEOUT_MINUTES;
+    const raw = window.localStorage.getItem(IDLE_TIMEOUT_LOCAL_FALLBACK_KEY);
+    if (raw === null) return DEFAULT_STUDENT_IDLE_TIMEOUT_MINUTES;
+    return clampIdleTimeoutMinutes(raw, DEFAULT_STUDENT_IDLE_TIMEOUT_MINUTES);
+  } catch {
+    return DEFAULT_STUDENT_IDLE_TIMEOUT_MINUTES;
+  }
+}
+
+function saveLocalIdleTimeoutFallback(minutes: number): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(IDLE_TIMEOUT_LOCAL_FALLBACK_KEY, String(minutes));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 import { DEFAULT_MENU_ITEMS } from './defaultMenu';
 export { DEFAULT_MENU_ITEMS };
 
 // ============================================================================
-// In-Memory Session, Caches & Live Tap Feed (zero localStorage usage)
+// Session, Caches & Live Tap Feed (auto-hydrated from verified persisted session)
 // ============================================================================
-let currentSessionUser: AuthUser | null = null;
+let currentSessionUser: AuthUser | null = readPersistedSession()?.user ?? null;
 let inMemoryMenuConfig: MenuItemConfig[] = DEFAULT_MENU_ITEMS.map((m) => ({ ...m }));
 const manualUnlockedKeys = new Set<string>();
 const recentTapFeed: TapEvent[] = [];
@@ -84,6 +138,7 @@ interface SettingsRow {
   batas_jam_masuk: string;
   mulai_jam_pulang: string;
   hari_sekolah: string;
+  student_idle_timeout_minutes: number;
 }
 
 interface KelasRow {
@@ -120,11 +175,11 @@ interface CacheEntry<T> {
   expiresAt: number;
 }
 
-const REFERENCE_TTL_MS = 5 * 60_000; // 5 minutes for settings, holidays, kelas, teachers
-const STUDENTS_LITE_TTL_MS = 90_000; // 90 seconds for lightweight student directory
-const ABSENSI_DAY_TTL_MS = 20_000; // 20 seconds for single-day attendance (auto-invalidated on write/realtime)
-const ABSENSI_RANGE_TTL_MS = 30_000; // 30 seconds for report/analytics date ranges
-const ANNOUNCEMENTS_TTL_MS = 2 * 60_000; // 2 minutes for active announcements
+const REFERENCE_TTL_MS = 10 * 60_000; // 10 minutes for settings, holidays, kelas, teachers (writes invalidate immediately)
+const STUDENTS_LITE_TTL_MS = 5 * 60_000; // 5 minutes for lightweight student directory (writes invalidate immediately)
+const ABSENSI_DAY_TTL_MS = 60_000; // 60 seconds for single-day attendance (auto-invalidated on write/realtime)
+const ABSENSI_RANGE_TTL_MS = 2 * 60_000; // 2 minutes for report/analytics date ranges
+const ANNOUNCEMENTS_TTL_MS = 5 * 60_000; // 5 minutes for active announcements
 
 let settingsCache: CacheEntry<SettingsRow> | null = null;
 let settingsInFlight: Promise<SettingsRow> | null = null;
@@ -141,6 +196,13 @@ let teachersInFlight: Promise<UserItem[]> | null = null;
 let studentsLiteCache: CacheEntry<StudentLiteRow[]> | null = null;
 let studentsLiteInFlight: Promise<StudentLiteRow[]> | null = null;
 
+interface StudentSummaryCounts {
+  totalRegisteredCards: number;
+  totalActiveStudents: number;
+}
+let studentSummaryCountsCache: CacheEntry<StudentSummaryCounts> | null = null;
+let studentSummaryCountsInFlight: Promise<StudentSummaryCounts> | null = null;
+
 let activeAnnouncementsCache: CacheEntry<AnnouncementItem[]> | null = null;
 let activeAnnouncementsInFlight: Promise<AnnouncementItem[]> | null = null;
 
@@ -156,8 +218,34 @@ let firstAttendanceDateInFlight: Promise<string | null> | null = null;
 export function setCurrentSessionUser(user: AuthUser | null): void {
   currentSessionUser = user;
   if (!user) {
+    clearPersistedSession();
     manualUnlockedKeys.clear();
   }
+}
+
+async function computePasswordFingerprintBrowser(
+  passwordHash: string | null | undefined
+): Promise<string> {
+  const clean = String(passwordHash || '').trim();
+  if (!clean) return 'default';
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle) {
+      const bytes = new TextEncoder().encode(`siabsen-pv:${clean}`);
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      return Array.from(new Uint8Array(digest))
+        .slice(0, 8)
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+  } catch {
+    // Fallback below if subtle crypto is unavailable in non-secure context
+  }
+  let hash = 2166136261;
+  for (let i = 0; i < clean.length; i++) {
+    hash ^= clean.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `fnv-${(hash >>> 0).toString(16)}`;
 }
 
 export function getCurrentSessionUser(): AuthUser | null {
@@ -167,6 +255,8 @@ export function getCurrentSessionUser(): AuthUser | null {
 export function invalidateStudentsCache(): void {
   studentsLiteCache = null;
   studentsLiteInFlight = null;
+  studentSummaryCountsCache = null;
+  studentSummaryCountsInFlight = null;
 }
 
 export function invalidateAttendanceCaches(date?: string): void {
@@ -420,26 +510,54 @@ async function loadSettingsRow(force = false): Promise<SettingsRow> {
   }
   const sb = requireSupabase();
   const promise = (async () => {
-    const { data, error } = await sb
+    let rawRow: Record<string, unknown> | null = null;
+    const primaryRes = await sb
       .from('pengaturan')
       .select(COLS.pengaturan)
       .order('id', { ascending: true })
       .limit(1);
 
-    if (error) {
-      throw createHttpError(`Gagal memuat pengaturan sekolah: ${error.message}`, 500);
+    if (primaryRes.error) {
+      const msg = String(primaryRes.error.message || '');
+      const isMissingCol =
+        primaryRes.error.code === '42703' ||
+        primaryRes.error.code === 'PGRST204' ||
+        msg.includes('student_idle_timeout_minutes');
+      if (isMissingCol) {
+        const fallbackRes = await sb
+          .from('pengaturan')
+          .select(COLS.pengaturanBase)
+          .order('id', { ascending: true })
+          .limit(1);
+        if (fallbackRes.error) {
+          throw createHttpError(`Gagal memuat pengaturan sekolah: ${fallbackRes.error.message}`, 500);
+        }
+        rawRow = (fallbackRes.data?.[0] as Record<string, unknown> | undefined) ?? null;
+      } else {
+        throw createHttpError(`Gagal memuat pengaturan sekolah: ${primaryRes.error.message}`, 500);
+      }
+    } else {
+      rawRow = (primaryRes.data?.[0] as Record<string, unknown> | undefined) ?? null;
     }
-    const row: SettingsRow = data && data.length > 0
+
+    const fallbackIdle = readLocalIdleTimeoutFallback();
+    const resolvedIdle =
+      rawRow && rawRow.student_idle_timeout_minutes !== undefined && rawRow.student_idle_timeout_minutes !== null
+        ? clampIdleTimeoutMinutes(rawRow.student_idle_timeout_minutes, fallbackIdle)
+        : fallbackIdle;
+
+    const row: SettingsRow = rawRow
       ? {
-          id: Number(data[0].id),
-          nama_sekolah: String(data[0].nama_sekolah || 'SMAN 1 Lumbung'),
+          id: Number(rawRow.id),
+          nama_sekolah: String(rawRow.nama_sekolah || 'SMAN 1 Lumbung'),
           alamat_sekolah: String(
-            data[0].alamat_sekolah || 'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258'
+            rawRow.alamat_sekolah || 'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258'
           ),
-          created_by: String(data[0].created_by || 'Tim IT Sekolah'),
-          batas_jam_masuk: String(data[0].batas_jam_masuk || '07:15'),
-          mulai_jam_pulang: String(data[0].mulai_jam_pulang || '14:00'),
-          hari_sekolah: String(data[0].hari_sekolah || '[1,2,3,4,5]'),
+          created_by: String(rawRow.created_by || 'Tim IT Sekolah'),
+          batas_jam_masuk: String(rawRow.batas_jam_masuk || '07:15'),
+          mulai_jam_pulang: String(rawRow.mulai_jam_pulang || '14:00'),
+          hari_sekolah: String(rawRow.hari_sekolah || '[1,2,3,4,5]'),
+          student_idle_timeout_minutes: resolvedIdle,
         }
       : {
           id: 1,
@@ -449,6 +567,7 @@ async function loadSettingsRow(force = false): Promise<SettingsRow> {
           batas_jam_masuk: '07:15',
           mulai_jam_pulang: '14:00',
           hari_sekolah: '[1,2,3,4,5]',
+          student_idle_timeout_minutes: fallbackIdle,
         };
 
     settingsCache = { data: row, expiresAt: Date.now() + REFERENCE_TTL_MS };
@@ -602,6 +721,16 @@ async function loadStudentsLite(force = false): Promise<StudentLiteRow[]> {
       alasan_nonaktif: String(s.alasan_nonaktif || ''),
     }));
     studentsLiteCache = { data: list, expiresAt: Date.now() + STUDENTS_LITE_TTL_MS };
+    let totalRegisteredCards = 0;
+    let totalActiveStudents = 0;
+    for (const s of list) {
+      if (s.rfid_uid) totalRegisteredCards++;
+      if (s.aktif) totalActiveStudents++;
+    }
+    studentSummaryCountsCache = {
+      data: { totalRegisteredCards, totalActiveStudents },
+      expiresAt: Date.now() + STUDENTS_LITE_TTL_MS,
+    };
     return list;
   })();
 
@@ -610,6 +739,46 @@ async function loadStudentsLite(force = false): Promise<StudentLiteRow[]> {
     return await promise;
   } finally {
     if (studentsLiteInFlight === promise) studentsLiteInFlight = null;
+  }
+}
+
+// Ultra-lightweight HEAD count queries so paginated Data Siswa avoids downloading all 2,500 student rows
+async function loadStudentSummaryCounts(): Promise<StudentSummaryCounts> {
+  if (studentSummaryCountsCache && Date.now() < studentSummaryCountsCache.expiresAt) {
+    return studentSummaryCountsCache.data;
+  }
+  if (studentsLiteCache && Date.now() < studentsLiteCache.expiresAt) {
+    let totalRegisteredCards = 0;
+    let totalActiveStudents = 0;
+    for (const s of studentsLiteCache.data) {
+      if (s.rfid_uid) totalRegisteredCards++;
+      if (s.aktif) totalActiveStudents++;
+    }
+    const counts = { totalRegisteredCards, totalActiveStudents };
+    studentSummaryCountsCache = { data: counts, expiresAt: Date.now() + STUDENTS_LITE_TTL_MS };
+    return counts;
+  }
+  if (studentSummaryCountsInFlight) {
+    return studentSummaryCountsInFlight;
+  }
+  const sb = requireSupabase();
+  const promise = (async () => {
+    const [rfidRes, activeRes] = await Promise.all([
+      sb.from('siswa').select('id', { count: 'exact', head: true }).not('rfid_uid', 'is', null),
+      sb.from('siswa').select('id', { count: 'exact', head: true }).eq('aktif', true),
+    ]);
+    const counts: StudentSummaryCounts = {
+      totalRegisteredCards: rfidRes.count ?? 0,
+      totalActiveStudents: activeRes.count ?? 0,
+    };
+    studentSummaryCountsCache = { data: counts, expiresAt: Date.now() + STUDENTS_LITE_TTL_MS };
+    return counts;
+  })();
+  studentSummaryCountsInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (studentSummaryCountsInFlight === promise) studentSummaryCountsInFlight = null;
   }
 }
 
@@ -897,6 +1066,7 @@ async function handleAuthStatus() {
     schoolName: s.nama_sekolah,
     schoolAddress: s.alamat_sekolah,
     createdBy: s.created_by,
+    studentIdleTimeoutMinutes: s.student_idle_timeout_minutes,
     supabaseConfigured: true,
   };
 }
@@ -952,9 +1122,12 @@ async function handleStaffLogin(body: { username?: string; email?: string; passw
   };
 
   currentSessionUser = user;
+  const token = `sb-session-${user.role}-${user.id}`;
+  const pv = await computePasswordFingerprintBrowser(String(matched.password_hash || ''));
+  savePersistedSession({ token, user, pv });
   // Non-blocking background warm-up of school reference data for instant workspace transitions
   void Promise.allSettled([loadSettingsRow(), loadAllKelas(), loadHolidays()]);
-  return { token: `sb-session-${user.role}-${user.id}`, user };
+  return { token, user };
 }
 
 async function handleStudentLogin(body: { username?: string; nisn?: string; password?: string }) {
@@ -1040,7 +1213,101 @@ async function handleStudentLogin(body: { username?: string; nisn?: string; pass
   };
 
   currentSessionUser = user;
-  return { token: `sb-session-student-${user.id}`, user };
+  const token = `sb-session-student-${user.id}`;
+  const pv = await computePasswordFingerprintBrowser(storedHash);
+  savePersistedSession({ token, user, pv });
+  return { token, user };
+}
+
+async function handleAuthMe() {
+  const persisted = readPersistedSession();
+  const activeUser = currentSessionUser ?? persisted?.user ?? null;
+  if (!activeUser) {
+    throw createHttpError('Sesi belum aktif. Silakan login terlebih dahulu.', 401);
+  }
+
+  const sb = requireSupabase();
+  if (activeUser.role === 'student') {
+    const { data, error } = await sb
+      .from('siswa')
+      .select(COLS.siswaAuth)
+      .eq('id', activeUser.id)
+      .limit(1);
+    if (error) {
+      throw createHttpError(`Gagal memverifikasi sesi siswa: ${error.message}`, 500);
+    }
+    const stu = data?.[0];
+    if (!stu) {
+      currentSessionUser = null;
+      clearPersistedSession();
+      throw createHttpError('Akun siswa tidak ditemukan. Silakan login kembali.', 401);
+    }
+    if (stu.aktif === false) {
+      currentSessionUser = null;
+      clearPersistedSession();
+      throw createHttpError(
+        String(stu.alasan_nonaktif || '').trim() ||
+          'Akun siswa sedang nonaktif. Silakan hubungi Administrator sekolah.',
+        403
+      );
+    }
+    const livePv = await computePasswordFingerprintBrowser(
+      stu.password_hash ? String(stu.password_hash) : ''
+    );
+    if (persisted?.pv && persisted.pv !== livePv) {
+      currentSessionUser = null;
+      clearPersistedSession();
+      throw createHttpError('Password akun telah diubah. Silakan login kembali.', 401);
+    }
+
+    const kelasList = await loadAllKelas();
+    const matchedClass = kelasList.find((k) => k.nama_kelas === String(stu.kelas || ''));
+    const freshUser: AuthUser = {
+      id: Number(stu.id),
+      name: String(stu.nama),
+      email: String(stu.nisn),
+      role: 'student',
+      nisn: String(stu.nisn),
+      username: String(stu.username || stu.nisn),
+      class_id: matchedClass?.id ?? null,
+      class_name: String(stu.kelas || 'Belum Ada Kelas'),
+      gender: stu.jenis_kelamin === 'P' ? 'P' : 'L',
+      rfid_uid: stu.rfid_uid ? String(stu.rfid_uid) : null,
+    };
+    currentSessionUser = freshUser;
+    updatePersistedSessionUser(freshUser, livePv);
+    return { user: freshUser };
+  }
+
+  const { data, error } = await sb
+    .from('users')
+    .select(COLS.usersAuth)
+    .eq('id', activeUser.id)
+    .limit(1);
+  if (error) {
+    throw createHttpError(`Gagal memverifikasi sesi pengguna: ${error.message}`, 500);
+  }
+  const staff = data?.[0];
+  if (!staff) {
+    currentSessionUser = null;
+    clearPersistedSession();
+    throw createHttpError('Akun tidak ditemukan. Silakan login kembali.', 401);
+  }
+  const livePv = await computePasswordFingerprintBrowser(String(staff.password_hash || ''));
+  if (persisted?.pv && persisted.pv !== livePv) {
+    currentSessionUser = null;
+    clearPersistedSession();
+    throw createHttpError('Password akun telah diubah. Silakan login kembali.', 401);
+  }
+  const freshUser: AuthUser = {
+    id: Number(staff.id),
+    name: String(staff.name),
+    email: String(staff.email),
+    role: (staff.role === 'admin' || staff.role === 'piket' ? staff.role : 'teacher') as AuthRole,
+  };
+  currentSessionUser = freshUser;
+  updatePersistedSessionUser(freshUser, livePv);
+  return { user: freshUser };
 }
 
 // ============================================================================
@@ -1784,46 +2051,54 @@ async function handleStudentsList(params: URLSearchParams) {
   const search = sanitizeSearchTerm(params.get('search') || '');
   const classIdParam = params.get('classId');
   const statusFilter = params.get('status') || '';
-
-  const [kelasList, allStudentsLite] = await Promise.all([loadAllKelas(), loadStudentsLite()]);
-  const kelasIdByName = new Map(kelasList.map((k) => [k.nama_kelas, k.id]));
   const numClassId = classIdParam ? Number(classIdParam) : NaN;
-  const className = Number.isFinite(numClassId)
-    ? kelasList.find((k) => k.id === numClassId)?.nama_kelas ?? null
-    : null;
+  const needsClassBeforeQuery = Number.isFinite(numClassId);
 
-  let query = sb
-    .from('siswa')
-    .select(COLS.siswaList, { count: 'exact' })
-    .order('kelas', { ascending: true })
-    .order('nama', { ascending: true });
+  const buildPageQuery = (className: string | null) => {
+    let query = sb
+      .from('siswa')
+      .select(COLS.siswaList, { count: 'exact' })
+      .order('kelas', { ascending: true })
+      .order('nama', { ascending: true });
 
-  if (className) query = query.eq('kelas', className);
-  if (statusFilter === 'active') query = query.eq('aktif', true);
-  else if (statusFilter === 'inactive') query = query.eq('aktif', false);
-  if (search) {
-    query = query.or(
-      `nama.ilike.%${search}%,nisn.ilike.%${search}%,username.ilike.%${search}%,rfid_uid.ilike.%${search}%`
-    );
+    if (className) query = query.eq('kelas', className);
+    if (statusFilter === 'active') query = query.eq('aktif', true);
+    else if (statusFilter === 'inactive') query = query.eq('aktif', false);
+    if (search) {
+      query = query.or(
+        `nama.ilike.%${search}%,nisn.ilike.%${search}%,username.ilike.%${search}%,rfid_uid.ilike.%${search}%`
+      );
+    }
+    return query.range(offset, offset + limit - 1);
+  };
+
+  let kelasList: KelasRow[];
+  let summaryCounts: StudentSummaryCounts;
+  let pageRes: Awaited<ReturnType<typeof buildPageQuery>>;
+
+  if (needsClassBeforeQuery) {
+    [kelasList, summaryCounts] = await Promise.all([loadAllKelas(), loadStudentSummaryCounts()]);
+    const className = kelasList.find((k) => k.id === numClassId)?.nama_kelas ?? null;
+    pageRes = await buildPageQuery(className);
+  } else {
+    // Run all 3 lightweight requests in ONE parallel burst (eliminates 2-step waterfall + full-table scan!)
+    [kelasList, summaryCounts, pageRes] = await Promise.all([
+      loadAllKelas(),
+      loadStudentSummaryCounts(),
+      buildPageQuery(null),
+    ]);
   }
 
-  const pageRes = await query.range(offset, offset + limit - 1);
   if (pageRes.error) {
     throw createHttpError(`Gagal memuat data siswa: ${pageRes.error.message}`, 500);
   }
 
-  let totalRegisteredCards = 0;
-  let totalActiveStudents = 0;
-  for (const s of allStudentsLite) {
-    if (s.rfid_uid) totalRegisteredCards++;
-    if (s.aktif) totalActiveStudents++;
-  }
-
+  const kelasIdByName = new Map(kelasList.map((k) => [k.nama_kelas, k.id]));
   const total = pageRes.count ?? 0;
   return {
     students: (pageRes.data || []).map((r) => mapSiswaToStudentItem(r, kelasIdByName)),
-    totalRegisteredCards,
-    totalActiveStudents,
+    totalRegisteredCards: summaryCounts.totalRegisteredCards,
+    totalActiveStudents: summaryCounts.totalActiveStudents,
     pagination: buildPaginationMeta(page, limit, total),
   };
 }
@@ -2105,204 +2380,346 @@ async function handleVerifyStudentPasswordBulk(body: { action?: 'approve' | 'rej
   };
 }
 
-async function handleBulkValidateStudents(body: { rows?: Array<Record<string, string>>; mode?: string }) {
-  requireStaff(['admin']);
+interface BulkStudentRequestBody {
+  rows?: Array<Record<string, unknown>>;
+  importMode?: string;
+  mode?: string;
+  updateExisting?: boolean;
+  resetBlankPassword?: boolean;
+}
+
+async function loadExistingStudentsForBulk(): Promise<ExistingStudentRecord[]> {
   const sb = requireSupabase();
+  const { data, error } = await sb
+    .from('siswa')
+    .select('id, nisn, username, nama, jenis_kelamin, kelas, rfid_uid, password_hash')
+    .limit(5000);
+  if (error) {
+    throw createHttpError(`Gagal memuat data siswa untuk pengecekan: ${error.message}`, 500);
+  }
+  return (data || []).map((s) => ({
+    id: Number(s.id),
+    nisn: String(s.nisn || '').trim(),
+    username: String(s.username || s.nisn || '').trim(),
+    full_name: String(s.nama || '').trim(),
+    gender: String(s.jenis_kelamin || 'L').trim().toUpperCase() === 'P' ? 'P' : 'L',
+    class_name: String(s.kelas || '').trim(),
+    rfid_uid: s.rfid_uid ? String(s.rfid_uid).trim().toUpperCase() : null,
+    password_hash: s.password_hash ? String(s.password_hash) : null,
+  }));
+}
+
+async function handleBulkValidateStudents(body: BulkStudentRequestBody) {
+  requireStaff(['admin']);
   const rows = Array.isArray(body.rows) ? body.rows : [];
-  const [kelasList, existingRes] = await Promise.all([
+  if (rows.length === 0) {
+    throw createHttpError('Data siswa untuk diperiksa masih kosong.', 400);
+  }
+  if (rows.length > 1000) {
+    throw createHttpError('Maksimal 1000 baris siswa per satu kali unggah.', 400);
+  }
+
+  const importMode = resolveBulkImportMode(body);
+  const resetBlankPassword = Boolean(body.resetBlankPassword);
+
+  const [kelasList, existingStudents] = await Promise.all([
     loadAllKelas(),
-    sb.from('siswa').select('id, nisn, nama, kelas, username, rfid_uid').limit(3000),
+    loadExistingStudentsForBulk(),
   ]);
 
-  const existingByNisn = new Map((existingRes.data || []).map((s) => [String(s.nisn).trim(), s]));
-  const existingKelasSet = new Set(kelasList.map((k) => k.nama_kelas.toLowerCase()));
-  const newClasses = new Set<string>();
-  const items: Array<Record<string, unknown>> = [];
-  let toCreate = 0;
-  let toUpdate = 0;
-  let toSkip = 0;
-  let invalid = 0;
-
-  rows.forEach((raw, idx) => {
-    const rowNum = idx + 2;
-    const nisn = String(raw.nis || raw.nisn || '').trim();
-    const fullName = String(raw.full_name || '').trim();
-    const gender: 'L' | 'P' = String(raw.gender || 'L').trim().toUpperCase().startsWith('P') ? 'P' : 'L';
-    const className = String(raw.class_name || 'Belum Ada Kelas').trim() || 'Belum Ada Kelas';
-    const username = String(raw.username || '').trim() || nisn;
-    const pw = String(raw.password || '').trim();
-    const rfid = String(raw.rfid_uid || '').trim().toUpperCase() || null;
-
-    if (!nisn || !fullName) {
-      invalid++;
-      items.push({
-        row: rowNum,
-        nisn,
-        full_name: fullName,
-        gender,
-        class_name: className,
-        username,
-        has_custom_password: Boolean(pw),
-        password_mode: pw ? 'custom' : 'default_nisn',
-        rfid_uid: rfid,
-        action: 'error',
-        reason: 'NISN dan Nama Lengkap wajib diisi.',
-        changes: [],
-      });
-      return;
-    }
-
-    if (className !== 'Belum Ada Kelas' && !existingKelasSet.has(className.toLowerCase())) {
-      newClasses.add(className);
-    }
-
-    const existing = existingByNisn.get(nisn);
-    if (existing) {
-      if (body.mode === 'skip') {
-        toSkip++;
-        items.push({
-          row: rowNum,
-          nisn,
-          full_name: fullName,
-          gender,
-          class_name: className,
-          username,
-          has_custom_password: Boolean(pw),
-          password_mode: pw ? 'custom' : 'keep_existing',
-          rfid_uid: rfid,
-          action: 'skip',
-          existing_student_id: Number(existing.id),
-          reason: 'NISN sudah ada (dilewati).',
-          changes: [],
-        });
-      } else {
-        toUpdate++;
-        items.push({
-          row: rowNum,
-          nisn,
-          full_name: fullName,
-          gender,
-          class_name: className,
-          username,
-          has_custom_password: Boolean(pw),
-          password_mode: pw ? 'custom' : 'keep_existing',
-          rfid_uid: rfid,
-          action: 'update',
-          existing_student_id: Number(existing.id),
-          changes: ['Perbarui data siswa'],
-        });
-      }
-    } else {
-      toCreate++;
-      items.push({
-        row: rowNum,
-        nisn,
-        full_name: fullName,
-        gender,
-        class_name: className,
-        username,
-        has_custom_password: Boolean(pw),
-        password_mode: pw ? 'custom' : 'default_nisn',
-        rfid_uid: rfid,
-        action: 'create',
-        changes: ['Siswa baru'],
-      });
-    }
+  const report = validateBulkStudentBatch({
+    rows,
+    existingStudents,
+    existingClassNames: kelasList.map((k) => k.nama_kelas),
+    importMode,
+    resetBlankPassword,
   });
 
   return {
-    summary: {
-      total: rows.length,
-      toCreate,
-      toUpdate,
-      toSkip,
-      invalid,
-      newClasses: Array.from(newClasses),
-    },
-    items,
+    mode: report.mode,
+    summary: report.summary,
+    items: report.items.map(({ rawPassword: _strip, patch: _patch, ...safeItem }) => safeItem),
   };
 }
 
-async function handleBulkImportStudents(body: { rows?: Array<Record<string, string>>; mode?: string }) {
+export interface BulkImportProgress {
+  phase: 'preparing' | 'classes' | 'swapping' | 'processing' | 'finishing' | 'done';
+  label: string;
+  processed: number;
+  total: number;
+  percent: number;
+  created: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+  currentNisn?: string;
+  currentName?: string;
+}
+
+export interface BulkImportResult {
+  created: number;
+  updated: number;
+  skipped: number;
+  errors: Array<{ row: number; nisn: string; reason: string }>;
+}
+
+async function handleBulkImportStudents(
+  body: BulkStudentRequestBody,
+  onProgress?: (progress: BulkImportProgress) => void
+): Promise<BulkImportResult> {
   requireStaff(['admin']);
   const sb = requireSupabase();
   const rows = Array.isArray(body.rows) ? body.rows : [];
-  const kelasList = await loadAllKelas();
-  const kelasSet = new Set(kelasList.map((k) => k.nama_kelas.toLowerCase()));
+  if (rows.length === 0) {
+    throw createHttpError('Data siswa untuk diimport masih kosong.', 400);
+  }
+  if (rows.length > 1000) {
+    throw createHttpError('Maksimal 1000 baris siswa per satu kali unggah.', 400);
+  }
 
+  const totalRows = rows.length;
+  let processed = 0;
   let created = 0;
   let updated = 0;
   let skipped = 0;
   const errors: Array<{ row: number; nisn: string; reason: string }> = [];
 
-  // Ensure any new classes exist first
-  const newClassesToInsert: Array<{ nama_kelas: string }> = [];
-  for (const raw of rows) {
-    const cname = String(raw.class_name || '').trim();
-    if (cname && cname !== 'Belum Ada Kelas' && !kelasSet.has(cname.toLowerCase())) {
-      kelasSet.add(cname.toLowerCase());
-      newClassesToInsert.push({ nama_kelas: cname });
-    }
-  }
-  if (newClassesToInsert.length > 0) {
+  const emitProgress = (
+    phase: BulkImportProgress['phase'],
+    label: string,
+    percent: number,
+    currentNisn?: string,
+    currentName?: string
+  ) => {
+    onProgress?.({
+      phase,
+      label,
+      processed,
+      total: totalRows,
+      percent: Math.max(0, Math.min(100, Math.round(percent))),
+      created,
+      updated,
+      skipped,
+      failed: errors.length,
+      currentNisn,
+      currentName,
+    });
+  };
+
+  emitProgress('preparing', `Memvalidasi ${totalRows} baris data siswa...`, 4);
+
+  const importMode = resolveBulkImportMode(body);
+
+  const [kelasList, existingStudents] = await Promise.all([
+    loadAllKelas(),
+    loadExistingStudentsForBulk(),
+  ]);
+
+  const report = validateBulkStudentBatch({
+    rows,
+    existingStudents,
+    existingClassNames: kelasList.map((k) => k.nama_kelas),
+    importMode,
+    resetBlankPassword: false,
+  });
+
+  // Ensure any new classes referenced by valid create/update items exist first
+  if (report.summary.newClasses.length > 0) {
+    emitProgress(
+      'classes',
+      `Menyiapkan ${report.summary.newClasses.length} kelas baru...`,
+      9
+    );
+    const newClassesToInsert = report.summary.newClasses.map((nama_kelas) => ({ nama_kelas }));
     await sb.from('kelas').upsert(newClassesToInsert, { onConflict: 'nama_kelas' });
     kelasCache = null;
   }
 
-  const { data: existingRows } = await sb.from('siswa').select('id, nisn').limit(3000);
-  const existingMap = new Map((existingRows || []).map((s) => [String(s.nisn).trim(), Number(s.id)]));
+  // Phase 1: Temporarily park colliding unique fields (NISN / username / RFID) so swaps like
+  // Siswa A (000122 -> 000123) and Siswa B (000123 -> 000122) succeed cleanly on the SAME student IDs
+  // without altering or swapping any historical attendance records in `absensi`.
+  const swapPlan = computeTwoPhaseSwapPlan(report.items, existingStudents);
+  const swapSuffix = Date.now().toString(36);
+  const parkedIds = new Map<number, (typeof swapPlan)[number]>();
 
-  for (let i = 0; i < rows.length; i++) {
-    const raw = rows[i];
-    const nisn = String(raw.nis || raw.nisn || '').trim();
-    const fullName = String(raw.full_name || '').trim();
-    if (!nisn || !fullName) {
-      errors.push({ row: i + 2, nisn, reason: 'NISN atau Nama kosong' });
-      continue;
-    }
-    const gender = String(raw.gender || 'L').trim().toUpperCase().startsWith('P') ? 'P' : 'L';
-    const className = String(raw.class_name || 'Belum Ada Kelas').trim() || 'Belum Ada Kelas';
-    const username = String(raw.username || '').trim() || nisn;
-    const rfid = String(raw.rfid_uid || '').trim().toUpperCase() || null;
-    const rawPw = String(raw.password || '').trim();
-    const pwHash = rawPw.length >= 4 ? await hashPasswordBrowser(rawPw) : undefined;
+  if (swapPlan.length > 0) {
+    emitProgress(
+      'swapping',
+      `Menyiapkan pertukaran NIS/data unik (${swapPlan.length} siswa) tanpa mengubah riwayat absensi...`,
+      13
+    );
+  }
 
-    const existingId = existingMap.get(nisn);
-    if (existingId) {
-      if (body.mode === 'skip') {
-        skipped++;
-        continue;
+  for (const park of swapPlan) {
+    const parkPatch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (park.parkNisn) parkPatch.nisn = `__swap_${park.studentId}_${swapSuffix}`;
+    if (park.parkUsername) parkPatch.username = `__swapu_${park.studentId}_${swapSuffix}`;
+    if (park.parkRfid) parkPatch.rfid_uid = null;
+
+    const { error: parkErr } = await sb
+      .from('siswa')
+      .update(parkPatch)
+      .eq('id', park.studentId);
+
+    if (parkErr) {
+      // Roll back any already-parked rows before failing cleanly
+      for (const prev of parkedIds.values()) {
+        await sb
+          .from('siswa')
+          .update({
+            ...(prev.parkNisn ? { nisn: prev.originalNisn } : {}),
+            ...(prev.parkUsername ? { username: prev.originalUsername } : {}),
+            ...(prev.parkRfid ? { rfid_uid: prev.originalRfid } : {}),
+          })
+          .eq('id', prev.studentId);
       }
-      const patch: Record<string, unknown> = {
-        nama: fullName,
-        jenis_kelamin: gender,
-        kelas: className,
-        username,
-        updated_at: new Date().toISOString(),
-      };
-      if (rfid) patch.rfid_uid = rfid;
-      if (pwHash) patch.password_hash = pwHash;
-      const { error } = await sb.from('siswa').update(patch).eq('id', existingId);
-      if (error) errors.push({ row: i + 2, nisn, reason: error.message });
-      else updated++;
+      throw createHttpError(
+        `Gagal menyiapkan pertukaran data unik siswa: ${parkErr.message}`,
+        500
+      );
+    }
+    parkedIds.set(park.studentId, park);
+  }
+
+  const nowIso = new Date().toISOString();
+  emitProgress('processing', `Memproses data siswa (0 / ${totalRows})...`, 15);
+
+  // Separate skipped/error items from actionable DB writes so counters update immediately
+  const actionableItems: typeof report.items = [];
+  for (const item of report.items) {
+    if (item.action === 'error' || item.action === 'skip') {
+      skipped++;
+      processed++;
+      if (item.action === 'error') {
+        errors.push({
+          row: item.row,
+          nisn: item.nisn || '-',
+          reason: item.reason || 'Data tidak valid.',
+        });
+      }
     } else {
-      const { error } = await sb.from('siswa').insert({
-        nisn,
-        username,
-        nama: fullName,
-        jenis_kelamin: gender,
-        kelas: className,
-        rfid_uid: rfid,
-        password_hash: pwHash ?? null,
-        aktif: true,
-      });
-      if (error) errors.push({ row: i + 2, nisn, reason: error.message });
-      else created++;
+      actionableItems.push(item);
     }
   }
 
+  if (processed > 0) {
+    const pct = 15 + (processed / totalRows) * 80;
+    emitProgress('processing', `Memproses data siswa (${processed} / ${totalRows})...`, pct);
+  }
+
+  // Phase 2: Process actionable updates/inserts in small safe parallel batches (5 at a time)
+  // while streaming real-time row progress. Because Phase 1 already resolved all unique swaps
+  // and validation eliminated intra-file duplicates, concurrent writes are collision-free.
+  const CONCURRENCY = 5;
+  let cursor = 0;
+
+  const processOneItem = async (item: (typeof report.items)[number]) => {
+    if (item.action === 'update' && item.existing_student_id) {
+      const updatePatch: Record<string, unknown> = {
+        updated_at: nowIso,
+      };
+      if (item.patch.nisn !== undefined) updatePatch.nisn = item.patch.nisn;
+      if (item.patch.full_name !== undefined) updatePatch.nama = item.patch.full_name;
+      if (item.patch.gender !== undefined) updatePatch.jenis_kelamin = item.patch.gender;
+      if (item.patch.class_name !== undefined) updatePatch.kelas = item.patch.class_name;
+      if (item.patch.username !== undefined) updatePatch.username = item.patch.username;
+      if (item.patch.rfid_uid !== undefined) updatePatch.rfid_uid = item.patch.rfid_uid;
+
+      // Strict guard: NEVER reset a student's already-changed custom password back to default
+      if (
+        !item.password_protected &&
+        item.password_mode === 'custom' &&
+        item.rawPassword.length >= 4
+      ) {
+        updatePatch.password_hash = await hashPasswordBrowser(item.rawPassword);
+        updatePatch.pending_password_hash = null;
+        updatePatch.pending_password_requested_at = null;
+        updatePatch.password_verified_at = nowIso;
+      }
+
+      const { error } = await sb
+        .from('siswa')
+        .update(updatePatch)
+        .eq('id', item.existing_student_id);
+
+      if (error) {
+        const parked = parkedIds.get(item.existing_student_id);
+        if (parked) {
+          await sb
+            .from('siswa')
+            .update({
+              ...(parked.parkNisn ? { nisn: parked.originalNisn } : {}),
+              ...(parked.parkUsername ? { username: parked.originalUsername } : {}),
+              ...(parked.parkRfid ? { rfid_uid: parked.originalRfid } : {}),
+            })
+            .eq('id', parked.studentId);
+        }
+        skipped++;
+        errors.push({ row: item.row, nisn: item.nisn, reason: error.message });
+      } else {
+        parkedIds.delete(item.existing_student_id);
+        updated++;
+      }
+    } else {
+      const pwHash =
+        item.password_mode === 'custom' && item.rawPassword.length >= 4
+          ? await hashPasswordBrowser(item.rawPassword)
+          : null;
+
+      const { error } = await sb.from('siswa').insert({
+        nisn: item.nisn,
+        username: item.username,
+        nama: item.full_name,
+        jenis_kelamin: item.gender,
+        kelas: item.class_name,
+        rfid_uid: item.rfid_uid,
+        password_hash: pwHash,
+        password_verified_at: pwHash ? nowIso : null,
+        aktif: true,
+      });
+
+      if (error) {
+        skipped++;
+        errors.push({ row: item.row, nisn: item.nisn, reason: error.message });
+      } else {
+        created++;
+      }
+    }
+
+    processed++;
+    const pct = 15 + (processed / totalRows) * 80;
+    const verb = item.action === 'update' ? 'Memperbarui' : 'Menambahkan';
+    emitProgress(
+      'processing',
+      `${verb} data siswa (${processed} / ${totalRows})...`,
+      pct,
+      item.nisn,
+      item.full_name
+    );
+  };
+
+  const workers = Array.from(
+    { length: Math.min(CONCURRENCY, Math.max(1, actionableItems.length)) },
+    async () => {
+      while (cursor < actionableItems.length) {
+        const currentIndex = cursor++;
+        await processOneItem(actionableItems[currentIndex]);
+      }
+    }
+  );
+  await Promise.all(workers);
+
+  emitProgress('finishing', 'Menyegarkan data siswa terbaru...', 98);
   invalidateStudentsCache();
+  emitProgress('done', 'Proses upload & update data siswa selesai.', 100);
   return { created, updated, skipped, errors };
+}
+
+export async function runBulkImportStudentsDirect(
+  body: BulkStudentRequestBody,
+  onProgress?: (progress: BulkImportProgress) => void
+): Promise<BulkImportResult> {
+  return handleBulkImportStudents(body, onProgress);
 }
 
 // ============================================================================
@@ -2448,6 +2865,20 @@ async function handleUpdateUser(
     phone: String(data.phone || ''),
     created_at: data.created_at ? String(data.created_at) : undefined,
   };
+  if (currentSessionUser && currentSessionUser.role !== 'student' && currentSessionUser.id === id) {
+    const nextSelf: AuthUser = {
+      id: updated.id,
+      name: updated.name,
+      email: updated.email,
+      role: updated.role,
+    };
+    currentSessionUser = nextSelf;
+    const nextPv =
+      typeof updates.password_hash === 'string'
+        ? await computePasswordFingerprintBrowser(updates.password_hash)
+        : undefined;
+    updatePersistedSessionUser(nextSelf, nextPv);
+  }
   teachersCache = null;
   teachersInFlight = null;
   return updated;
@@ -3400,6 +3831,7 @@ async function handleGetSettings(): Promise<AppSettings> {
     holidays,
     device_token: 'STATIC-SUPABASE-MODE',
     token_from_env: true,
+    student_idle_timeout_minutes: s.student_idle_timeout_minutes,
   };
 }
 
@@ -3410,12 +3842,19 @@ async function handleUpdateSettings(body: {
   check_in_limit?: string;
   check_out_start?: string;
   school_days?: number[];
+  student_idle_timeout_minutes?: number;
 }): Promise<AppSettings> {
   requireStaff(['admin']);
   const sb = requireSupabase();
   const current = await loadSettingsRow();
+  const idleMinutes =
+    body.student_idle_timeout_minutes !== undefined
+      ? clampIdleTimeoutMinutes(body.student_idle_timeout_minutes, current.student_idle_timeout_minutes)
+      : current.student_idle_timeout_minutes;
 
-  const patch = {
+  saveLocalIdleTimeoutFallback(idleMinutes);
+
+  const basePatch = {
     nama_sekolah: String(body.school_name || current.nama_sekolah).trim(),
     alamat_sekolah: String(body.school_address ?? current.alamat_sekolah).trim(),
     created_by: String(body.created_by ?? current.created_by).trim(),
@@ -3427,8 +3866,27 @@ async function handleUpdateSettings(body: {
     updated_at: new Date().toISOString(),
   };
 
-  const { error } = await sb.from('pengaturan').update(patch).eq('id', current.id);
-  if (error) throw createHttpError(`Gagal menyimpan pengaturan: ${error.message}`, 500);
+  const fullPatch = {
+    ...basePatch,
+    student_idle_timeout_minutes: idleMinutes,
+  };
+
+  const primaryUpdate = await sb.from('pengaturan').update(fullPatch).eq('id', current.id);
+  if (primaryUpdate.error) {
+    const msg = String(primaryUpdate.error.message || '');
+    const isMissingCol =
+      primaryUpdate.error.code === '42703' ||
+      primaryUpdate.error.code === 'PGRST204' ||
+      msg.includes('student_idle_timeout_minutes');
+    if (isMissingCol) {
+      const fallbackUpdate = await sb.from('pengaturan').update(basePatch).eq('id', current.id);
+      if (fallbackUpdate.error) {
+        throw createHttpError(`Gagal menyimpan pengaturan: ${fallbackUpdate.error.message}`, 500);
+      }
+    } else {
+      throw createHttpError(`Gagal menyimpan pengaturan: ${primaryUpdate.error.message}`, 500);
+    }
+  }
 
   settingsCache = null;
   return handleGetSettings();
@@ -3687,6 +4145,7 @@ async function handleStudentDashboard(params: URLSearchParams): Promise<StudentD
     schoolName: settings.nama_sekolah,
     checkInLimit: settings.batas_jam_masuk,
     checkOutStart: settings.mulai_jam_pulang,
+    studentIdleTimeoutMinutes: settings.student_idle_timeout_minutes,
     serverDate: today,
     serverTime,
     todayStatus: evaluateDayStatus(today, schoolDays, holidays),
@@ -3886,16 +4345,6 @@ async function handleStudentPasswordRequest(body: {
 // ============================================================================
 // Supabase Status, Schema & Reset Logs (Direct Static Mode)
 // ============================================================================
-const MANAGED_TABLES = [
-  { name: 'users', label: 'Akun Staf & Guru', description: 'Admin, Guru Piket, dan Wali Kelas' },
-  { name: 'kelas', label: 'Master Kelas', description: 'Daftar rombongan belajar dan wali kelas' },
-  { name: 'siswa', label: 'Data Siswa', description: 'Biodata siswa, kartu RFID, dan kredensial portal' },
-  { name: 'absensi', label: 'Riwayat Absensi', description: 'Catatan masuk, pulang, dan status harian' },
-  { name: 'pengumuman', label: 'Pengumuman Sekolah', description: 'Informasi resmi ke portal siswa' },
-  { name: 'hari_libur', label: 'Kalender Hari Libur', description: 'Hari libur nasional, sekolah, dan Dapodik' },
-  { name: 'pengaturan', label: 'Pengaturan Sekolah', description: 'Identitas sekolah dan jam masuk/pulang' },
-] as const;
-
 async function handleSupabaseStatus() {
   requireStaff(['admin']);
   const cfg = getSupabasePublicConfig();
@@ -3909,35 +4358,111 @@ async function handleSupabaseStatus() {
     errorCode?: string;
   }> = [];
 
+  const schemaUpdates: Array<{
+    id: string;
+    type: 'create_table' | 'add_column';
+    table: string;
+    column?: string;
+    label: string;
+    detail: string;
+  }> = [];
+
   let reachable = false;
   if (supabase) {
     const sb = supabase;
     const results = await Promise.all(
-      MANAGED_TABLES.map(async (t) => {
-        const { count, error } = await sb.from(t.name).select('id', { count: 'exact', head: true });
-        if (!error) reachable = true;
+      MANAGED_SUPABASE_TABLE_SPECS.map(async (spec) => {
+        // Fast probe: 1 count query + 1 metadata select(allExpectedCols).limit(0) in parallel
+        const allColsStr = spec.requiredColumns.map((c) => c.name).join(', ');
+        const [countRes, colsRes] = await Promise.all([
+          sb.from(spec.name).select('id', { count: 'exact', head: true }),
+          sb.from(spec.name).select(allColsStr).limit(0),
+        ]);
+
+        if (!countRes.error) reachable = true;
+
+        if (countRes.error) {
+          return {
+            name: spec.name,
+            label: spec.label,
+            description: spec.description,
+            exists: false,
+            rowCount: null,
+            missingColumns: [],
+            errorCode: countRes.error.code,
+          };
+        }
+
+        let missingColumns: string[] = [];
+        if (colsRes.error) {
+          // Only probe individual columns if the combined metadata check failed
+          const colChecks = await Promise.all(
+            spec.requiredColumns.map(async (col) => {
+              const { error: colErr } = await sb.from(spec.name).select(col.name).limit(0);
+              return colErr ? col.name : null;
+            })
+          );
+          missingColumns = colChecks.filter((c): c is string => Boolean(c));
+        }
+
         return {
-          name: t.name,
-          label: t.label,
-          description: t.description,
-          exists: !error,
-          rowCount: error ? null : count ?? 0,
-          missingColumns: [],
-          errorCode: error?.code,
+          name: spec.name,
+          label: spec.label,
+          description: spec.description,
+          exists: true,
+          rowCount: countRes.count ?? 0,
+          missingColumns,
+          errorCode: undefined,
         };
       })
     );
     tables.push(...results);
+
+    for (const t of results) {
+      if (!t.exists) {
+        schemaUpdates.push({
+          id: `table:${t.name}`,
+          type: 'create_table',
+          table: t.name,
+          label: `Buat Tabel public.${t.name}`,
+          detail: `Tabel ${t.label} belum tersedia di Supabase.`,
+        });
+      } else if (t.missingColumns.length > 0) {
+        const spec = MANAGED_SUPABASE_TABLE_SPECS.find((s) => s.name === t.name);
+        for (const colName of t.missingColumns) {
+          const colSpec = spec?.requiredColumns.find((c) => c.name === colName);
+          schemaUpdates.push({
+            id: `col:${t.name}.${colName}`,
+            type: 'add_column',
+            table: t.name,
+            column: colName,
+            label: `Tambah kolom ${t.name}.${colName}`,
+            detail: colSpec?.detail || `Kolom baru dari update aplikasi v${APP_VERSION}.`,
+          });
+        }
+      }
+    }
   }
 
   const countOf = (name: string) => tables.find((t) => t.name === name)?.rowCount ?? 0;
+  const incrementalSql = buildIncrementalMigrationSql(
+    tables
+      .filter((t) => t.exists && t.missingColumns.length > 0)
+      .map((t) => ({ table: t.name, missingColumns: t.missingColumns }))
+  );
 
   return {
     config: cfg,
     reachable,
-    allTablesReady: tables.length === MANAGED_TABLES.length && tables.every((t) => t.exists),
+    allTablesReady:
+      tables.length === MANAGED_SUPABASE_TABLE_SPECS.length &&
+      tables.every((t) => t.exists && t.missingColumns.length === 0),
     tables,
-    schemaUpdates: [],
+    schemaUpdates,
+    incrementalSql,
+    appVersion: APP_VERSION,
+    appReleaseDate: APP_RELEASE_DATE,
+    appUpdates: APP_UPDATES,
     dataUpdates: tables.map((t) => ({
       table: t.name,
       label: t.label,
@@ -3947,7 +4472,7 @@ async function handleSupabaseStatus() {
       status: t.exists ? 'synced' : 'table_missing',
       sampleItems: [],
     })),
-    totalPendingSchemaUpdates: 0,
+    totalPendingSchemaUpdates: schemaUpdates.length,
     totalPendingDataRows: 0,
     recentSyncLogs: [],
     localCounts: {
@@ -3962,6 +4487,323 @@ async function handleSupabaseStatus() {
       settings: countOf('pengaturan'),
     },
     localInitialUsers: [],
+  };
+}
+
+// ============================================================================
+// Full Data Backup Export & Safe Restore (Admin-Only, Never Exposes Passwords)
+// ============================================================================
+async function handleBackupExport() {
+  requireStaff(['admin']);
+  const sb = requireSupabase();
+
+  const [settingsRow, kelasRes, siswaRes, absensiRes, holidaysRes, announcementsRes, usersRes] =
+    await Promise.all([
+      loadSettingsRow(true),
+      sb.from('kelas').select(COLS.kelas).order('nama_kelas', { ascending: true }).limit(500),
+      sb
+        .from('siswa')
+        .select(
+          'id, nisn, username, nama, jenis_kelamin, kelas, rfid_uid, no_hp_ortu, aktif, kartu_ketinggalan_count, alasan_nonaktif'
+        )
+        .order('kelas', { ascending: true })
+        .order('nama', { ascending: true })
+        .limit(5000),
+      sb
+        .from('absensi')
+        .select(COLS.absensi)
+        .order('tanggal', { ascending: false })
+        .order('id', { ascending: false })
+        .limit(20000),
+      sb.from('hari_libur').select(COLS.hariLibur).order('tanggal', { ascending: true }).limit(1000),
+      sb.from('pengumuman').select(COLS.pengumuman).order('id', { ascending: false }).limit(500),
+      sb.from('users').select(COLS.usersPublic).order('id', { ascending: true }).limit(500),
+    ]);
+
+  const siswaList = siswaRes.data || [];
+  const nisnBySiswaId = new Map<number, string>(
+    siswaList.map((s) => [Number(s.id), String(s.nisn)])
+  );
+
+  const absensiExport = (absensiRes.data || []).map((a) => ({
+    siswa_nisn: nisnBySiswaId.get(Number(a.siswa_id)) || null,
+    tanggal: String(a.tanggal),
+    jam_masuk: a.jam_masuk ? String(a.jam_masuk) : null,
+    jam_pulang: a.jam_pulang ? String(a.jam_pulang) : null,
+    status: String(a.status),
+    keterangan_kartu: String(a.keterangan_kartu || ''),
+    keterangan: String(a.keterangan || ''),
+  }));
+
+  const payload = {
+    app: 'SiAbsen RFID',
+    format_version: 1,
+    app_version: APP_VERSION,
+    exported_at: new Date().toISOString(),
+    school_name: settingsRow.nama_sekolah,
+    counts: {
+      classes: (kelasRes.data || []).length,
+      students: siswaList.length,
+      attendance: absensiExport.length,
+      holidays: (holidaysRes.data || []).length,
+      announcements: (announcementsRes.data || []).length,
+      users: (usersRes.data || []).length,
+    },
+    data: {
+      settings: {
+        school_name: settingsRow.nama_sekolah,
+        school_address: settingsRow.alamat_sekolah,
+        created_by: settingsRow.created_by,
+        check_in_limit: settingsRow.batas_jam_masuk,
+        check_out_start: settingsRow.mulai_jam_pulang,
+        school_days: parseSchoolDays(settingsRow.hari_sekolah),
+        student_idle_timeout_minutes: settingsRow.student_idle_timeout_minutes,
+      },
+      classes: (kelasRes.data || []).map((k) => ({
+        nama_kelas: String(k.nama_kelas),
+        wali_kelas_email: k.wali_kelas_email ? String(k.wali_kelas_email) : null,
+      })),
+      students: siswaList.map((s) => ({
+        nisn: String(s.nisn),
+        username: s.username ? String(s.username) : String(s.nisn),
+        nama: String(s.nama),
+        jenis_kelamin: s.jenis_kelamin === 'P' ? 'P' : 'L',
+        kelas: String(s.kelas || 'Belum Ada Kelas'),
+        rfid_uid: s.rfid_uid ? String(s.rfid_uid) : null,
+        no_hp_ortu: String(s.no_hp_ortu || ''),
+        aktif: s.aktif !== false,
+        kartu_ketinggalan_count: Number(s.kartu_ketinggalan_count || 0),
+        alasan_nonaktif: String(s.alasan_nonaktif || ''),
+      })),
+      attendance: absensiExport,
+      holidays: (holidaysRes.data || []).map((h) => ({
+        tanggal: String(h.tanggal),
+        nama: String(h.nama),
+        kategori: String(h.kategori || 'dapodik'),
+      })),
+      announcements: (announcementsRes.data || []).map((p) => ({
+        judul: String(p.judul),
+        isi: String(p.isi),
+        kategori: String(p.kategori || 'umum'),
+        aktif: p.aktif !== false,
+        dibuat_oleh: String(p.dibuat_oleh || 'Administrator'),
+      })),
+      // Public metadata only (never exports password hashes)
+      users_reference: (usersRes.data || []).map((u) => ({
+        name: String(u.name),
+        email: String(u.email),
+        role: String(u.role),
+        phone: String(u.phone || ''),
+      })),
+    },
+  };
+
+  return payload;
+}
+
+async function handleBackupRestore(body: Record<string, unknown>) {
+  requireStaff(['admin']);
+  const sb = requireSupabase();
+
+  const rawData = body?.data;
+  if (!rawData || typeof rawData !== 'object' || Array.isArray(rawData)) {
+    throw createHttpError('Format file backup tidak valid. Pastikan file berasal dari fitur Backup SiAbsen.', 400);
+  }
+  const dataObj = rawData as Record<string, unknown>;
+  const warnings: string[] = [];
+  const restored = {
+    settings: 0,
+    classes: 0,
+    students: 0,
+    attendance: 0,
+    holidays: 0,
+    announcements: 0,
+  };
+
+  // 1. Restore Settings
+  if (dataObj.settings && typeof dataObj.settings === 'object' && !Array.isArray(dataObj.settings)) {
+    const s = dataObj.settings as Record<string, unknown>;
+    try {
+      await handleUpdateSettings({
+        school_name: typeof s.school_name === 'string' ? s.school_name : undefined,
+        school_address: typeof s.school_address === 'string' ? s.school_address : undefined,
+        created_by: typeof s.created_by === 'string' ? s.created_by : undefined,
+        check_in_limit: typeof s.check_in_limit === 'string' ? s.check_in_limit : undefined,
+        check_out_start: typeof s.check_out_start === 'string' ? s.check_out_start : undefined,
+        school_days: Array.isArray(s.school_days)
+          ? s.school_days.filter((d): d is number => typeof d === 'number' && d >= 0 && d <= 6)
+          : undefined,
+        student_idle_timeout_minutes:
+          typeof s.student_idle_timeout_minutes === 'number'
+            ? s.student_idle_timeout_minutes
+            : undefined,
+      });
+      restored.settings = 1;
+    } catch (err) {
+      warnings.push(`Pengaturan sebagian dilewati: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`);
+    }
+  }
+
+  // 2. Restore Classes (upsert by nama_kelas)
+  if (Array.isArray(dataObj.classes) && dataObj.classes.length > 0) {
+    const classRows = dataObj.classes
+      .slice(0, 500)
+      .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+      .map((c) => ({
+        nama_kelas: String(c.nama_kelas || '').trim().slice(0, 80),
+        wali_kelas_email: c.wali_kelas_email ? String(c.wali_kelas_email).trim().slice(0, 120) : null,
+      }))
+      .filter((c) => c.nama_kelas.length > 0);
+
+    if (classRows.length > 0) {
+      const { error } = await sb.from('kelas').upsert(classRows, { onConflict: 'nama_kelas' });
+      if (error) warnings.push(`Kelas: ${error.message}`);
+      else restored.classes = classRows.length;
+    }
+  }
+
+  // 3. Restore Holidays (upsert by tanggal)
+  if (Array.isArray(dataObj.holidays) && dataObj.holidays.length > 0) {
+    const holidayRows = dataObj.holidays
+      .slice(0, 1000)
+      .filter((h): h is Record<string, unknown> => Boolean(h && typeof h === 'object'))
+      .map((h) => ({
+        tanggal: String(h.tanggal || '').trim(),
+        nama: String(h.nama || '').trim().slice(0, 150),
+        kategori: ['nasional', 'sekolah', 'dapodik'].includes(String(h.kategori))
+          ? String(h.kategori)
+          : 'dapodik',
+      }))
+      .filter((h) => /^\d{4}-\d{2}-\d{2}$/.test(h.tanggal) && h.nama.length > 0);
+
+    if (holidayRows.length > 0) {
+      const { error } = await sb.from('hari_libur').upsert(holidayRows, { onConflict: 'tanggal' });
+      if (error) warnings.push(`Hari libur: ${error.message}`);
+      else restored.holidays = holidayRows.length;
+    }
+  }
+
+  // 4. Restore Students (upsert by nisn — NEVER touches password_hash / pending_password_hash!)
+  if (Array.isArray(dataObj.students) && dataObj.students.length > 0) {
+    const studentRows = dataObj.students
+      .slice(0, 5000)
+      .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+      .map((s) => {
+        const nisn = String(s.nisn || '').trim().slice(0, 40);
+        const rfidRaw = s.rfid_uid ? String(s.rfid_uid).trim().toUpperCase().slice(0, 64) : null;
+        return {
+          nisn,
+          username: String(s.username || nisn).trim().slice(0, 60),
+          nama: String(s.nama || '').trim().slice(0, 150),
+          jenis_kelamin: s.jenis_kelamin === 'P' ? 'P' : 'L',
+          kelas: String(s.kelas || 'Belum Ada Kelas').trim().slice(0, 80),
+          rfid_uid: rfidRaw || null,
+          no_hp_ortu: String(s.no_hp_ortu || '').trim().slice(0, 30),
+          aktif: s.aktif !== false,
+          kartu_ketinggalan_count: Math.max(0, Number(s.kartu_ketinggalan_count) || 0),
+          alasan_nonaktif: String(s.alasan_nonaktif || '').trim().slice(0, 200),
+          updated_at: new Date().toISOString(),
+        };
+      })
+      .filter((s) => s.nisn.length > 0 && s.nama.length > 0);
+
+    const CHUNK = 200;
+    for (let i = 0; i < studentRows.length; i += CHUNK) {
+      const slice = studentRows.slice(i, i + CHUNK);
+      const { error } = await sb.from('siswa').upsert(slice, { onConflict: 'nisn' });
+      if (error) {
+        warnings.push(`Siswa batch ${Math.floor(i / CHUNK) + 1}: ${error.message}`);
+      } else {
+        restored.students += slice.length;
+      }
+    }
+  }
+
+  // 5. Restore Attendance (mapped safely via siswa_nisn -> live siswa.id)
+  if (Array.isArray(dataObj.attendance) && dataObj.attendance.length > 0) {
+    const { data: liveStudents } = await sb.from('siswa').select('id, nisn').limit(5000);
+    const idByNisn = new Map<string, number>(
+      (liveStudents || []).map((s) => [String(s.nisn), Number(s.id)])
+    );
+    const validStatuses = new Set(['hadir', 'terlambat', 'izin', 'sakit', 'alpa']);
+    const attRows = dataObj.attendance
+      .slice(0, 20000)
+      .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+      .map((a) => {
+        const sid = a.siswa_nisn ? idByNisn.get(String(a.siswa_nisn).trim()) : undefined;
+        const tanggal = String(a.tanggal || '').trim();
+        const status = String(a.status || 'hadir').trim();
+        if (!sid || !/^\d{4}-\d{2}-\d{2}$/.test(tanggal) || !validStatuses.has(status)) return null;
+        return {
+          siswa_id: sid,
+          tanggal,
+          jam_masuk: a.jam_masuk ? String(a.jam_masuk).slice(0, 8) : null,
+          jam_pulang: a.jam_pulang ? String(a.jam_pulang).slice(0, 8) : null,
+          status,
+          keterangan_kartu: String(a.keterangan_kartu || '').slice(0, 60),
+          keterangan: String(a.keterangan || '').slice(0, 300),
+        };
+      })
+      .filter((row): row is NonNullable<typeof row> => row !== null);
+
+    const CHUNK = 300;
+    for (let i = 0; i < attRows.length; i += CHUNK) {
+      const slice = attRows.slice(i, i + CHUNK);
+      const { error } = await sb
+        .from('absensi')
+        .upsert(slice, { onConflict: 'siswa_id,tanggal' });
+      if (error) {
+        warnings.push(`Absensi batch ${Math.floor(i / CHUNK) + 1}: ${error.message}`);
+      } else {
+        restored.attendance += slice.length;
+      }
+    }
+  }
+
+  // 6. Restore Announcements (insert non-duplicates by judul + isi)
+  if (Array.isArray(dataObj.announcements) && dataObj.announcements.length > 0) {
+    const { data: existingAnn } = await sb.from('pengumuman').select('judul, isi').limit(500);
+    const existingKeys = new Set(
+      (existingAnn || []).map((p) => `${String(p.judul).trim().toLowerCase()}||${String(p.isi).trim().toLowerCase()}`)
+    );
+    const validCats = new Set(['umum', 'penting', 'akademik', 'kegiatan']);
+    const newAnnRows = dataObj.announcements
+      .slice(0, 300)
+      .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+      .map((p) => ({
+        judul: String(p.judul || '').trim().slice(0, 200),
+        isi: String(p.isi || '').trim().slice(0, 1500),
+        kategori: validCats.has(String(p.kategori)) ? String(p.kategori) : 'umum',
+        aktif: p.aktif !== false,
+        dibuat_oleh: String(p.dibuat_oleh || 'Administrator').trim().slice(0, 100),
+      }))
+      .filter((p) => {
+        if (!p.judul || !p.isi) return false;
+        const k = `${p.judul.toLowerCase()}||${p.isi.toLowerCase()}`;
+        if (existingKeys.has(k)) return false;
+        existingKeys.add(k);
+        return true;
+      });
+
+    if (newAnnRows.length > 0) {
+      const { error } = await sb.from('pengumuman').insert(newAnnRows);
+      if (error) warnings.push(`Pengumuman: ${error.message}`);
+      else restored.announcements = newAnnRows.length;
+    }
+  }
+
+  invalidateReferenceCaches();
+  invalidateStudentsCache();
+  invalidateAttendanceCaches();
+
+  return {
+    ok: true,
+    message:
+      warnings.length > 0
+        ? 'Pemulihan backup selesai dengan beberapa catatan peringatan.'
+        : 'Pemulihan data backup berhasil dijalankan tanpa menghapus password kustom siswa.',
+    restored,
+    warnings,
   };
 }
 
@@ -4121,6 +4963,9 @@ export async function dispatchSupabaseApi<T>(url: string, options: RequestInit =
   if (pathname === '/api/auth/student-login' && method === 'POST') {
     return (await handleStudentLogin(body as { username?: string; nisn?: string; password?: string })) as T;
   }
+  if (pathname === '/api/auth/me' && method === 'GET') {
+    return (await handleAuthMe()) as T;
+  }
   if (pathname === '/api/auth/refresh' && method === 'POST') {
     if (!currentSessionUser) throw createHttpError('Sesi berakhir.', 401);
     return {
@@ -4191,10 +5036,10 @@ export async function dispatchSupabaseApi<T>(url: string, options: RequestInit =
     return (await handleCreateStudent(body)) as T;
   }
   if (pathname === '/api/students/bulk/validate' && method === 'POST') {
-    return (await handleBulkValidateStudents(body as { rows?: Array<Record<string, string>>; mode?: string })) as T;
+    return (await handleBulkValidateStudents(body as BulkStudentRequestBody)) as T;
   }
   if (pathname === '/api/students/bulk' && method === 'POST') {
-    return (await handleBulkImportStudents(body as { rows?: Array<Record<string, string>>; mode?: string })) as T;
+    return (await handleBulkImportStudents(body as BulkStudentRequestBody)) as T;
   }
   if (pathname === '/api/students/bulk-delete' && method === 'POST') {
     return (await handleBulkDeleteStudents(body as { ids?: number[] })) as T;
@@ -4335,6 +5180,14 @@ export async function dispatchSupabaseApi<T>(url: string, options: RequestInit =
     )) as T;
   }
 
+  // Backup & Restore (Admin-Only)
+  if (pathname === '/api/backup/export' && method === 'GET') {
+    return (await handleBackupExport()) as T;
+  }
+  if (pathname === '/api/backup/restore' && method === 'POST') {
+    return (await handleBackupRestore(body as Record<string, unknown>)) as T;
+  }
+
   // Supabase Settings View
   if (pathname === '/api/supabase/status' && method === 'GET') {
     return (await handleSupabaseStatus()) as T;
@@ -4342,7 +5195,9 @@ export async function dispatchSupabaseApi<T>(url: string, options: RequestInit =
   if (pathname === '/api/supabase/schema' && method === 'GET') {
     requireStaff(['admin']);
     return {
-      sql: '-- Jalankan file schema.sql di Supabase SQL Editor untuk membuat seluruh tabel, index, dan RLS Policy.',
+      filename: 'schema.sql',
+      sql: SUPABASE_FULL_SCHEMA_SQL,
+      tables: MANAGED_SUPABASE_TABLE_SPECS.map((t) => t.name),
     } as T;
   }
   if (pathname === '/api/supabase/sync-updates' && method === 'POST') {

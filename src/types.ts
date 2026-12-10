@@ -171,6 +171,7 @@ export interface AppSettings {
   token_from_env?: boolean;
   student_login_token?: string;
   student_login_token_date?: string;
+  student_idle_timeout_minutes?: number;
 }
 
 export interface UserItem {
@@ -273,6 +274,7 @@ export interface StudentDashboardResponse {
   schoolName: string;
   checkInLimit: string;
   checkOutStart: string;
+  studentIdleTimeoutMinutes?: number;
   serverDate: string;
   serverTime: string;
   todayStatus: DayScheduleStatus;

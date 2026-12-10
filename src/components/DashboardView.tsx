@@ -15,7 +15,7 @@ import {
   UserX,
   Users,
 } from 'lucide-react';
-import { apiFetch } from '../lib/api';
+import { apiFetch, clearApiResponseCache } from '../lib/api';
 import { formatAttendanceNotesWithLate } from '../lib/attendanceFormat';
 import {
   processRfidTapDirect,
@@ -139,10 +139,11 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
       );
     });
     const unsubRealtime = subscribeAttendanceRealtime(() => {
+      clearApiResponseCache();
       if (document.hidden) return;
       if (wsRefreshTimerRef.current) window.clearTimeout(wsRefreshTimerRef.current);
       wsRefreshTimerRef.current = window.setTimeout(() => {
-        void loadDashboard(true);
+        void loadDashboard(true, true);
       }, 600);
     });
 

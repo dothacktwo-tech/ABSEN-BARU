@@ -139,6 +139,7 @@ export const MANAGED_SUPABASE_TABLES = [
       'batas_jam_masuk',
       'mulai_jam_pulang',
       'hari_sekolah',
+      'student_idle_timeout_minutes',
     ],
   },
 ] as const;

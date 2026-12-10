@@ -11,15 +11,18 @@ import {
   Eye,
   EyeOff,
   FileCode2,
+  HardDriveDownload,
   Loader2,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   Table2,
   Trash2,
   UploadCloud,
 } from 'lucide-react';
-import { apiFetch } from '../lib/api';
+import { apiFetch, downloadBackupJson } from '../lib/api';
+import { APP_RELEASE_DATE, APP_UPDATES, APP_VERSION, type AppUpdateEntry } from '../lib/appVersion';
 import { ConfirmModal } from './ConfirmModal';
 
 interface SupabaseTableStatus {
@@ -72,6 +75,10 @@ interface SupabaseStatusResponse {
   allTablesReady: boolean;
   tables: SupabaseTableStatus[];
   schemaUpdates: SupabaseSchemaUpdateItem[];
+  incrementalSql?: string;
+  appVersion?: string;
+  appReleaseDate?: string;
+  appUpdates?: AppUpdateEntry[];
   dataUpdates: SupabaseDataUpdateItem[];
   totalPendingSchemaUpdates: number;
   totalPendingDataRows: number;
@@ -182,6 +189,10 @@ export function SupabaseSettingsView() {
   const [resetSyncLogs, setResetSyncLogs] = useState(true);
   const [resetScope, setResetScope] = useState<'all' | 'today'>('all');
   const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [clearSyncLogsModalOpen, setClearSyncLogsModalOpen] = useState(false);
+  const [copiedIncrementalSql, setCopiedIncrementalSql] = useState(false);
+  const [downloadingBackup, setDownloadingBackup] = useState(false);
+  const [backupToast, setBackupToast] = useState('');
   const [resettingLogs, setResettingLogs] = useState(false);
   const [resetResult, setResetResult] = useState<{
     type: 'success' | 'warning' | 'error';
@@ -392,7 +403,7 @@ export function SupabaseSettingsView() {
     }
   }
 
-  async function handleQuickClearSyncLogs() {
+  async function handleConfirmClearSyncLogs() {
     setResettingLogs(true);
     try {
       const res = await apiFetch<ResetLogsResult>('/api/supabase/reset-logs', {
@@ -404,15 +415,42 @@ export function SupabaseSettingsView() {
           scope: 'all',
         }),
       });
+      setClearSyncLogsModalOpen(false);
       if (res.status) {
         setStatus(res.status);
       } else {
         await loadAll(true);
       }
     } catch {
-      // ignore
+      setClearSyncLogsModalOpen(false);
     } finally {
       setResettingLogs(false);
+    }
+  }
+
+  async function handleCopyIncrementalSql() {
+    const sql = status?.incrementalSql;
+    if (!sql) return;
+    try {
+      await navigator.clipboard.writeText(sql);
+      setCopiedIncrementalSql(true);
+      window.setTimeout(() => setCopiedIncrementalSql(false), 2200);
+    } catch {
+      // ignore clipboard errors
+    }
+  }
+
+  async function handleQuickBackupDownload() {
+    setDownloadingBackup(true);
+    setBackupToast('');
+    try {
+      const result = await downloadBackupJson();
+      setBackupToast(`Backup berhasil diunduh: ${result.filename}`);
+      window.setTimeout(() => setBackupToast(''), 5000);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Gagal mengunduh backup data.');
+    } finally {
+      setDownloadingBackup(false);
     }
   }
 
@@ -471,23 +509,50 @@ export function SupabaseSettingsView() {
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div className="min-w-0">
-          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
-            Pengaturan Supabase
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
+              Pengaturan Supabase
+            </h1>
+            <span className="inline-flex items-center rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 font-mono text-xs font-bold text-sky-700">
+              v{status?.appVersion || APP_VERSION}
+            </span>
+          </div>
           <p className="mt-1 text-sm text-slate-500 leading-relaxed">
-            Pantau sinkronisasi otomatis ke Supabase, lihat daftar update skema &amp; data yang muncul, serta lakukan update atau pembuatan tabel otomatis.
+            Pantau update aplikasi &amp; skema database, sinkronisasi Supabase, serta unduh backup cadangan data sekolah.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadAll(true)}
-          disabled={refreshing}
-          className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition-colors shrink-0 self-start sm:self-auto"
-        >
-          <RefreshCw className={`h-4 w-4 text-sky-600 ${refreshing ? 'animate-spin' : ''}`} />
-          <span>{refreshing ? 'Memeriksa...' : 'Cek Ulang Status & Update'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => void handleQuickBackupDownload()}
+            disabled={downloadingBackup}
+            className="inline-flex items-center justify-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100/80 px-3.5 py-2 text-xs font-semibold text-emerald-800 disabled:opacity-60 transition-colors"
+          >
+            {downloadingBackup ? (
+              <Loader2 className="h-4 w-4 animate-spin text-emerald-700" />
+            ) : (
+              <HardDriveDownload className="h-4 w-4 text-emerald-700" />
+            )}
+            <span>{downloadingBackup ? 'Membuat Backup...' : 'Backup Data (.json)'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void loadAll(true)}
+            disabled={refreshing}
+            className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition-colors"
+          >
+            <RefreshCw className={`h-4 w-4 text-sky-600 ${refreshing ? 'animate-spin' : ''}`} />
+            <span>{refreshing ? 'Memeriksa...' : 'Cek Ulang Status & Update'}</span>
+          </button>
+        </div>
       </div>
+
+      {backupToast && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-800 flex items-center gap-2">
+          <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+          <span>{backupToast}</span>
+        </div>
+      )}
 
       {loadError && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 flex items-start gap-2.5">
@@ -495,6 +560,151 @@ export function SupabaseSettingsView() {
           <span className="break-words">{loadError}</span>
         </div>
       )}
+
+      {/* Section 0: Update Aplikasi & Status Kompatibilitas Skema Supabase */}
+      <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+        <div className="border-b border-slate-100 px-5 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
+                (status?.totalPendingSchemaUpdates ?? 0) > 0
+                  ? 'bg-amber-50 text-amber-600'
+                  : 'bg-indigo-50 text-indigo-600'
+              }`}
+            >
+              <Sparkles className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-bold text-slate-900">
+                  Update Aplikasi &amp; Skema Database Supabase
+                </h2>
+                <span className="font-mono text-[11px] font-semibold text-slate-500">
+                  Rilis {status?.appReleaseDate || APP_RELEASE_DATE}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                Menampilkan pembaruan fitur aplikasi terbaru beserta pengecekan otomatis apakah tabel/kolom Supabase sudah sesuai dengan versi aplikasi saat ini.
+              </p>
+            </div>
+          </div>
+
+          <div className="shrink-0">
+            {(status?.totalPendingSchemaUpdates ?? 0) > 0 ? (
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-800">
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
+                <span>{status!.totalPendingSchemaUpdates} Update Skema Diperlukan</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800">
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                <span>Skema Database Sudah Terbaru</span>
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="p-5 space-y-4">
+          {status && status.schemaUpdates.length > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-bold text-amber-950">
+                  Perubahan Skema Supabase yang Perlu Dijalankan ({status.schemaUpdates.length}):
+                </div>
+                {status.incrementalSql && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyIncrementalSql()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white transition-colors"
+                  >
+                    {copiedIncrementalSql ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" />
+                        <span>SQL Update Tersalin</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>Salin SQL Update Skema</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {status.schemaUpdates.map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-lg border border-amber-200/80 bg-white px-3 py-2 text-xs"
+                  >
+                    <div className="font-semibold text-slate-900 font-mono text-[11.5px]">
+                      {item.label}
+                    </div>
+                    <div className="text-[11px] text-slate-600 mt-0.5">{item.detail}</div>
+                  </div>
+                ))}
+              </div>
+
+              {status.incrementalSql && (
+                <pre className="max-h-44 overflow-auto rounded-lg border border-amber-200 bg-slate-900 p-3 text-[11px] font-mono text-amber-100 whitespace-pre">
+                  {status.incrementalSql}
+                </pre>
+              )}
+            </div>
+          )}
+
+          {/* Recent App Updates Changelog */}
+          <div className="space-y-2.5">
+            <div className="text-xs font-bold text-slate-800">
+              Riwayat Update Aplikasi Terbaru
+            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+              {(status?.appUpdates || APP_UPDATES).map((upd, idx) => (
+                <article
+                  key={upd.version}
+                  className={`rounded-xl border p-3.5 space-y-2 ${
+                    idx === 0
+                      ? 'border-sky-200 bg-sky-50/45'
+                      : 'border-slate-200 bg-slate-50/50'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span
+                      className={`font-mono text-xs font-bold px-2 py-0.5 rounded ${
+                        idx === 0
+                          ? 'bg-sky-600 text-white'
+                          : 'bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      v{upd.version}
+                    </span>
+                    <span className="text-[11px] font-medium text-slate-500 tabular-nums">
+                      {upd.releasedAt}
+                    </span>
+                  </div>
+                  <h3 className="text-xs font-bold text-slate-900 leading-snug">
+                    {upd.title}
+                  </h3>
+                  <ul className="space-y-1 text-[11px] text-slate-600 leading-relaxed">
+                    {upd.changes.map((line, i) => (
+                      <li key={i} className="flex items-start gap-1.5">
+                        <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-sky-500 shrink-0" />
+                        <span>{line}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  {upd.requiresSchemaUpdate && upd.affectedTables && upd.affectedTables.length > 0 && (
+                    <div className="pt-1 text-[10.5px] font-semibold text-indigo-700">
+                      Tabel terkait: <span className="font-mono">{upd.affectedTables.join(', ')}</span>
+                    </div>
+                  )}
+                </article>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Section 1: Pending Updates Detection Panel (Schema + Data) */}
       <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
@@ -1157,7 +1367,7 @@ export function SupabaseSettingsView() {
             <button
               type="button"
               disabled={resettingLogs}
-              onClick={() => void handleQuickClearSyncLogs()}
+              onClick={() => setClearSyncLogsModalOpen(true)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-60 px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors shrink-0"
             >
               <RotateCcw className="h-3.5 w-3.5 text-slate-500" />
@@ -1473,6 +1683,17 @@ export function SupabaseSettingsView() {
         loading={resettingLogs}
         onCancel={() => setResetModalOpen(false)}
         onConfirm={() => void handleConfirmResetLogs()}
+      />
+
+      <ConfirmModal
+        open={clearSyncLogsModalOpen}
+        title="Bersihkan Log Aktivitas Sinkronisasi?"
+        description="Seluruh catatan riwayat aktivitas sinkronisasi terbaru pada sesi ini akan dihapus. Data master dan riwayat absensi tidak akan terpengaruh."
+        confirmLabel="Ya, Bersihkan Log"
+        loadingLabel="Membersihkan..."
+        loading={resettingLogs}
+        onCancel={() => setClearSyncLogsModalOpen(false)}
+        onConfirm={() => void handleConfirmClearSyncLogs()}
       />
     </div>
   );

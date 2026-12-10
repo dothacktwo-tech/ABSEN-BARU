@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS public.pengaturan (
   batas_jam_masuk TEXT NOT NULL DEFAULT '07:15',
   mulai_jam_pulang TEXT NOT NULL DEFAULT '14:00',
   hari_sekolah TEXT NOT NULL DEFAULT '[1,2,3,4,5]',
+  student_idle_timeout_minutes INTEGER NOT NULL DEFAULT 15,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -104,6 +105,7 @@ ALTER TABLE public.siswa ADD COLUMN IF NOT EXISTS alasan_nonaktif TEXT NOT NULL 
 ALTER TABLE public.absensi ADD COLUMN IF NOT EXISTS keterangan_kartu TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.pengaturan ADD COLUMN IF NOT EXISTS alamat_sekolah TEXT NOT NULL DEFAULT 'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258';
 ALTER TABLE public.pengaturan ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'Tim IT Sekolah';
+ALTER TABLE public.pengaturan ADD COLUMN IF NOT EXISTS student_idle_timeout_minutes INTEGER NOT NULL DEFAULT 15;
 
 -- 9. Index Performa untuk 800+ Siswa & Scan RFID Instan
 CREATE INDEX IF NOT EXISTS idx_users_email ON public.users (email);

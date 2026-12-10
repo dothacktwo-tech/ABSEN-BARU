@@ -61,6 +61,13 @@ import {
 } from '../supabase.ts';
 import { broadcastEvent } from '../ws.ts';
 import { getActiveDeviceToken } from './rfid.ts';
+import {
+  computeTwoPhaseSwapPlan,
+  resolveBulkImportMode,
+  validateBulkStudentBatch,
+  type BulkImportMode,
+  type ExistingStudentRecord,
+} from '../../src/lib/bulkStudentEngine.ts';
 
 export const apiRouter = Router();
 
@@ -2241,52 +2248,9 @@ apiRouter.post('/students/:id/password-verify', requireAuth, requireAdmin, async
   });
 });
 
-function parseBulkGenderStrict(raw: unknown): { value: 'L' | 'P'; error?: string } {
-  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  if (!s) return { value: 'L' };
-  if (s === 'l' || s === 'lk' || s === 'laki-laki' || s === 'laki laki' || s === 'male' || s === 'pria') {
-    return { value: 'L' };
-  }
-  if (s === 'p' || s === 'pr' || s === 'perempuan' || s === 'wanita' || s === 'female') {
-    return { value: 'P' };
-  }
-  return {
-    value: 'L',
-    error: 'Jenis kelamin tidak valid (gunakan L / P atau Laki-laki / Perempuan).',
-  };
-}
-
-interface ValidatedBulkRow {
-  row: number;
-  nisn: string;
-  full_name: string;
-  gender: 'L' | 'P';
-  class_name: string;
-  username: string;
-  has_custom_password: boolean;
-  password_mode: 'default_nisn' | 'custom' | 'keep_existing';
-  rfid_uid: string | null;
-  action: 'create' | 'update' | 'skip' | 'error';
-  existing_student_id?: number;
-  reason?: string;
-  changes: string[];
-  rawPassword: string;
-}
-
-function validateBulkStudentRows(
-  rows: unknown[],
-  updateExisting: boolean,
-  resetBlankPasswordOnUpdate: boolean
-): {
-  items: ValidatedBulkRow[];
-  summary: {
-    total: number;
-    toCreate: number;
-    toUpdate: number;
-    toSkip: number;
-    invalid: number;
-    newClasses: string[];
-  };
+function loadExistingStudentsForBulkSql(): {
+  existingStudents: ExistingStudentRecord[];
+  existingClassNames: string[];
 } {
   const existingStudents = db
     .prepare(
@@ -2296,221 +2260,32 @@ function validateBulkStudentRows(
        FROM students s
        LEFT JOIN classes c ON c.id = s.class_id`
     )
-    .all() as Array<{
-    id: number;
-    nisn: string;
-    username: string;
-    full_name: string;
-    gender: 'L' | 'P';
-    rfid_uid: string | null;
-    password_hash: string | null;
+    .all() as unknown as ExistingStudentRecord[];
+
+  const existingClasses = db.prepare('SELECT class_name FROM classes').all() as Array<{
     class_name: string;
   }>;
-
-  const existingClasses = db.prepare('SELECT id, class_name FROM classes').all() as Array<{
-    id: number;
-    class_name: string;
-  }>;
-
-  const classByLower = new Map(existingClasses.map((c) => [c.class_name.toLowerCase(), c.class_name]));
-  const studentByNisn = new Map(existingStudents.map((s) => [s.nisn, s]));
-  const studentByUsernameLower = new Map(
-    existingStudents.map((s) => [s.username.toLowerCase(), s])
-  );
-  const studentByRfidUpper = new Map<string, (typeof existingStudents)[number]>();
-  for (const s of existingStudents) {
-    if (s.rfid_uid) {
-      studentByRfidUpper.set(s.rfid_uid.toUpperCase(), s);
-    }
-  }
-
-  const seenNisn = new Map<string, number>();
-  const seenUsername = new Map<string, number>();
-  const seenRfid = new Map<string, number>();
-  const newClassSet = new Set<string>();
-
-  const items: ValidatedBulkRow[] = [];
-
-  for (let i = 0; i < rows.length; i++) {
-    const raw = (rows[i] ?? {}) as Record<string, unknown>;
-    const rowNum = i + 1;
-
-    const rawNis = raw.nis ?? raw.nisn;
-    const nisn =
-      typeof rawNis === 'string' || typeof rawNis === 'number' ? String(rawNis).trim() : '';
-    const fullName = typeof raw.full_name === 'string' ? raw.full_name.trim() : '';
-    const className = typeof raw.class_name === 'string' ? raw.class_name.trim() : '';
-    const genderCheck = parseBulkGenderStrict(raw.gender ?? raw.jenis_kelamin);
-    const rawUsername = typeof raw.username === 'string' ? raw.username.trim() : '';
-    const rawPassword = typeof raw.password === 'string' ? raw.password.trim() : '';
-    const rawRfid =
-      typeof raw.rfid_uid === 'string'
-        ? raw.rfid_uid.trim().toUpperCase()
-        : typeof raw.nomor_rfid === 'string'
-          ? raw.nomor_rfid.trim().toUpperCase()
-          : '';
-    const rfidUid = rawRfid.length > 0 ? rawRfid : null;
-
-    const usernameCheck = sanitizeStudentUsername(rawUsername, nisn);
-    const resolvedUsername = nisn ? usernameCheck.value : rawUsername;
-
-    const rowErrors: string[] = [];
-    if (!nisn || !fullName || !className) {
-      rowErrors.push('NIS, Nama, dan Kelas wajib diisi.');
-    }
-    if (nisn && nisn.length > 32) {
-      rowErrors.push('NIS/NISN maksimal 32 karakter.');
-    }
-    if (genderCheck.error) {
-      rowErrors.push(genderCheck.error);
-    }
-    if (nisn && usernameCheck.error) {
-      rowErrors.push(usernameCheck.error);
-    }
-    if (rfidUid && !/^[A-Z0-9:_-]{4,32}$/.test(rfidUid)) {
-      rowErrors.push('Format Nomor RFID tidak valid (4-32 karakter huruf/angka).');
-    }
-    if (rawPassword.length > 0 && rawPassword.length < 4) {
-      rowErrors.push('Password minimal 4 karakter (atau kosongkan untuk default NISN).');
-    }
-
-    // Intra-file duplicate checks
-    if (nisn) {
-      const prevRow = seenNisn.get(nisn);
-      if (prevRow !== undefined) {
-        rowErrors.push(`Duplikat NIS di dalam file (sama dengan baris ${prevRow}).`);
-      } else {
-        seenNisn.set(nisn, rowNum);
-      }
-    }
-
-    if (resolvedUsername && !usernameCheck.error) {
-      const uLower = resolvedUsername.toLowerCase();
-      const prevRow = seenUsername.get(uLower);
-      if (prevRow !== undefined) {
-        rowErrors.push(`Duplikat Username "${resolvedUsername}" di dalam file (baris ${prevRow}).`);
-      } else {
-        seenUsername.set(uLower, rowNum);
-      }
-    }
-
-    if (rfidUid) {
-      const prevRow = seenRfid.get(rfidUid);
-      if (prevRow !== undefined) {
-        rowErrors.push(`Duplikat Nomor RFID "${rfidUid}" di dalam file (baris ${prevRow}).`);
-      } else {
-        seenRfid.set(rfidUid, rowNum);
-      }
-    }
-
-    const existing = nisn ? studentByNisn.get(nisn) : undefined;
-
-    // Cross-database conflict checks (username & RFID owned by a different student)
-    if (resolvedUsername && !usernameCheck.error) {
-      const owner = studentByUsernameLower.get(resolvedUsername.toLowerCase());
-      if (owner && (!existing || owner.id !== existing.id)) {
-        rowErrors.push(`Username "${resolvedUsername}" sudah dipakai siswa lain (${owner.full_name}).`);
-      }
-    }
-    if (rfidUid) {
-      const owner = studentByRfidUpper.get(rfidUid);
-      if (owner && (!existing || owner.id !== existing.id)) {
-        rowErrors.push(`Nomor RFID "${rfidUid}" sudah terdaftar pada ${owner.full_name} (${owner.nisn}).`);
-      }
-    }
-
-    const isDefaultPassword = rawPassword.length === 0 || rawPassword === nisn;
-    const passwordMode: ValidatedBulkRow['password_mode'] = existing
-      ? rawPassword.length > 0
-        ? rawPassword === nisn
-          ? 'default_nisn'
-          : 'custom'
-        : resetBlankPasswordOnUpdate
-          ? 'default_nisn'
-          : 'keep_existing'
-      : isDefaultPassword
-        ? 'default_nisn'
-        : 'custom';
-
-    const changes: string[] = [];
-    if (existing && rowErrors.length === 0) {
-      if (existing.full_name !== fullName) {
-        changes.push(`Nama: ${existing.full_name} → ${fullName}`);
-      }
-      if (existing.gender !== genderCheck.value) {
-        changes.push(`JK: ${existing.gender} → ${genderCheck.value}`);
-      }
-      if (existing.class_name.toLowerCase() !== className.toLowerCase()) {
-        changes.push(`Kelas: ${existing.class_name || '-'} → ${className}`);
-      }
-      if (existing.username.toLowerCase() !== resolvedUsername.toLowerCase()) {
-        changes.push(`Username: ${existing.username} → ${resolvedUsername}`);
-      }
-      if (rfidUid && (existing.rfid_uid || '').toUpperCase() !== rfidUid) {
-        changes.push(`RFID: ${existing.rfid_uid || 'Kosong'} → ${rfidUid}`);
-      }
-      if (passwordMode === 'custom') {
-        changes.push('Password: Diperbarui (Kustom)');
-      } else if (passwordMode === 'default_nisn' && existing.password_hash) {
-        changes.push('Password: Reset ke Default (NISN)');
-      }
-    }
-
-    let action: ValidatedBulkRow['action'];
-    let reason: string | undefined;
-
-    if (rowErrors.length > 0) {
-      action = 'error';
-      reason = rowErrors.join(' ');
-    } else if (existing) {
-      if (updateExisting) {
-        action = 'update';
-        reason = changes.length > 0 ? changes.join(' · ') : 'Data sudah sama (tetap diverifikasi)';
-      } else {
-        action = 'skip';
-        reason = 'NIS sudah terdaftar (opsi Perbarui Data tidak dicentang).';
-      }
-    } else {
-      action = 'create';
-      reason =
-        passwordMode === 'default_nisn'
-          ? 'Siswa baru · Password default (NISN)'
-          : 'Siswa baru · Password kustom';
-    }
-
-    if ((action === 'create' || action === 'update') && className && !classByLower.has(className.toLowerCase())) {
-      newClassSet.add(className);
-    }
-
-    items.push({
-      row: rowNum,
-      nisn,
-      full_name: fullName,
-      gender: genderCheck.value,
-      class_name: className,
-      username: resolvedUsername,
-      has_custom_password: passwordMode === 'custom',
-      password_mode: passwordMode,
-      rfid_uid: rfidUid,
-      action,
-      existing_student_id: existing?.id,
-      reason,
-      changes,
-      rawPassword,
-    });
-  }
 
   return {
-    items,
-    summary: {
-      total: items.length,
-      toCreate: items.filter((it) => it.action === 'create').length,
-      toUpdate: items.filter((it) => it.action === 'update').length,
-      toSkip: items.filter((it) => it.action === 'skip').length,
-      invalid: items.filter((it) => it.action === 'error').length,
-      newClasses: Array.from(newClassSet),
-    },
+    existingStudents,
+    existingClassNames: existingClasses.map((c) => c.class_name),
   };
+}
+
+function validateBulkStudentRows(
+  rows: unknown[],
+  importMode: BulkImportMode,
+  resetBlankPasswordOnUpdate: boolean
+) {
+  const { existingStudents, existingClassNames } = loadExistingStudentsForBulkSql();
+  const report = validateBulkStudentBatch({
+    rows,
+    existingStudents,
+    existingClassNames,
+    importMode,
+    resetBlankPassword: resetBlankPasswordOnUpdate,
+  });
+  return { report, existingStudents };
 }
 
 apiRouter.get('/students/template', requireAuth, requireAdmin, (_req, res) => {
@@ -2542,7 +2317,7 @@ apiRouter.get('/students/template', requireAuth, requireAdmin, (_req, res) => {
 apiRouter.post('/students/bulk/validate', requireAuth, requireAdmin, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const rows = Array.isArray(req.body?.rows) ? req.body.rows : null;
-  const updateExisting = Boolean(req.body?.updateExisting);
+  const importMode = resolveBulkImportMode(req.body ?? {});
   const resetBlankPassword = Boolean(req.body?.resetBlankPassword);
 
   if (!rows || rows.length === 0) {
@@ -2554,17 +2329,18 @@ apiRouter.post('/students/bulk/validate', requireAuth, requireAdmin, (req, res) 
     return;
   }
 
-  const report = validateBulkStudentRows(rows, updateExisting, resetBlankPassword);
+  const { report } = validateBulkStudentRows(rows, importMode, resetBlankPassword);
   res.json({
+    mode: report.mode,
     summary: report.summary,
-    items: report.items.map(({ rawPassword: _strip, ...safeItem }) => safeItem),
+    items: report.items.map(({ rawPassword: _strip, patch: _patch, ...safeItem }) => safeItem),
   });
 });
 
 apiRouter.post('/students/bulk', requireAuth, requireAdmin, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const rows = Array.isArray(req.body?.rows) ? req.body.rows : null;
-  const updateExisting = Boolean(req.body?.updateExisting);
+  const importMode = resolveBulkImportMode(req.body ?? {});
   const resetBlankPassword = Boolean(req.body?.resetBlankPassword);
 
   if (!rows || rows.length === 0) {
@@ -2577,7 +2353,11 @@ apiRouter.post('/students/bulk', requireAuth, requireAdmin, async (req, res) => 
     return;
   }
 
-  const report = validateBulkStudentRows(rows, updateExisting, resetBlankPassword);
+  const { report, existingStudents } = validateBulkStudentRows(
+    rows,
+    importMode,
+    resetBlankPassword
+  );
 
   let created = 0;
   let updated = 0;
@@ -2592,88 +2372,108 @@ apiRouter.post('/students/bulk', requireAuth, requireAdmin, async (req, res) => 
     `INSERT INTO students (nisn, username, full_name, gender, class_id, rfid_uid, password_hash, password_verified_at, synced_to_supabase)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
   );
-  const updateStudentWithPw = db.prepare(
-    `UPDATE students
-     SET username = ?, full_name = ?, gender = ?, class_id = ?,
-         rfid_uid = COALESCE(?, rfid_uid),
-         password_hash = ?, pending_password_hash = NULL,
-         pending_password_requested_at = NULL, password_verified_at = ?,
-         first_login_at = CASE WHEN ? IS NULL THEN NULL ELSE first_login_at END,
-         synced_to_supabase = 0
-     WHERE id = ?`
+  const parkNisnStmt = db.prepare(
+    'UPDATE students SET nisn = ?, synced_to_supabase = 0 WHERE id = ?'
   );
-  const updateStudentKeepPw = db.prepare(
-    `UPDATE students
-     SET username = ?, full_name = ?, gender = ?, class_id = ?,
-         rfid_uid = COALESCE(?, rfid_uid),
-         synced_to_supabase = 0
-     WHERE id = ?`
+  const parkUsernameStmt = db.prepare(
+    'UPDATE students SET username = ?, synced_to_supabase = 0 WHERE id = ?'
+  );
+  const parkRfidStmt = db.prepare(
+    'UPDATE students SET rfid_uid = NULL, synced_to_supabase = 0 WHERE id = ?'
   );
 
   const nowInfo = getJakartaDateTime();
   const verifiedTimestamp = `${nowInfo.date} ${nowInfo.time}`;
+  const swapPlan = computeTwoPhaseSwapPlan(report.items, existingStudents);
+  const swapSuffix = Date.now().toString(36);
 
   db.exec('BEGIN TRANSACTION');
   try {
+    // Phase 1: Temporarily park colliding unique fields (NIS / username / RFID) so swaps
+    // update each student IN PLACE on their existing primary key `id`, keeping attendance_logs 100% intact.
+    for (const park of swapPlan) {
+      if (park.parkNisn) parkNisnStmt.run(`__swap_${park.studentId}_${swapSuffix}`, park.studentId);
+      if (park.parkUsername) {
+        parkUsernameStmt.run(`__swapu_${park.studentId}_${swapSuffix}`, park.studentId);
+      }
+      if (park.parkRfid) parkRfidStmt.run(park.studentId);
+    }
+
+    // Phase 2: Minimal field-level updates & inserts
     for (const item of report.items) {
       if (item.action === 'error' || item.action === 'skip') {
         skipped++;
-        errors.push({
-          row: item.row,
-          nisn: item.nisn || '-',
-          reason: item.reason || 'Dilewati saat pengecekan.',
-        });
+        if (item.action === 'error') {
+          errors.push({
+            row: item.row,
+            nisn: item.nisn || '-',
+            reason: item.reason || 'Dilewati saat pengecekan.',
+          });
+        }
         continue;
       }
 
-      let resolvedClassId: number | null = null;
-      const existingClass = findClassByName.get(item.class_name) as { id: number } | undefined;
-      if (existingClass) {
-        resolvedClassId = existingClass.id;
-      } else {
-        const createdClass = insertClass.run(item.class_name);
-        resolvedClassId = Number(createdClass.lastInsertRowid);
-      }
+      const resolveClassId = (className: string): number | null => {
+        if (!className || className === 'Belum Ada Kelas') return null;
+        const existingClass = findClassByName.get(className) as { id: number } | undefined;
+        if (existingClass) return existingClass.id;
+        const createdClass = insertClass.run(className);
+        return Number(createdClass.lastInsertRowid);
+      };
 
       try {
         if (item.action === 'update' && item.existing_student_id) {
-          if (item.password_mode === 'custom') {
-            const nextHash = hashPassword(item.rawPassword);
-            updateStudentWithPw.run(
-              item.username,
-              item.full_name,
-              item.gender,
-              resolvedClassId,
-              item.rfid_uid,
-              nextHash,
-              verifiedTimestamp,
-              nextHash,
-              item.existing_student_id
-            );
-          } else if (item.password_mode === 'default_nisn') {
-            updateStudentWithPw.run(
-              item.username,
-              item.full_name,
-              item.gender,
-              resolvedClassId,
-              item.rfid_uid,
-              null,
-              null,
-              null,
-              item.existing_student_id
-            );
-          } else {
-            updateStudentKeepPw.run(
-              item.username,
-              item.full_name,
-              item.gender,
-              resolvedClassId,
-              item.rfid_uid,
-              item.existing_student_id
-            );
+          const setClauses: string[] = ['synced_to_supabase = 0'];
+          const bindValues: Array<string | number | null> = [];
+
+          if (item.patch.nisn !== undefined) {
+            setClauses.push('nisn = ?');
+            bindValues.push(item.patch.nisn);
           }
+          if (item.patch.username !== undefined) {
+            setClauses.push('username = ?');
+            bindValues.push(item.patch.username);
+          }
+          if (item.patch.full_name !== undefined) {
+            setClauses.push('full_name = ?');
+            bindValues.push(item.patch.full_name);
+          }
+          if (item.patch.gender !== undefined) {
+            setClauses.push('gender = ?');
+            bindValues.push(item.patch.gender);
+          }
+          if (item.patch.class_name !== undefined) {
+            setClauses.push('class_id = ?');
+            bindValues.push(resolveClassId(item.patch.class_name));
+          }
+          if (item.patch.rfid_uid !== undefined) {
+            setClauses.push('rfid_uid = ?');
+            bindValues.push(item.patch.rfid_uid);
+          }
+
+          // Strict guard: NEVER reset a student's already-changed custom password back to default
+          if (
+            !item.password_protected &&
+            item.password_mode === 'custom' &&
+            item.rawPassword.length >= 4
+          ) {
+            const nextHash = hashPassword(item.rawPassword);
+            setClauses.push(
+              'password_hash = ?',
+              'pending_password_hash = NULL',
+              'pending_password_requested_at = NULL',
+              'password_verified_at = ?'
+            );
+            bindValues.push(nextHash, verifiedTimestamp);
+          }
+
+          bindValues.push(item.existing_student_id);
+          db.prepare(`UPDATE students SET ${setClauses.join(', ')} WHERE id = ?`).run(
+            ...bindValues
+          );
           updated++;
         } else {
+          const resolvedClassId = resolveClassId(item.class_name);
           const pwHash = item.password_mode === 'custom' ? hashPassword(item.rawPassword) : null;
           const pwVerified = pwHash ? verifiedTimestamp : null;
           insertStudent.run(
@@ -2698,7 +2498,9 @@ apiRouter.post('/students/bulk', requireAuth, requireAdmin, async (req, res) => 
             ? 'Nomor RFID sudah digunakan siswa lain.'
             : msg.includes('username')
               ? 'Username sudah digunakan siswa lain.'
-              : 'Data bentrok dengan siswa lain.',
+              : msg.includes('nisn')
+                ? 'NIS sudah digunakan siswa lain.'
+                : 'Data bentrok dengan siswa lain.',
         });
       }
     }
@@ -4324,7 +4126,7 @@ apiRouter.get('/settings', requireAuth, async (req: AuthRequest, res) => {
   await syncFromSupabaseToLocal({ throttleMs: 12_000 }).catch(() => {});
   const settings = db
     .prepare(
-      'SELECT school_name, school_address, created_by, check_in_limit, check_out_start FROM settings WHERE id = 1'
+      'SELECT school_name, school_address, created_by, check_in_limit, check_out_start, student_idle_timeout_minutes FROM settings WHERE id = 1'
     )
     .get() as {
     school_name: string;
@@ -4332,6 +4134,7 @@ apiRouter.get('/settings', requireAuth, async (req: AuthRequest, res) => {
     created_by: string;
     check_in_limit: string;
     check_out_start: string;
+    student_idle_timeout_minutes: number;
   };
   const schoolDays = getSchoolDays();
   const holidays = db
@@ -4354,8 +4157,10 @@ apiRouter.get('/settings', requireAuth, async (req: AuthRequest, res) => {
 
 apiRouter.put('/settings', requireAuth, requireAdmin, async (req, res) => {
   const existing = db
-    .prepare('SELECT school_address, created_by FROM settings WHERE id = 1')
-    .get() as { school_address?: string; created_by?: string } | undefined;
+    .prepare('SELECT school_address, created_by, student_idle_timeout_minutes FROM settings WHERE id = 1')
+    .get() as
+    | { school_address?: string; created_by?: string; student_idle_timeout_minutes?: number }
+    | undefined;
 
   const schoolName = typeof req.body?.school_name === 'string' ? req.body.school_name.trim() : '';
   const schoolAddress =
@@ -4371,6 +4176,15 @@ apiRouter.put('/settings', requireAuth, requireAdmin, async (req, res) => {
   const rawSchoolDays = Array.isArray(req.body?.school_days)
     ? req.body.school_days.filter((d: unknown): d is number => typeof d === 'number' && d >= 0 && d <= 6)
     : getSchoolDays();
+  const rawIdle = req.body?.student_idle_timeout_minutes;
+  const studentIdleTimeoutMinutes =
+    typeof rawIdle === 'number' && Number.isFinite(rawIdle)
+      ? rawIdle <= 0
+        ? 0
+        : Math.min(180, Math.max(1, Math.round(rawIdle)))
+      : typeof existing?.student_idle_timeout_minutes === 'number'
+        ? existing.student_idle_timeout_minutes
+        : 15;
 
   const timePattern = /^\d{2}:\d{2}$/;
   if (!schoolName || !timePattern.test(checkInLimit) || !timePattern.test(checkOutStart)) {
@@ -4383,14 +4197,15 @@ apiRouter.put('/settings', requireAuth, requireAdmin, async (req, res) => {
   }
 
   db.prepare(
-    'UPDATE settings SET school_name = ?, school_address = ?, created_by = ?, check_in_limit = ?, check_out_start = ?, school_days = ?, synced_to_supabase = 0 WHERE id = 1'
+    'UPDATE settings SET school_name = ?, school_address = ?, created_by = ?, check_in_limit = ?, check_out_start = ?, school_days = ?, student_idle_timeout_minutes = ?, synced_to_supabase = 0 WHERE id = 1'
   ).run(
     schoolName,
     schoolAddress,
     createdBy || 'Tim IT Sekolah',
     checkInLimit,
     checkOutStart,
-    JSON.stringify(rawSchoolDays)
+    JSON.stringify(rawSchoolDays),
+    studentIdleTimeoutMinutes
   );
 
   invalidateScheduleCache();
@@ -4403,6 +4218,7 @@ apiRouter.put('/settings', requireAuth, requireAdmin, async (req, res) => {
     check_in_limit: checkInLimit,
     check_out_start: checkOutStart,
     school_days: rawSchoolDays,
+    student_idle_timeout_minutes: studentIdleTimeoutMinutes,
   });
 });
 

@@ -1,6 +1,21 @@
-import { useCallback, useEffect, useState } from 'react';
-import { CalendarOff, Check, Copy, Plus, RefreshCw, Save, Terminal, Trash2 } from 'lucide-react';
-import { apiFetch } from '../lib/api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  CalendarOff,
+  Check,
+  Clock,
+  Copy,
+  Download,
+  HardDriveDownload,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Terminal,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { apiFetch, downloadBackupJson } from '../lib/api';
 import type { AppSettings, HolidayItem } from '../types';
 import { ConfirmModal } from './ConfirmModal';
 import { SettingsSkeleton } from './Skeleton';
@@ -9,11 +24,30 @@ export interface SchoolSettingsMeta {
   school_name: string;
   school_address?: string;
   created_by?: string;
+  student_idle_timeout_minutes?: number;
 }
 
 interface SettingsViewProps {
   onSettingsUpdated: (meta: SchoolSettingsMeta) => void;
 }
+
+interface ParsedBackupPreview {
+  filename: string;
+  exportedAt: string;
+  schoolName: string;
+  appVersion: string;
+  counts: {
+    classes: number;
+    students: number;
+    attendance: number;
+    holidays: number;
+    announcements: number;
+    hasSettings: boolean;
+  };
+  payload: Record<string, unknown>;
+}
+
+const IDLE_PRESETS = [5, 10, 15, 30, 60] as const;
 
 const WEEKDAYS: Array<{ day: number; label: string }> = [
   { day: 1, label: 'Senin' },
@@ -40,6 +74,8 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
   const [checkInLimit, setCheckInLimit] = useState('07:15');
   const [checkOutStart, setCheckOutStart] = useState('14:00');
   const [schoolDays, setSchoolDays] = useState<number[]>([1, 2, 3, 4, 5]);
+  const [studentIdleEnabled, setStudentIdleEnabled] = useState(true);
+  const [studentIdleMinutes, setStudentIdleMinutes] = useState(15);
   const [holidays, setHolidays] = useState<HolidayItem[]>([]);
   const [deviceToken, setDeviceToken] = useState('');
   const [tokenFromEnv, setTokenFromEnv] = useState(false);
@@ -53,6 +89,15 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
   // Delete Holiday confirm modal
   const [deleteTarget, setDeleteTarget] = useState<HolidayItem | null>(null);
   const [deletingHoliday, setDeletingHoliday] = useState(false);
+
+  // Backup & Restore state
+  const [downloadingBackup, setDownloadingBackup] = useState(false);
+  const [backupNotice, setBackupNotice] = useState('');
+  const [backupError, setBackupError] = useState('');
+  const [restorePreview, setRestorePreview] = useState<ParsedBackupPreview | null>(null);
+  const [restoreModalOpen, setRestoreModalOpen] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const restoreInputRef = useRef<HTMLInputElement>(null);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -73,6 +118,13 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
       setCheckInLimit(res.check_in_limit);
       setCheckOutStart(res.check_out_start);
       setSchoolDays(Array.isArray(res.school_days) ? res.school_days : [1, 2, 3, 4, 5]);
+      const idleMin =
+        typeof res.student_idle_timeout_minutes === 'number' &&
+        Number.isFinite(res.student_idle_timeout_minutes)
+          ? res.student_idle_timeout_minutes
+          : 15;
+      setStudentIdleEnabled(idleMin > 0);
+      setStudentIdleMinutes(idleMin > 0 ? idleMin : 15);
       setHolidays(Array.isArray(res.holidays) ? res.holidays : []);
       setDeviceToken(res.device_token || '');
       setTokenFromEnv(Boolean(res.token_from_env));
@@ -98,6 +150,9 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
     setSaving(true);
     setMessage('');
     setError('');
+    const effectiveIdleMinutes = studentIdleEnabled
+      ? Math.min(180, Math.max(1, Math.round(Number(studentIdleMinutes) || 15)))
+      : 0;
     try {
       const res = await apiFetch<AppSettings>('/api/settings', {
         method: 'PUT',
@@ -108,18 +163,116 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
           check_in_limit: checkInLimit,
           check_out_start: checkOutStart,
           school_days: schoolDays,
+          student_idle_timeout_minutes: effectiveIdleMinutes,
         }),
       });
       onSettingsUpdated({
         school_name: res.school_name,
         school_address: res.school_address,
         created_by: res.created_by,
+        student_idle_timeout_minutes: res.student_idle_timeout_minutes ?? effectiveIdleMinutes,
       });
-      setMessage('Pengaturan identitas sekolah, jam absensi, dan jadwal Dapodik berhasil disimpan.');
+      setMessage(
+        'Pengaturan identitas sekolah, jam absensi, jadwal Dapodik, dan batas sesi siswa berhasil disimpan.'
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan.');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleDownloadBackup() {
+    setDownloadingBackup(true);
+    setBackupNotice('');
+    setBackupError('');
+    try {
+      const result = await downloadBackupJson();
+      const c = result.counts;
+      setBackupNotice(
+        `Backup berhasil diunduh (${result.filename}) — ${c.classes ?? 0} kelas, ${c.students ?? 0} siswa, ${c.attendance ?? 0} absensi, ${c.holidays ?? 0} hari libur, ${c.announcements ?? 0} pengumuman.`
+      );
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : 'Gagal membuat file backup data.');
+    } finally {
+      setDownloadingBackup(false);
+    }
+  }
+
+  async function handleBackupFilePicked(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBackupError('');
+    setBackupNotice('');
+    if (file.size > 25 * 1024 * 1024) {
+      setBackupError('Ukuran file backup melebihi batas 25 MB.');
+      return;
+    }
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const dataObj = parsed?.data as Record<string, unknown> | undefined;
+      if (!dataObj || typeof dataObj !== 'object' || Array.isArray(dataObj)) {
+        setBackupError('File JSON tidak sesuai format backup SiAbsen RFID.');
+        return;
+      }
+      setRestorePreview({
+        filename: file.name,
+        exportedAt: typeof parsed.exported_at === 'string' ? parsed.exported_at : '-',
+        schoolName: typeof parsed.school_name === 'string' ? parsed.school_name : '-',
+        appVersion: typeof parsed.app_version === 'string' ? parsed.app_version : '-',
+        counts: {
+          classes: Array.isArray(dataObj.classes) ? dataObj.classes.length : 0,
+          students: Array.isArray(dataObj.students) ? dataObj.students.length : 0,
+          attendance: Array.isArray(dataObj.attendance) ? dataObj.attendance.length : 0,
+          holidays: Array.isArray(dataObj.holidays) ? dataObj.holidays.length : 0,
+          announcements: Array.isArray(dataObj.announcements) ? dataObj.announcements.length : 0,
+          hasSettings: Boolean(dataObj.settings && typeof dataObj.settings === 'object'),
+        },
+        payload: parsed,
+      });
+    } catch {
+      setBackupError('Gagal membaca file JSON. Pastikan file backup valid dan tidak rusak.');
+    }
+  }
+
+  async function handleConfirmRestoreBackup() {
+    if (!restorePreview) return;
+    setRestoringBackup(true);
+    setBackupError('');
+    setBackupNotice('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        message: string;
+        restored: {
+          settings: number;
+          classes: number;
+          students: number;
+          attendance: number;
+          holidays: number;
+          announcements: number;
+        };
+        warnings?: string[];
+      }>('/api/backup/restore', {
+        method: 'POST',
+        body: JSON.stringify(restorePreview.payload),
+      });
+      setRestoreModalOpen(false);
+      setRestorePreview(null);
+      const r = res.restored;
+      const warnSuffix =
+        res.warnings && res.warnings.length > 0 ? ` Catatan: ${res.warnings.slice(0, 2).join('; ')}` : '';
+      setBackupNotice(
+        `${res.message} Dipulihkan: ${r.classes} kelas, ${r.students} siswa, ${r.attendance} absensi, ${r.holidays} hari libur, ${r.announcements} pengumuman.${warnSuffix}`
+      );
+      await loadSettings();
+    } catch (err) {
+      setRestoreModalOpen(false);
+      setBackupError(err instanceof Error ? err.message : 'Gagal memulihkan data dari file backup.');
+    } finally {
+      setRestoringBackup(false);
     }
   }
 
@@ -366,6 +519,80 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
           </div>
         </div>
 
+        {/* Student Idle Session Auto-Logout Setting */}
+        <div className="pt-5 border-t border-slate-100 space-y-3.5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 mt-0.5">
+                <Clock className="h-4 w-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Batas Waktu Sesi Login Siswa (Auto-Logout Tidak Aktif)
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500 leading-relaxed">
+                  Tutup sesi login siswa secara otomatis jika tidak ada aktivitas selama durasi tertentu agar akun tetap aman di perangkat bersama.
+                </p>
+              </div>
+            </div>
+
+            <label className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={studentIdleEnabled}
+                onChange={(e) => setStudentIdleEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              />
+              <span>{studentIdleEnabled ? 'Aktif' : 'Nonaktif'}</span>
+            </label>
+          </div>
+
+          {studentIdleEnabled ? (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {IDLE_PRESETS.map((mins) => (
+                  <button
+                    key={mins}
+                    type="button"
+                    onClick={() => setStudentIdleMinutes(mins)}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      studentIdleMinutes === mins
+                        ? 'border-indigo-500 bg-indigo-50 text-indigo-700'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    {mins} Menit
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <label className="text-xs font-semibold text-slate-700" htmlFor="set-idle-min">
+                  Durasi Kustom:
+                </label>
+                <input
+                  id="set-idle-min"
+                  type="number"
+                  min={1}
+                  max={180}
+                  value={studentIdleMinutes}
+                  onChange={(e) =>
+                    setStudentIdleMinutes(
+                      Math.min(180, Math.max(1, Number.parseInt(e.target.value || '1', 10) || 1))
+                    )
+                  }
+                  className="w-20 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-center font-mono text-xs font-bold text-slate-900 focus:border-indigo-500 focus:outline-none"
+                />
+                <span className="text-xs text-slate-500">menit</span>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+              Auto-logout tidak aktif. Sesi siswa akan tetap terbuka sampai siswa menekan tombol Keluar.
+            </div>
+          )}
+        </div>
+
         <div className="pt-2">
           <button
             type="submit"
@@ -500,6 +727,158 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
         </div>
       </section>
 
+      {/* Backup & Restore Full Data (Admin-Only) */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600">
+              <HardDriveDownload className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">
+                Backup &amp; Pulihkan Data Aplikasi
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 leading-relaxed">
+                Unduh cadangan lengkap (kelas, siswa, riwayat absensi, hari libur, pengumuman, dan pengaturan) dalam format <span className="font-mono">.json</span> atau pulihkan kembali dengan aman tanpa mereset password kustom siswa.
+              </p>
+            </div>
+          </div>
+          <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 shrink-0">
+            <ShieldCheck className="h-3.5 w-3.5" />
+            Password Siswa Aman
+          </span>
+        </div>
+
+        {backupNotice && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-800 leading-relaxed">
+            {backupNotice}
+          </div>
+        )}
+
+        {backupError && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-700 leading-relaxed">
+            {backupError}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {/* Export Backup Card */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-4">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900">1. Unduh Backup Data Lengkap</h3>
+              <p className="mt-1 text-[11.5px] text-slate-600 leading-relaxed">
+                Menyimpan salinan seluruh data sekolah ke perangkat Anda. File backup tidak menyertakan hash kata sandi sehingga aman disimpan sebagai arsip.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={downloadingBackup}
+              onClick={() => void handleDownloadBackup()}
+              className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-4 py-2.5 text-xs font-semibold text-white transition-colors"
+            >
+              {downloadingBackup ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Menyiapkan Backup...</span>
+                </>
+              ) : (
+                <>
+                  <Download className="h-4 w-4" />
+                  <span>Unduh Backup (.json)</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Restore Backup Card */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-4">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900">2. Pulihkan dari File Backup</h3>
+              <p className="mt-1 text-[11.5px] text-slate-600 leading-relaxed">
+                Pilih file <span className="font-mono">.json</span> hasil backup untuk memulihkan kelas, siswa, absensi, hari libur, pengumuman, dan pengaturan.
+              </p>
+            </div>
+            <input
+              ref={restoreInputRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={(e) => void handleBackupFilePicked(e)}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={restoringBackup}
+              onClick={() => restoreInputRef.current?.click()}
+              className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-60 px-4 py-2.5 text-xs font-semibold text-slate-800 transition-colors"
+            >
+              <Upload className="h-4 w-4 text-sky-600" />
+              <span>Pilih File Backup (.json)</span>
+            </button>
+          </div>
+        </div>
+
+        {restorePreview && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-amber-950">
+                  Pratinjau File Backup: <span className="font-mono">{restorePreview.filename}</span>
+                </div>
+                <div className="text-[11px] text-amber-800 mt-0.5">
+                  Sekolah: <strong>{restorePreview.schoolName}</strong> · Versi: <strong>v{restorePreview.appVersion}</strong>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRestorePreview(null)}
+                className="text-xs font-semibold text-amber-800 hover:text-amber-950"
+              >
+                Batal Pilih
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2 text-center">
+              <div className="rounded-lg border border-amber-200/80 bg-white p-2">
+                <div className="text-[10.5px] text-slate-500">Kelas</div>
+                <div className="text-sm font-bold text-slate-900 tabular-nums">{restorePreview.counts.classes}</div>
+              </div>
+              <div className="rounded-lg border border-amber-200/80 bg-white p-2">
+                <div className="text-[10.5px] text-slate-500">Siswa</div>
+                <div className="text-sm font-bold text-slate-900 tabular-nums">{restorePreview.counts.students}</div>
+              </div>
+              <div className="rounded-lg border border-amber-200/80 bg-white p-2">
+                <div className="text-[10.5px] text-slate-500">Absensi</div>
+                <div className="text-sm font-bold text-slate-900 tabular-nums">{restorePreview.counts.attendance}</div>
+              </div>
+              <div className="rounded-lg border border-amber-200/80 bg-white p-2">
+                <div className="text-[10.5px] text-slate-500">Hari Libur</div>
+                <div className="text-sm font-bold text-slate-900 tabular-nums">{restorePreview.counts.holidays}</div>
+              </div>
+              <div className="rounded-lg border border-amber-200/80 bg-white p-2">
+                <div className="text-[10.5px] text-slate-500">Pengumuman</div>
+                <div className="text-sm font-bold text-slate-900 tabular-nums">{restorePreview.counts.announcements}</div>
+              </div>
+              <div className="rounded-lg border border-amber-200/80 bg-white p-2">
+                <div className="text-[10.5px] text-slate-500">Pengaturan</div>
+                <div className="text-sm font-bold text-slate-900">{restorePreview.counts.hasSettings ? 'Ada' : '-'}</div>
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={restoringBackup}
+                onClick={() => setRestoreModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white transition-colors"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>Pulihkan Data Backup Ini</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+
       {/* Hardware API Token & cURL Integration */}
       <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -560,6 +939,31 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
         loading={deletingHoliday}
         onCancel={() => setDeleteTarget(null)}
         onConfirm={() => void handleConfirmDeleteHoliday()}
+      />
+
+      <ConfirmModal
+        open={restoreModalOpen && Boolean(restorePreview)}
+        tone="warning"
+        title="Pulihkan Data dari File Backup?"
+        description={
+          restorePreview
+            ? `Data dari "${restorePreview.filename}" akan digabungkan/diperbarui ke database. Password kustom siswa yang sudah berubah tidak akan di-reset.`
+            : ''
+        }
+        details={
+          restorePreview
+            ? [
+                `${restorePreview.counts.classes} data kelas & ${restorePreview.counts.students} data siswa`,
+                `${restorePreview.counts.attendance} baris riwayat absensi`,
+                `${restorePreview.counts.holidays} hari libur & ${restorePreview.counts.announcements} pengumuman`,
+              ]
+            : undefined
+        }
+        confirmLabel="Ya, Pulihkan Data"
+        loadingLabel="Memulihkan Data..."
+        loading={restoringBackup}
+        onCancel={() => setRestoreModalOpen(false)}
+        onConfirm={() => void handleConfirmRestoreBackup()}
       />
     </div>
   );

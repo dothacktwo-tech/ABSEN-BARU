@@ -15,6 +15,7 @@ import {
 import { apiFetch } from '../lib/api';
 import { useSearchDebounce } from '../lib/useDebounce';
 import type { AnnouncementCategory, AnnouncementItem } from '../types';
+import { ConfirmModal } from './ConfirmModal';
 
 const CATEGORY_LABELS: Record<AnnouncementCategory, string> = {
   penting: 'Penting',
@@ -77,8 +78,9 @@ export function AnnouncementsView() {
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
 
-  // Inline delete confirmation
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  // Delete confirmation modal
+  const [deleteTarget, setDeleteTarget] = useState<AnnouncementItem | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
 
   const loadAnnouncements = useCallback(async () => {
@@ -259,7 +261,10 @@ export function AnnouncementsView() {
     }
   }
 
-  async function handleDelete(id: number) {
+  async function handleConfirmDelete() {
+    if (!deleteTarget) return;
+    const id = deleteTarget.id;
+    setDeleting(true);
     setBusyId(id);
     setFeedback('');
     setError('');
@@ -267,14 +272,15 @@ export function AnnouncementsView() {
       await apiFetch(`/api/announcements/${id}`, { method: 'DELETE' });
       setItems((prev) => prev.filter((it) => it.id !== id));
       setServerSummary(null);
-      setConfirmDeleteId(null);
+      setDeleteTarget(null);
       if (selectedPreviewId === id) {
         setSelectedPreviewId(null);
       }
-      setFeedback('Pengumuman berhasil dihapus.');
+      setFeedback(`Pengumuman "${deleteTarget.title}" berhasil dihapus.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menghapus pengumuman.');
     } finally {
+      setDeleting(false);
       setBusyId(null);
     }
   }
@@ -464,7 +470,6 @@ export function AnnouncementsView() {
             filteredItems.map((item, idx) => {
               const active = item.is_active !== false;
               const isBusy = busyId === item.id;
-              const confirmingDelete = confirmDeleteId === item.id;
               const isPreviewSelected = previewItem?.id === item.id;
 
               return (
@@ -536,36 +541,16 @@ export function AnnouncementsView() {
                         <span>Edit</span>
                       </button>
 
-                      {confirmingDelete ? (
-                        <div className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 shrink-0">
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleDelete(item.id)}
-                            className="rounded px-2 py-0.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 whitespace-nowrap"
-                          >
-                            Hapus
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="rounded px-1.5 py-0.5 text-xs font-medium text-slate-600 hover:bg-white whitespace-nowrap"
-                          >
-                            Batal
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => setConfirmDeleteId(item.id)}
-                          className="rounded-lg border border-slate-200 bg-white hover:border-rose-200 hover:bg-rose-50 p-1.5 text-slate-500 hover:text-rose-600 transition-colors shrink-0"
-                          title="Hapus pengumuman"
-                          aria-label={`Hapus pengumuman ${item.title}`}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setDeleteTarget(item)}
+                        className="rounded-lg border border-slate-200 bg-white hover:border-rose-200 hover:bg-rose-50 p-1.5 text-slate-500 hover:text-rose-600 transition-colors shrink-0"
+                        title="Hapus pengumuman"
+                        aria-label={`Hapus pengumuman ${item.title}`}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
                   </div>
                 </article>
@@ -811,6 +796,21 @@ export function AnnouncementsView() {
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title="Hapus Pengumuman Sekolah?"
+        description={
+          deleteTarget
+            ? `Pengumuman "${deleteTarget.title}" akan dihapus secara permanen dari portal siswa dan tidak dapat dikembalikan.`
+            : ''
+        }
+        confirmLabel="Ya, Hapus Pengumuman"
+        loadingLabel="Menghapus..."
+        loading={deleting}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDelete()}
+      />
     </div>
   );
 }
