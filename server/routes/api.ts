@@ -1,0 +1,3799 @@
+import crypto from 'node:crypto';
+import { Router, type Request } from 'express';
+import {
+  requireAdmin,
+  requireAnyAuth,
+  requireAuth,
+  requireRoles,
+  requireStudent,
+  signSessionToken,
+  type AuthRequest,
+  type AuthUser,
+  type StaffRole,
+} from '../auth.ts';
+import {
+  countEffectiveSchoolDays,
+  db,
+  DEFAULT_MENU_CONFIG,
+  getDayStatus,
+  getJakartaDateTime,
+  getSchoolDays,
+  hashPassword,
+  invalidateScheduleCache,
+  verifyPassword,
+  type MenuItemConfig,
+} from '../db.ts';
+import {
+  checkRateLimit,
+  createCaptchaChallenge,
+  createRateLimitMiddleware,
+  getClientIp,
+  resetRateLimit,
+  verifyCaptchaChallenge,
+} from '../security.ts';
+import {
+  deleteAnnouncementFromSupabase,
+  deleteClassFromSupabase,
+  deleteHolidayFromSupabase,
+  deleteStudentFromSupabase,
+  deleteStudentsBulkFromSupabase,
+  deleteUserFromSupabase,
+  executeSupabaseSchemaDDL,
+  getSupabaseDetailedStatus,
+  getSupabaseSchemaSql,
+  migrateInitialDataToSupabase,
+  mirrorAbsensiToSupabase,
+  pingSupabaseHealth,
+  serverSupabase,
+  syncAnnouncementToSupabase,
+  syncClassToSupabase,
+  syncHolidayToSupabase,
+  syncSettingsToSupabase,
+  syncStudentToSupabase,
+  syncUserToSupabase,
+} from '../supabase.ts';
+import { broadcastEvent } from '../ws.ts';
+import { getActiveDeviceToken } from './rfid.ts';
+
+export const apiRouter = Router();
+
+// Lightweight keep-alive endpoint for cron-job health checks (Supabase SELECT id FROM siswa LIMIT 1)
+apiRouter.get('/health', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    db.prepare('SELECT id FROM students LIMIT 1').get();
+    const sbHealth = await pingSupabaseHealth();
+    res.json({
+      status: 'ok',
+      supabase: sbHealth.reachable ? (sbHealth.schemaReady ? 'connected' : 'reachable_schema_pending') : 'unconfigured',
+    });
+  } catch {
+    res.status(503).json({ status: 'error' });
+  }
+});
+
+const authSetupLimiter = createRateLimitMiddleware({
+  namespace: 'auth-setup',
+  maxAttempts: 10,
+  windowMs: 15 * 60 * 1000,
+  message: 'Terlalu banyak percobaan aktivasi admin.',
+});
+
+const studentPasswordLimiter = createRateLimitMiddleware({
+  namespace: 'student-password',
+  maxAttempts: 10,
+  windowMs: 15 * 60 * 1000,
+  message: 'Terlalu banyak percobaan ubah password.',
+  keyFn: (req) => `${getClientIp(req)}:${(req as AuthRequest).user?.id ?? 'anon'}`,
+});
+
+function sanitizeStudentUsername(raw: unknown, fallbackNisn: string): { value: string; error?: string } {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  const candidate = trimmed.length > 0 ? trimmed : fallbackNisn;
+  if (candidate.length < 3 || candidate.length > 40) {
+    return { value: candidate, error: 'Username siswa wajib 3 sampai 40 karakter.' };
+  }
+  if (!/^[a-zA-Z0-9._-]+$/.test(candidate)) {
+    return {
+      value: candidate,
+      error: 'Username siswa hanya boleh berisi huruf, angka, titik (.), garis bawah (_), atau tanda hubung (-).',
+    };
+  }
+  return { value: candidate };
+}
+
+function csvSafeCell(value: unknown): string {
+  const str = value === null || value === undefined ? '' : String(value);
+  const formulaPrefix = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  return `"${formulaPrefix.replace(/"/g, '""')}"`;
+}
+
+function parsePagination(
+  req: Request,
+  defaultLimit = 10,
+  maxLimit = 100,
+  pageKey = 'page',
+  limitKey = 'limit'
+): { page: number; limit: number; offset: number } {
+  const rawPage = Number(req.query[pageKey]);
+  const rawLimit = Number(req.query[limitKey]);
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+  const limit =
+    Number.isFinite(rawLimit) && rawLimit >= 1
+      ? Math.min(maxLimit, Math.max(1, Math.floor(rawLimit)))
+      : defaultLimit;
+  const offset = (page - 1) * limit;
+  return { page, limit, offset };
+}
+
+function buildPaginationMeta(page: number, limit: number, total: number) {
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  return {
+    page: Math.min(page, totalPages),
+    limit,
+    total,
+    totalPages,
+  };
+}
+
+// ==========================================
+// 1. AUTH & FIRST-RUN BOOTSTRAP
+// ==========================================
+apiRouter.get('/auth/status', (_req, res) => {
+  const settings = db.prepare('SELECT school_name FROM settings WHERE id = 1').get() as
+    | { school_name: string }
+    | undefined;
+  const isProduction = process.env.NODE_ENV === 'production';
+  res.json({
+    needsSetup: false,
+    demoEnabled: !isProduction && process.env.ENABLE_DEMO_LOGIN === 'true',
+    schoolName: settings?.school_name || 'SMAN 1 Lumbung',
+  });
+});
+
+apiRouter.post('/auth/refresh', requireAnyAuth, (req: AuthRequest, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!req.user) {
+    res.status(401).json({ error: 'Sesi tidak ditemukan.' });
+    return;
+  }
+  const token = signSessionToken(req.user);
+  res.json({ token, user: req.user });
+});
+
+apiRouter.post('/auth/demo', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (process.env.NODE_ENV === 'production' || process.env.ENABLE_DEMO_LOGIN !== 'true') {
+    res.status(403).json({ error: 'Mode demo dinonaktifkan oleh server.' });
+    return;
+  }
+
+  const rawRole = req.body?.role;
+  const targetRole: StaffRole =
+    rawRole === 'teacher' || rawRole === 'piket' ? rawRole : 'admin';
+
+  const demoProfiles: Record<StaffRole, { name: string; email: string; role: StaffRole; phone: string }> = {
+    admin: {
+      name: 'Admin Demo',
+      email: 'demo.admin@sman1lumbung.sch.id',
+      role: 'admin',
+      phone: '081223344550',
+    },
+    piket: {
+      name: 'Hendri Pratama, S.Pd (Guru Piket)',
+      email: 'demo.piket@sman1lumbung.sch.id',
+      role: 'piket',
+      phone: '081223344559',
+    },
+    teacher: {
+      name: 'Budi Santoso, S.Pd (Wali Kelas)',
+      email: 'demo.guru@sman1lumbung.sch.id',
+      role: 'teacher',
+      phone: '081223344551',
+    },
+  };
+
+  for (const key of ['admin', 'piket', 'teacher'] as const) {
+    const profile = demoProfiles[key];
+    const existing = db
+      .prepare('SELECT id, phone FROM users WHERE LOWER(email) = ?')
+      .get(profile.email) as { id: number; phone: string } | undefined;
+
+    if (!existing) {
+      const randomSecret = crypto.randomBytes(24).toString('hex');
+      const inserted = db
+        .prepare('INSERT INTO users (name, email, password_hash, role, phone) VALUES (?, ?, ?, ?, ?)')
+        .run(profile.name, profile.email, hashPassword(randomSecret), profile.role, profile.phone);
+
+      if (profile.role === 'teacher') {
+        db.prepare(
+          "UPDATE classes SET homeroom_teacher_id = ? WHERE class_name = 'X IPA 1' AND homeroom_teacher_id IS NULL"
+        ).run(Number(inserted.lastInsertRowid));
+      }
+    } else if (!existing.phone && profile.phone) {
+      db.prepare('UPDATE users SET phone = ? WHERE id = ?').run(profile.phone, existing.id);
+    }
+  }
+
+  const activeProfile = demoProfiles[targetRole];
+  const userRow = db
+    .prepare('SELECT id, name, email, role FROM users WHERE LOWER(email) = ?')
+    .get(activeProfile.email) as unknown as AuthUser;
+
+  const token = signSessionToken(userRow);
+  res.json({ token, user: userRow });
+});
+
+const captchaIssueLimiter = createRateLimitMiddleware({
+  namespace: 'captcha-issue',
+  maxAttempts: 60,
+  windowMs: 10 * 60 * 1000,
+  message: 'Terlalu banyak permintaan kode captcha.',
+});
+
+apiRouter.get('/auth/captcha', captchaIssueLimiter, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(createCaptchaChallenge());
+});
+
+apiRouter.post('/auth/setup', authSetupLimiter, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(403).json({
+    error: 'Pembuatan akun Administrator baru pada halaman login dinonaktifkan. Hubungi Administrator sekolah.',
+  });
+});
+
+apiRouter.post('/auth/login', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!email || !password) {
+    res.status(400).json({ error: 'Email dan password wajib diisi.' });
+    return;
+  }
+
+  const rlKey = `${getClientIp(req)}:${email}`;
+  const verdict = checkRateLimit('staff-login', rlKey, 15, 10 * 60 * 1000);
+  if (!verdict.allowed) {
+    res.setHeader('Retry-After', String(verdict.retryAfterSec));
+    res.status(429).json({
+      error: `Terlalu banyak percobaan login gagal. Coba lagi dalam ${verdict.retryAfterSec} detik.`,
+    });
+    return;
+  }
+
+  const captchaCheck = verifyCaptchaChallenge(req.body?.captchaId, req.body?.captchaAnswer);
+  if (!captchaCheck.valid) {
+    res.status(400).json({ error: captchaCheck.error, captchaInvalid: true });
+    return;
+  }
+
+  let row = db
+    .prepare('SELECT id, name, email, password_hash, role FROM users WHERE LOWER(email) = ?')
+    .get(email) as (AuthUser & { password_hash: string }) | undefined;
+
+  // Keep user role/credentials aligned with Supabase `users` if edited directly in Supabase
+  if (serverSupabase) {
+    try {
+      const { data: sbUser } = await serverSupabase
+        .from('users')
+        .select('name, email, password_hash, role, phone')
+        .ilike('email', email)
+        .maybeSingle();
+
+      if (sbUser && typeof sbUser.password_hash === 'string') {
+        const sbRole: StaffRole =
+          sbUser.role === 'admin' || sbUser.role === 'piket' ? sbUser.role : 'teacher';
+        if (!row) {
+          const inserted = db
+            .prepare('INSERT INTO users (name, email, password_hash, role, phone) VALUES (?, ?, ?, ?, ?)')
+            .run(
+              String(sbUser.name || email),
+              String(sbUser.email || email).toLowerCase(),
+              sbUser.password_hash,
+              sbRole,
+              String(sbUser.phone || '')
+            );
+          row = {
+            id: Number(inserted.lastInsertRowid),
+            name: String(sbUser.name || email),
+            email: String(sbUser.email || email).toLowerCase(),
+            password_hash: sbUser.password_hash,
+            role: sbRole,
+          };
+        } else if (row.role !== sbRole) {
+          db.prepare('UPDATE users SET role = ? WHERE id = ?').run(sbRole, row.id);
+          row = { ...row, role: sbRole };
+        }
+      }
+    } catch {
+      // Fall back to local SQLite seamlessly if Supabase is temporarily unreachable
+    }
+  }
+
+  if (!row || !verifyPassword(password, row.password_hash)) {
+    res.status(401).json({ error: 'Email atau password salah.' });
+    return;
+  }
+
+  resetRateLimit('staff-login', rlKey);
+
+  const user: AuthUser = {
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    role: row.role,
+  };
+  const token = signSessionToken(user);
+  res.json({ token, user });
+});
+
+function timingSafeStringMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function normalizeGender(val: unknown): 'L' | 'P' {
+  if (typeof val !== 'string') return 'L';
+  const upper = val.trim().toUpperCase();
+  if (upper === 'P' || upper === 'PEREMPUAN' || upper === 'WANITA' || upper === 'FEMALE' || upper === 'F') {
+    return 'P';
+  }
+  return 'L';
+}
+
+function toSeconds(hhmmss: string | null): number | null {
+  if (!hhmmss) return null;
+  const parts = hhmmss.split(':').map(Number);
+  if (parts.length < 2 || Number.isNaN(parts[0]) || Number.isNaN(parts[1])) return null;
+  return parts[0] * 3600 + parts[1] * 60 + (Number.isFinite(parts[2]) ? parts[2] : 0);
+}
+
+function formatSecondsHHMM(sec: number | null): string | null {
+  if (sec === null || !Number.isFinite(sec)) return null;
+  const totalMins = Math.round(sec / 60);
+  const hh = String(Math.floor(totalMins / 60) % 24).padStart(2, '0');
+  const mm = String(totalMins % 60).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function getRunningPeriodRange(
+  period: 'daily' | 'weekly' | 'monthly',
+  todayStr: string
+): { startDate: string; endDate: string; label: string } {
+  if (period === 'daily') {
+    return { startDate: todayStr, endDate: todayStr, label: 'Hari Ini' };
+  }
+
+  const [y, m, d] = todayStr.split('-').map(Number);
+  if (period === 'monthly') {
+    const startDate = `${y}-${String(m).padStart(2, '0')}-01`;
+    return { startDate, endDate: todayStr, label: 'Bulan Berjalan' };
+  }
+
+  // Weekly running period: Monday of current ISO week through today (Asia/Jakarta)
+  const utcMidday = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  const dow = utcMidday.getUTCDay(); // 0=Sun..6=Sat
+  const diffToMonday = dow === 0 ? 6 : dow - 1;
+  utcMidday.setUTCDate(utcMidday.getUTCDate() - diffToMonday);
+  const wy = utcMidday.getUTCFullYear();
+  const wm = String(utcMidday.getUTCMonth() + 1).padStart(2, '0');
+  const wd = String(utcMidday.getUTCDate()).padStart(2, '0');
+  return { startDate: `${wy}-${wm}-${wd}`, endDate: todayStr, label: 'Minggu Berjalan' };
+}
+
+apiRouter.post('/auth/student-login', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawLoginId =
+    typeof req.body?.username === 'string' && req.body.username.trim().length > 0
+      ? req.body.username.trim()
+      : typeof req.body?.nisn === 'string'
+        ? req.body.nisn.trim()
+        : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!rawLoginId || !password) {
+    res.status(400).json({ error: 'Username / NISN dan password wajib diisi.' });
+    return;
+  }
+
+  const rlKey = `${getClientIp(req)}:${rawLoginId.toLowerCase()}`;
+  const verdict = checkRateLimit('student-login', rlKey, 15, 10 * 60 * 1000);
+  if (!verdict.allowed) {
+    res.setHeader('Retry-After', String(verdict.retryAfterSec));
+    res.status(429).json({
+      error: `Terlalu banyak percobaan login gagal. Coba lagi dalam ${verdict.retryAfterSec} detik.`,
+    });
+    return;
+  }
+
+  const captchaCheck = verifyCaptchaChallenge(req.body?.captchaId, req.body?.captchaAnswer);
+  if (!captchaCheck.valid) {
+    res.status(400).json({ error: captchaCheck.error, captchaInvalid: true });
+    return;
+  }
+
+  const row = db
+    .prepare(
+      `SELECT s.id, s.nisn, COALESCE(NULLIF(s.username, ''), s.nisn) AS username,
+              s.full_name, s.gender, s.class_id, s.rfid_uid,
+              s.password_hash, s.pending_password_hash, s.is_active,
+              COALESCE(s.deactivated_reason, '') AS deactivated_reason,
+              COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.class_id
+       WHERE LOWER(COALESCE(NULLIF(s.username, ''), s.nisn)) = LOWER(?) OR s.nisn = ?
+       LIMIT 1`
+    )
+    .get(rawLoginId, rawLoginId) as
+    | {
+        id: number;
+        nisn: string;
+        username: string;
+        full_name: string;
+        gender: 'L' | 'P';
+        class_id: number | null;
+        rfid_uid: string | null;
+        password_hash: string | null;
+        pending_password_hash: string | null;
+        is_active: number;
+        deactivated_reason: string;
+        class_name: string;
+      }
+    | undefined;
+
+  if (!row) {
+    res.status(401).json({ error: 'Username / NISN atau password tidak sesuai.' });
+    return;
+  }
+
+  if (row.is_active === 0) {
+    const msg =
+      row.deactivated_reason === 'auto_missed_card'
+        ? 'Akun siswa dinonaktifkan otomatis oleh sistem karena 3x tidak tap kartu RFID (kartu ketinggalan). Silakan hubungi admin untuk mengaktifkan kembali.'
+        : 'Akun siswa Anda sedang dinonaktifkan oleh admin. Silakan hubungi admin untuk mengaktifkan kembali.';
+    res.status(403).json({ error: msg });
+    return;
+  }
+
+  const passwordValid = row.password_hash
+    ? verifyPassword(password, row.password_hash)
+    : timingSafeStringMatch(password.trim(), row.nisn);
+
+  if (!passwordValid) {
+    if (row.pending_password_hash && verifyPassword(password, row.pending_password_hash)) {
+      res.status(403).json({
+        error:
+          'Password baru Anda masih menunggu verifikasi Admin (maksimal 1 hari kerja). Silakan login menggunakan password lama terlebih dahulu.',
+      });
+      return;
+    }
+    res.status(401).json({ error: 'Username / NISN atau password tidak sesuai.' });
+    return;
+  }
+
+  resetRateLimit('student-login', rlKey);
+
+  const user: AuthUser = {
+    id: row.id,
+    name: row.full_name,
+    email: row.nisn,
+    role: 'student',
+    nisn: row.nisn,
+    username: row.username,
+    class_id: row.class_id,
+    class_name: row.class_name,
+    gender: row.gender === 'P' ? 'P' : 'L',
+    rfid_uid: row.rfid_uid,
+  };
+  const token = signSessionToken(user);
+  res.json({ token, user });
+});
+
+apiRouter.post('/auth/student-demo', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (process.env.NODE_ENV === 'production' || process.env.ENABLE_DEMO_LOGIN !== 'true') {
+    res.status(403).json({ error: 'Mode demo dinonaktifkan oleh server.' });
+    return;
+  }
+
+  type DemoStudentRow = {
+    id: number;
+    nisn: string;
+    full_name: string;
+    gender: 'L' | 'P';
+    class_id: number | null;
+    rfid_uid: string | null;
+    class_name: string;
+  };
+
+  let row: DemoStudentRow | undefined;
+
+  if (req.body?.rank === 'last') {
+    const { date: today } = getJakartaDateTime();
+    const { startDate, endDate } = getRunningPeriodRange('monthly', today);
+    const periodInfo = countEffectiveSchoolDays(startDate, endDate);
+    const effectiveSet = new Set(periodInfo.effectiveDates);
+
+    const allStudents = db
+      .prepare(
+        `SELECT s.id, s.nisn, s.full_name, s.gender, s.class_id, s.rfid_uid,
+                COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name
+         FROM students s
+         LEFT JOIN classes c ON c.id = s.class_id
+         WHERE s.is_active = 1`
+      )
+      .all() as unknown as DemoStudentRow[];
+
+    const periodLogs = db
+      .prepare(
+        `SELECT student_id, date, status, check_in_time
+         FROM attendance_logs
+         WHERE date BETWEEN ? AND ?`
+      )
+      .all(startDate, endDate) as Array<{
+      student_id: number;
+      date: string;
+      status: string;
+      check_in_time: string | null;
+    }>;
+
+    const aggMap = new Map<
+      number,
+      { hadir: number; terlambat: number; totalMasuk: number; checkInSecSum: number; checkInSecCount: number }
+    >();
+    for (const stu of allStudents) {
+      aggMap.set(stu.id, { hadir: 0, terlambat: 0, totalMasuk: 0, checkInSecSum: 0, checkInSecCount: 0 });
+    }
+    for (const log of periodLogs) {
+      if (!effectiveSet.has(log.date)) continue;
+      const entry = aggMap.get(log.student_id);
+      if (!entry) continue;
+      if (log.status === 'hadir') {
+        entry.hadir += 1;
+        entry.totalMasuk += 1;
+      } else if (log.status === 'terlambat') {
+        entry.terlambat += 1;
+        entry.totalMasuk += 1;
+      }
+      if (log.status === 'hadir' || log.status === 'terlambat') {
+        const sec = toSeconds(log.check_in_time);
+        if (sec !== null) {
+          entry.checkInSecSum += sec;
+          entry.checkInSecCount += 1;
+        }
+      }
+    }
+
+    const ranked = allStudents
+      .map((stu) => {
+        const agg = aggMap.get(stu.id)!;
+        const pct =
+          periodInfo.effectiveDays > 0
+            ? Math.min(100, Math.round((agg.totalMasuk / periodInfo.effectiveDays) * 100))
+            : 0;
+        const avgSec = agg.checkInSecCount > 0 ? agg.checkInSecSum / agg.checkInSecCount : 999999;
+        return { stu, pct, hadir: agg.hadir, totalMasuk: agg.totalMasuk, terlambat: agg.terlambat, avgSec };
+      })
+      .sort((a, b) => {
+        if (b.pct !== a.pct) return b.pct - a.pct;
+        if (b.hadir !== a.hadir) return b.hadir - a.hadir;
+        if (b.totalMasuk !== a.totalMasuk) return b.totalMasuk - a.totalMasuk;
+        if (a.terlambat !== b.terlambat) return a.terlambat - b.terlambat;
+        if (a.avgSec !== b.avgSec) return a.avgSec - b.avgSec;
+        return a.stu.full_name.localeCompare(b.stu.full_name, 'id');
+      });
+
+    row = ranked.length > 0 ? ranked[ranked.length - 1].stu : undefined;
+  } else {
+    const requestedGender: 'L' | 'P' = req.body?.gender === 'P' ? 'P' : 'L';
+    row = db
+      .prepare(
+        `SELECT s.id, s.nisn, s.full_name, s.gender, s.class_id, s.rfid_uid,
+                COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name
+         FROM students s
+         LEFT JOIN classes c ON c.id = s.class_id
+         WHERE s.gender = ? AND s.is_active = 1
+         ORDER BY s.id ASC
+         LIMIT 1`
+      )
+      .get(requestedGender) as DemoStudentRow | undefined;
+  }
+
+  if (!row) {
+    res.status(404).json({ error: 'Data siswa demo belum tersedia.' });
+    return;
+  }
+
+  const user: AuthUser = {
+    id: row.id,
+    name: row.full_name,
+    email: row.nisn,
+    role: 'student',
+    nisn: row.nisn,
+    class_id: row.class_id,
+    class_name: row.class_name,
+    gender: row.gender === 'P' ? 'P' : 'L',
+    rfid_uid: row.rfid_uid,
+  };
+  const token = signSessionToken(user);
+  res.json({ token, user });
+});
+
+apiRouter.get('/auth/me', requireAnyAuth, (req: AuthRequest, res) => {
+  res.json({ user: req.user });
+});
+
+// ==========================================
+// 1A. STUDENT PORTAL (STRICTLY SCOPED + ETAG 304 + SHARED RANKING CACHE)
+// ==========================================
+interface CachedRankedStudent {
+  student_id: number;
+  full_name: string;
+  class_name: string;
+  gender: 'L' | 'P';
+  hadir: number;
+  terlambat: number;
+  total_masuk: number;
+  effective_days: number;
+  percentage: number;
+  avg_check_in: string | null;
+  avgSec: number;
+}
+
+const studentRankingCache = new Map<
+  string,
+  { versionKey: string; expiresAt: number; rankedList: CachedRankedStudent[] }
+>();
+
+apiRouter.get('/student/dashboard', requireStudent, (req: AuthRequest, res) => {
+  const currentStudent = req.user!;
+  const rawPeriod = typeof req.query.period === 'string' ? req.query.period : 'monthly';
+  const period: 'daily' | 'weekly' | 'monthly' =
+    rawPeriod === 'daily' || rawPeriod === 'weekly' ? rawPeriod : 'monthly';
+  const returnAllLogs = req.query.all === '1';
+  const { page, limit, offset } = parsePagination(req, 10, 50);
+
+  const { date: today, time: serverTime } = getJakartaDateTime();
+  const { startDate, endDate, label: periodLabel } = getRunningPeriodRange(period, today);
+
+  // Ultra-lightweight indexed version fingerprint to enable 304 Not Modified (0 bytes) & shared ranking cache
+  const attFp = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS last_upd
+       FROM attendance_logs
+       WHERE date >= ? AND date <= ?`
+    )
+    .get(startDate, endDate) as { cnt: number; last_upd: string };
+
+  const activeStuCount = (
+    db.prepare('SELECT COUNT(*) AS cnt FROM students WHERE is_active = 1').get() as { cnt: number }
+  ).cnt;
+  const holidayCount = (
+    db.prepare('SELECT COUNT(*) AS cnt FROM holidays').get() as { cnt: number }
+  ).cnt;
+  const settingsFp = db
+    .prepare('SELECT school_name, check_in_limit, check_out_start, school_days FROM settings WHERE id = 1')
+    .get() as
+    | { school_name: string; check_in_limit: string; check_out_start: string; school_days: string }
+    | undefined;
+  const pwPendingRow = db
+    .prepare(
+      'SELECT pending_password_hash, pending_password_requested_at, COALESCE(missed_card_count, 0) AS missed_card_count FROM students WHERE id = ?'
+    )
+    .get(currentStudent.id) as
+    | {
+        pending_password_hash: string | null;
+        pending_password_requested_at: string | null;
+        missed_card_count: number;
+      }
+    | undefined;
+  const annFp = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS last_upd
+       FROM announcements
+       WHERE is_active = 1`
+    )
+    .get() as { cnt: number; last_upd: string };
+
+  const rankingVersionKey = [
+    today,
+    period,
+    attFp.cnt,
+    attFp.last_upd,
+    activeStuCount,
+    holidayCount,
+    settingsFp?.school_days || '',
+  ].join('|');
+
+  const etagInput = [
+    rankingVersionKey,
+    currentStudent.id,
+    returnAllLogs ? 'all' : `${page}:${limit}`,
+    settingsFp?.school_name || '',
+    settingsFp?.check_in_limit || '',
+    settingsFp?.check_out_start || '',
+    pwPendingRow?.pending_password_hash ? '1' : '0',
+    pwPendingRow?.pending_password_requested_at || '',
+    Number(pwPendingRow?.missed_card_count ?? 0),
+    annFp.cnt,
+    annFp.last_upd,
+  ].join('|');
+
+  const etag = `W/"${crypto.createHash('sha1').update(etagInput).digest('hex').slice(0, 20)}"`;
+  res.setHeader('ETag', etag);
+  res.setHeader('Cache-Control', 'private, no-cache');
+  res.setHeader('Vary', 'Authorization');
+
+  const ifNoneMatch = req.headers['if-none-match'];
+  if (typeof ifNoneMatch === 'string' && ifNoneMatch.trim() === etag) {
+    res.status(304).end();
+    return;
+  }
+
+  const todayStatus = getDayStatus(today);
+  const periodInfo = countEffectiveSchoolDays(startDate, endDate);
+  const effectiveSet = new Set(periodInfo.effectiveDates);
+
+  // Personal logs within running period (specific displayed columns only; capped at max 31 recent rows)
+  const myPeriodLogs = db
+    .prepare(
+      `SELECT id, date, check_in_time, check_out_time, status, notes
+       FROM attendance_logs
+       WHERE student_id = ? AND date >= ? AND date <= ?
+       ORDER BY date DESC
+       LIMIT 31`
+    )
+    .all(currentStudent.id, startDate, endDate) as Array<{
+    id: number;
+    date: string;
+    check_in_time: string | null;
+    check_out_time: string | null;
+    status: 'hadir' | 'terlambat' | 'izin' | 'sakit' | 'alpa';
+    notes: string;
+  }>;
+
+  const logByDate = new Map(myPeriodLogs.map((l) => [l.date, l]));
+  // Reuse today's log directly from myPeriodLogs (today is always inside [startDate, endDate])
+  const todayLog = logByDate.get(today) ?? null;
+
+  let myHadir = 0;
+  let myTerlambat = 0;
+  let myIzin = 0;
+  let mySakit = 0;
+  let myAlpa = 0;
+  let myRecordedEffective = 0;
+
+  for (const l of myPeriodLogs) {
+    if (!effectiveSet.has(l.date)) continue;
+    myRecordedEffective++;
+    if (l.status === 'hadir') myHadir++;
+    else if (l.status === 'terlambat') myTerlambat++;
+    else if (l.status === 'izin') myIzin++;
+    else if (l.status === 'sakit') mySakit++;
+    else if (l.status === 'alpa') myAlpa++;
+  }
+
+  const myTotalMasuk = myHadir + myTerlambat;
+  const myBelumAbsen = Math.max(0, periodInfo.effectiveDays - myRecordedEffective);
+  const myPercentage =
+    periodInfo.effectiveDays > 0 ? Math.round((myTotalMasuk / periodInfo.effectiveDays) * 100) : 0;
+
+  // Build compact day-by-day status timeline for the active running period
+  const timeline: Array<{
+    date: string;
+    isHoliday: boolean;
+    holidayReason: string;
+    status: string | null;
+    check_in_time: string | null;
+    check_out_time: string | null;
+  }> = [];
+
+  const cursor = new Date(`${startDate}T12:00:00Z`);
+  const endObj = new Date(`${endDate}T12:00:00Z`);
+  let guard = 0;
+  while (cursor <= endObj && guard < 35) {
+    guard++;
+    const y = cursor.getUTCFullYear();
+    const m = String(cursor.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(cursor.getUTCDate()).padStart(2, '0');
+    const dateKey = `${y}-${m}-${d}`;
+    const dStatus = getDayStatus(dateKey);
+    const log = logByDate.get(dateKey);
+    timeline.push({
+      date: dateKey,
+      isHoliday: dStatus.isHoliday,
+      holidayReason: dStatus.reason,
+      status: log?.status ?? null,
+      check_in_time: log?.check_in_time ?? null,
+      check_out_time: log?.check_out_time ?? null,
+    });
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+
+  // Return all running-period logs (<= 31 rows) when all=1 so client paginates in localStorage with 0 extra requests
+  const totalMyLogs = myPeriodLogs.length;
+  const responseLogs = returnAllLogs ? myPeriodLogs : myPeriodLogs.slice(offset, offset + limit);
+
+  // Shared server-side ranking cache so hundreds of concurrent students share 1 DB aggregation
+  const rankingCacheKey = `${period}:${startDate}:${endDate}`;
+  const cachedRanking = studentRankingCache.get(rankingCacheKey);
+  let rankedList: CachedRankedStudent[];
+
+  if (cachedRanking && cachedRanking.versionKey === rankingVersionKey && Date.now() < cachedRanking.expiresAt) {
+    rankedList = cachedRanking.rankedList;
+  } else {
+    const allStudents = db
+      .prepare(
+        `SELECT s.id, s.full_name, s.gender, COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name
+         FROM students s
+         LEFT JOIN classes c ON c.id = s.class_id
+         WHERE s.is_active = 1`
+      )
+      .all() as Array<{ id: number; full_name: string; gender: 'L' | 'P'; class_name: string }>;
+
+    const periodAllLogs =
+      periodInfo.effectiveDates.length > 0
+        ? (db
+            .prepare(
+              `SELECT student_id, date, status, check_in_time
+               FROM attendance_logs
+               WHERE date >= ? AND date <= ?`
+            )
+            .all(startDate, endDate) as Array<{
+            student_id: number;
+            date: string;
+            status: string;
+            check_in_time: string | null;
+          }>)
+        : [];
+
+    const aggMap = new Map<
+      number,
+      { hadir: number; terlambat: number; checkInSumSec: number; checkInCount: number }
+    >();
+
+    for (const l of periodAllLogs) {
+      if (!effectiveSet.has(l.date)) continue;
+      let bucket = aggMap.get(l.student_id);
+      if (!bucket) {
+        bucket = { hadir: 0, terlambat: 0, checkInSumSec: 0, checkInCount: 0 };
+        aggMap.set(l.student_id, bucket);
+      }
+      if (l.status === 'hadir') bucket.hadir++;
+      else if (l.status === 'terlambat') bucket.terlambat++;
+
+      if (l.status === 'hadir' || l.status === 'terlambat') {
+        const sec = toSeconds(l.check_in_time);
+        if (sec !== null) {
+          bucket.checkInSumSec += sec;
+          bucket.checkInCount++;
+        }
+      }
+    }
+
+    rankedList = allStudents
+      .map((s) => {
+        const b = aggMap.get(s.id);
+        const hadir = b?.hadir ?? 0;
+        const terlambat = b?.terlambat ?? 0;
+        const totalMasuk = hadir + terlambat;
+        const percentage =
+          periodInfo.effectiveDays > 0 ? Math.round((totalMasuk / periodInfo.effectiveDays) * 100) : 0;
+        const avgSec = b && b.checkInCount > 0 ? b.checkInSumSec / b.checkInCount : null;
+        return {
+          student_id: s.id,
+          full_name: s.full_name,
+          class_name: s.class_name,
+          gender: s.gender === 'P' ? ('P' as const) : ('L' as const),
+          hadir,
+          terlambat,
+          total_masuk: totalMasuk,
+          effective_days: periodInfo.effectiveDays,
+          percentage,
+          avg_check_in: formatSecondsHHMM(avgSec),
+          avgSec: avgSec ?? Number.POSITIVE_INFINITY,
+        };
+      })
+      .sort((a, b) => {
+        if (b.percentage !== a.percentage) return b.percentage - a.percentage;
+        if (b.hadir !== a.hadir) return b.hadir - a.hadir;
+        if (b.total_masuk !== a.total_masuk) return b.total_masuk - a.total_masuk;
+        if (a.terlambat !== b.terlambat) return a.terlambat - b.terlambat;
+        if (a.avgSec !== b.avgSec) return a.avgSec - b.avgSec;
+        return a.full_name.localeCompare(b.full_name, 'id');
+      });
+
+    studentRankingCache.set(rankingCacheKey, {
+      versionKey: rankingVersionKey,
+      expiresAt: Date.now() + 60_000,
+      rankedList,
+    });
+  }
+
+  const topTen = rankedList.slice(0, 10).map((item, idx) => ({
+    rank: idx + 1,
+    full_name: item.full_name,
+    class_name: item.class_name,
+    gender: item.gender,
+    hadir: item.hadir,
+    terlambat: item.terlambat,
+    total_masuk: item.total_masuk,
+    effective_days: item.effective_days,
+    percentage: item.percentage,
+    avg_check_in: item.avg_check_in,
+    isCurrentStudent: item.student_id === currentStudent.id,
+  }));
+
+  const myRankIndex = rankedList.findIndex((item) => item.student_id === currentStudent.id);
+  const myRankedItem = myRankIndex >= 0 ? rankedList[myRankIndex] : null;
+  const myRankNumber = myRankIndex >= 0 ? myRankIndex + 1 : rankedList.length;
+
+  res.json({
+    schoolName: settingsFp?.school_name || 'SMAN 1 Lumbung',
+    checkInLimit: settingsFp?.check_in_limit || '07:15',
+    checkOutStart: settingsFp?.check_out_start || '14:00',
+    serverDate: today,
+    serverTime,
+    todayStatus,
+    student: {
+      id: currentStudent.id,
+      nisn: currentStudent.nisn || '',
+      full_name: currentStudent.name,
+      class_name: currentStudent.class_name || 'Belum Ada Kelas',
+      gender: currentStudent.gender || 'L',
+      rfid_uid: currentStudent.rfid_uid ?? null,
+      missed_card_count: Number(pwPendingRow?.missed_card_count ?? 0),
+      pending_password_change: Boolean(pwPendingRow?.pending_password_hash),
+      pending_password_requested_at: pwPendingRow?.pending_password_requested_at ?? null,
+    },
+    period: {
+      type: period,
+      label: periodLabel,
+      startDate,
+      endDate,
+      effectiveDays: periodInfo.effectiveDays,
+      holidayDays: periodInfo.holidayDays,
+    },
+    todayLog: todayLog ?? null,
+    summary: {
+      effective_days: periodInfo.effectiveDays,
+      hadir: myHadir,
+      terlambat: myTerlambat,
+      izin: myIzin,
+      sakit: mySakit,
+      alpa: myAlpa,
+      belum_absen: myBelumAbsen,
+      total_masuk: myTotalMasuk,
+      percentage: myPercentage,
+    },
+    timeline,
+    logs: responseLogs,
+    pagination: buildPaginationMeta(page, returnAllLogs ? Math.max(1, totalMyLogs) : limit, totalMyLogs),
+    ranking: {
+      totalStudents: rankedList.length,
+      myRank: {
+        rank: myRankNumber,
+        inTopTen: myRankNumber <= 10,
+        hadir: myRankedItem?.hadir ?? myHadir,
+        terlambat: myRankedItem?.terlambat ?? myTerlambat,
+        total_masuk: myRankedItem?.total_masuk ?? myTotalMasuk,
+        effective_days: periodInfo.effectiveDays,
+        percentage: myRankedItem?.percentage ?? myPercentage,
+        avg_check_in: myRankedItem?.avg_check_in ?? null,
+      },
+      topTen,
+    },
+    announcements: db
+      .prepare(
+        `SELECT id, title, content, category, created_by_name, created_at, updated_at
+         FROM announcements
+         WHERE is_active = 1
+         ORDER BY updated_at DESC, id DESC
+         LIMIT 10`
+      )
+      .all(),
+  });
+});
+
+function validateStrongStudentPassword(password: string): string | null {
+  if (password.length < 8) {
+    return 'Password baru minimal 8 karakter.';
+  }
+  if (!/[A-Z]/.test(password)) {
+    return 'Password baru wajib mengandung minimal 1 huruf besar (A–Z).';
+  }
+  if (!/[0-9]/.test(password)) {
+    return 'Password baru wajib mengandung minimal 1 angka (0–9).';
+  }
+  if (!/[^A-Za-z0-9\s]/.test(password)) {
+    return 'Password baru wajib mengandung minimal 1 simbol (contoh: ! @ # $ % & *).';
+  }
+  return null;
+}
+
+apiRouter.put('/student/password', requireStudent, studentPasswordLimiter, (req: AuthRequest, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const currentStudent = req.user!;
+  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+  if (!currentPassword || !newPassword) {
+    res.status(400).json({ error: 'Password saat ini dan password baru wajib diisi.' });
+    return;
+  }
+
+  const strengthError = validateStrongStudentPassword(newPassword);
+  if (strengthError) {
+    res.status(400).json({ error: strengthError });
+    return;
+  }
+
+  if (newPassword === currentPassword) {
+    res.status(400).json({ error: 'Password baru harus berbeda dari password saat ini.' });
+    return;
+  }
+
+  const row = db
+    .prepare('SELECT id, nisn, password_hash FROM students WHERE id = ?')
+    .get(currentStudent.id) as { id: number; nisn: string; password_hash: string | null } | undefined;
+
+  if (!row) {
+    res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+    return;
+  }
+
+  const valid = row.password_hash
+    ? verifyPassword(currentPassword, row.password_hash)
+    : timingSafeStringMatch(currentPassword.trim(), row.nisn);
+
+  if (!valid) {
+    res.status(401).json({ error: 'Password saat ini tidak sesuai.' });
+    return;
+  }
+
+  const { date, time } = getJakartaDateTime();
+  const requestedAt = `${date} ${time}`;
+
+  // Store ONLY as hashed pending password until Admin verifies; active password_hash stays unchanged
+  db.prepare(
+    'UPDATE students SET pending_password_hash = ?, pending_password_requested_at = ? WHERE id = ?'
+  ).run(hashPassword(newPassword), requestedAt, row.id);
+
+  res.json({
+    pending: true,
+    requestedAt,
+    message:
+      'Permintaan ganti password terkirim. Password baru akan diverifikasi oleh admin maksimal 1 hari kerja.',
+  });
+});
+
+// ==========================================
+// 1B. KIOSK STATUS & ABSENT LIST (ADMIN & GURU PIKET ONLY)
+// ==========================================
+apiRouter.get('/kiosk/status', requireAuth, requireRoles('admin', 'piket'), (_req, res) => {
+  const { date, time } = getJakartaDateTime();
+  const settings = db
+    .prepare('SELECT school_name, check_in_limit, check_out_start FROM settings WHERE id = 1')
+    .get() as { school_name: string; check_in_limit: string; check_out_start: string };
+  const dayStatus = getDayStatus(date);
+
+  const totalStudents = (
+    db.prepare('SELECT COUNT(*) AS count FROM students WHERE is_active = 1').get() as { count: number }
+  ).count;
+
+  const attendanceCounts = db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN a.status IN ('hadir', 'terlambat') THEN 1 ELSE 0 END) AS checked_in_count,
+         SUM(CASE WHEN a.status IN ('izin', 'sakit') THEN 1 ELSE 0 END) AS izin_sakit_count,
+         COUNT(DISTINCT a.student_id) AS recorded_count
+       FROM attendance_logs a
+       JOIN students s ON s.id = a.student_id
+       WHERE a.date = ? AND s.is_active = 1`
+    )
+    .get(date) as {
+    checked_in_count: number | null;
+    izin_sakit_count: number | null;
+    recorded_count: number | null;
+  };
+
+  const checkedInCount = Number(attendanceCounts?.checked_in_count || 0);
+  const izinSakitCount = Number(attendanceCounts?.izin_sakit_count || 0);
+  const recordedCount = Number(attendanceCounts?.recorded_count || 0);
+  const belumAbsen = Math.max(0, totalStudents - recordedCount);
+
+  // Strictly latest 15 tap history entries for Kiosk display
+  const recentTaps = db
+    .prepare(
+      `SELECT id, student_name, class_name, action, status, attendance_status, message, tap_time
+       FROM tap_events
+       WHERE tap_date = ?
+       ORDER BY id DESC
+       LIMIT 15`
+    )
+    .all(date);
+
+  res.json({
+    schoolName: settings?.school_name || 'SMAN 1 Lumbung',
+    serverDate: date,
+    serverTime: time,
+    checkInLimit: settings?.check_in_limit || '07:15',
+    checkOutStart: settings?.check_out_start || '14:00',
+    dayStatus,
+    summary: {
+      totalStudents,
+      checkedInCount,
+      izinSakitCount,
+      recordedCount,
+      belumAbsen,
+    },
+    recentTaps,
+  });
+});
+
+apiRouter.get('/kiosk/absent', requireAuth, requireRoles('admin', 'piket'), (req, res) => {
+  const { date } = getJakartaDateTime();
+  const classIdParam = typeof req.query.class_id === 'string' ? req.query.class_id.trim() : '';
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const { page, limit, offset } = parsePagination(req, 10, 50);
+
+  let whereClause = 'WHERE s.is_active = 1 AND a.id IS NULL';
+  const params: Array<string | number> = [date];
+
+  if (classIdParam && /^\d+$/.test(classIdParam)) {
+    whereClause += ' AND s.class_id = ?';
+    params.push(Number(classIdParam));
+  }
+
+  if (search) {
+    whereClause += ' AND (LOWER(s.full_name) LIKE ? OR LOWER(s.nisn) LIKE ? OR LOWER(COALESCE(c.class_name, \'\')) LIKE ?)';
+    const pat = `%${search}%`;
+    params.push(pat, pat, pat);
+  }
+
+  const total = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM students s
+         LEFT JOIN classes c ON c.id = s.class_id
+         LEFT JOIN attendance_logs a ON a.student_id = s.id AND a.date = ?
+         ${whereClause}`
+      )
+      .get(...params) as { count: number }
+  ).count;
+
+  const students = db
+    .prepare(
+      `SELECT s.id, s.nisn, s.full_name, s.class_id, s.rfid_uid,
+              COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name,
+              c.homeroom_teacher_id,
+              u.name AS homeroom_teacher_name,
+              COALESCE(u.phone, '') AS homeroom_teacher_phone
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.class_id
+       LEFT JOIN users u ON u.id = c.homeroom_teacher_id
+       LEFT JOIN attendance_logs a ON a.student_id = s.id AND a.date = ?
+       ${whereClause}
+       ORDER BY COALESCE(c.class_name, 'ZZZ') ASC, s.full_name ASC
+       LIMIT ? OFFSET ?`
+    )
+    .all(...params, limit, offset);
+
+  // Full unpaginated list grouped by class so WhatsApp Wali Kelas message always includes ALL absent students in that class
+  const allAbsentForHomeroom = db
+    .prepare(
+      `SELECT s.id, s.nisn, s.full_name, s.class_id,
+              COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name,
+              c.homeroom_teacher_id,
+              u.name AS homeroom_teacher_name,
+              COALESCE(u.phone, '') AS homeroom_teacher_phone
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.class_id
+       LEFT JOIN users u ON u.id = c.homeroom_teacher_id
+       LEFT JOIN attendance_logs a ON a.student_id = s.id AND a.date = ?
+       WHERE s.is_active = 1 AND a.id IS NULL
+       ORDER BY COALESCE(c.class_name, 'ZZZ') ASC, s.full_name ASC`
+    )
+    .all(date) as Array<{
+    id: number;
+    nisn: string;
+    full_name: string;
+    class_id: number | null;
+    class_name: string;
+    homeroom_teacher_id: number | null;
+    homeroom_teacher_name: string | null;
+    homeroom_teacher_phone: string;
+  }>;
+
+  const groupMap = new Map<
+    string,
+    {
+      class_id: number | null;
+      class_name: string;
+      homeroom_teacher_id: number | null;
+      homeroom_teacher_name: string | null;
+      homeroom_teacher_phone: string;
+      absent_count: number;
+      students: Array<{ id: number; nisn: string; full_name: string }>;
+    }
+  >();
+
+  for (const row of allAbsentForHomeroom) {
+    const key = row.class_id !== null ? String(row.class_id) : 'unassigned';
+    let group = groupMap.get(key);
+    if (!group) {
+      group = {
+        class_id: row.class_id,
+        class_name: row.class_name,
+        homeroom_teacher_id: row.homeroom_teacher_id,
+        homeroom_teacher_name: row.homeroom_teacher_name,
+        homeroom_teacher_phone: row.homeroom_teacher_phone || '',
+        absent_count: 0,
+        students: [],
+      };
+      groupMap.set(key, group);
+    }
+    group.absent_count += 1;
+    group.students.push({
+      id: row.id,
+      nisn: row.nisn,
+      full_name: row.full_name,
+    });
+  }
+
+  const classes = db.prepare('SELECT id, class_name FROM classes ORDER BY class_name ASC').all();
+
+  res.json({
+    date,
+    students,
+    pagination: buildPaginationMeta(page, limit, total),
+    totalAbsentAll: allAbsentForHomeroom.length,
+    homeroomGroups: Array.from(groupMap.values()),
+    classes,
+  });
+});
+
+// ==========================================
+// 2. DASHBOARD & LIVE MONITORING (PAGINATED)
+// ==========================================
+apiRouter.get('/dashboard', requireAuth, (req, res) => {
+  const { date, time } = getJakartaDateTime();
+  const dayStatus = getDayStatus(date);
+  const { page: logsPage, limit: logsLimit, offset: logsOffset } = parsePagination(
+    req,
+    10,
+    50,
+    'logsPage',
+    'logsLimit'
+  );
+
+  const totalStudents = (
+    db.prepare('SELECT COUNT(*) AS count FROM students WHERE is_active = 1').get() as { count: number }
+  ).count;
+  const totalClasses = (db.prepare('SELECT COUNT(*) AS count FROM classes').get() as { count: number }).count;
+
+  const statusCounts = db
+    .prepare(
+      `SELECT status, COUNT(*) AS count
+       FROM attendance_logs
+       WHERE date = ?
+       GROUP BY status`
+    )
+    .all(date) as Array<{ status: string; count: number }>;
+
+  const countsMap: Record<string, number> = {
+    hadir: 0,
+    terlambat: 0,
+    izin: 0,
+    sakit: 0,
+    alpa: 0,
+  };
+
+  for (const row of statusCounts) {
+    countsMap[row.status] = row.count;
+  }
+
+  const checkedInCount =
+    countsMap.hadir + countsMap.terlambat + countsMap.izin + countsMap.sakit + countsMap.alpa;
+  const belumAbsen = Math.max(0, totalStudents - checkedInCount);
+
+  const liveFeed = db
+    .prepare(
+      `SELECT id, rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time
+       FROM tap_events
+       WHERE tap_date = ?
+       ORDER BY id DESC
+       LIMIT 15`
+    )
+    .all(date);
+
+  const todayLogsTotal = (
+    db.prepare('SELECT COUNT(*) AS count FROM attendance_logs WHERE date = ?').get(date) as { count: number }
+  ).count;
+
+  const todayLogs = db
+    .prepare(
+      `SELECT a.id, a.student_id, s.nisn, s.full_name, COALESCE(c.class_name, '-') AS class_name,
+              a.date, a.check_in_time, a.check_out_time, a.status, a.notes
+       FROM attendance_logs a
+       JOIN students s ON s.id = a.student_id
+       LEFT JOIN classes c ON c.id = s.class_id
+       WHERE a.date = ?
+       ORDER BY a.updated_at DESC, a.id DESC
+       LIMIT ? OFFSET ?`
+    )
+    .all(date, logsLimit, logsOffset);
+
+  // Lean 3-card sample for the simulator so Dashboard never has to fetch the full /api/students table
+  const quickTestCards = db
+    .prepare(
+      `SELECT id, full_name, rfid_uid
+       FROM students
+       WHERE rfid_uid IS NOT NULL AND rfid_uid != ''
+       ORDER BY id ASC
+       LIMIT 3`
+    )
+    .all();
+
+  const settings = db
+    .prepare('SELECT school_name, check_in_limit, check_out_start FROM settings WHERE id = 1')
+    .get();
+
+  res.json({
+    today: date,
+    serverTime: time,
+    dayStatus,
+    kpis: {
+      totalStudents,
+      totalClasses,
+      hadirHariIni: countsMap.hadir + countsMap.terlambat,
+      tepatWaktu: countsMap.hadir,
+      terlambat: countsMap.terlambat,
+      izinSakit: countsMap.izin + countsMap.sakit,
+      alpa: countsMap.alpa,
+      belumAbsen,
+    },
+    liveFeed,
+    todayLogs,
+    todayLogsPagination: buildPaginationMeta(logsPage, logsLimit, todayLogsTotal),
+    quickTestCards,
+    settings,
+  });
+});
+
+// ==========================================
+// 3. DATA KELAS (PAGINATED + LIGHTWEIGHT OPTIONS)
+// ==========================================
+apiRouter.get('/classes/options', requireAuth, (_req, res) => {
+  const classes = db
+    .prepare('SELECT id, class_name FROM classes ORDER BY class_name ASC')
+    .all();
+  res.json({ classes });
+});
+
+apiRouter.get('/classes', requireAuth, (req, res) => {
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const { page, limit, offset } = parsePagination(req, 10, 100);
+
+  let whereClause = 'WHERE 1=1';
+  const params: Array<string | number> = [];
+  if (search) {
+    whereClause += ' AND (LOWER(c.class_name) LIKE ? OR LOWER(COALESCE(u.name, \'\')) LIKE ?)';
+    const pat = `%${search}%`;
+    params.push(pat, pat);
+  }
+
+  const total = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM classes c
+         LEFT JOIN users u ON u.id = c.homeroom_teacher_id
+         ${whereClause}`
+      )
+      .get(...params) as { count: number }
+  ).count;
+
+  const rows = db
+    .prepare(
+      `SELECT c.id, c.class_name, c.homeroom_teacher_id,
+              u.name AS homeroom_teacher_name,
+              COALESCE(u.phone, '') AS homeroom_teacher_phone,
+              COUNT(s.id) AS student_count
+       FROM classes c
+       LEFT JOIN users u ON u.id = c.homeroom_teacher_id
+       LEFT JOIN students s ON s.class_id = c.id
+       ${whereClause}
+       GROUP BY c.id
+       ORDER BY c.class_name ASC
+       LIMIT ? OFFSET ?`
+    )
+    .all(...params, limit, offset);
+
+  const includeTeachers = req.query.includeTeachers !== 'false';
+  const teachers = includeTeachers
+    ? db
+        .prepare("SELECT id, name, role, COALESCE(phone, '') AS phone FROM users WHERE role IN ('teacher', 'piket', 'admin') ORDER BY name ASC")
+        .all()
+    : [];
+
+  res.json({
+    classes: rows,
+    teachers,
+    pagination: buildPaginationMeta(page, limit, total),
+  });
+});
+
+apiRouter.post('/classes', requireAuth, requireAdmin, (req, res) => {
+  const className = typeof req.body?.class_name === 'string' ? req.body.class_name.trim() : '';
+  const teacherId = req.body?.homeroom_teacher_id ? Number(req.body.homeroom_teacher_id) : null;
+
+  if (!className) {
+    res.status(400).json({ error: 'Nama kelas wajib diisi.' });
+    return;
+  }
+
+  try {
+    const result = db
+      .prepare('INSERT INTO classes (class_name, homeroom_teacher_id) VALUES (?, ?)')
+      .run(className, teacherId);
+    const newId = Number(result.lastInsertRowid);
+    void syncClassToSupabase(newId);
+    res.status(201).json({ id: newId, class_name: className, homeroom_teacher_id: teacherId });
+  } catch {
+    res.status(409).json({ error: 'Nama kelas sudah ada.' });
+  }
+});
+
+apiRouter.put('/classes/:id', requireAuth, requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const className = typeof req.body?.class_name === 'string' ? req.body.class_name.trim() : '';
+  const teacherId = req.body?.homeroom_teacher_id ? Number(req.body.homeroom_teacher_id) : null;
+
+  if (!id || !className) {
+    res.status(400).json({ error: 'Data kelas tidak valid.' });
+    return;
+  }
+
+  const prev = db.prepare('SELECT class_name FROM classes WHERE id = ?').get(id) as
+    | { class_name: string }
+    | undefined;
+
+  try {
+    db.prepare('UPDATE classes SET class_name = ?, homeroom_teacher_id = ? WHERE id = ?').run(
+      className,
+      teacherId,
+      id
+    );
+    void syncClassToSupabase(id, prev?.class_name);
+    res.json({ id, class_name: className, homeroom_teacher_id: teacherId });
+  } catch {
+    res.status(409).json({ error: 'Nama kelas sudah digunakan.' });
+  }
+});
+
+apiRouter.delete('/classes/:id', requireAuth, requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const prev = db.prepare('SELECT class_name FROM classes WHERE id = ?').get(id) as
+    | { class_name: string }
+    | undefined;
+  db.prepare('DELETE FROM classes WHERE id = ?').run(id);
+  if (prev?.class_name) {
+    void deleteClassFromSupabase(prev.class_name);
+  }
+  res.json({ deleted: true });
+});
+
+// ============================================================================
+// Pengaturan Supabase (Khusus Administrator)
+// ============================================================================
+const supabaseAdminActionLimiter = createRateLimitMiddleware({
+  namespace: 'supabase-admin-action',
+  maxAttempts: 20,
+  windowMs: 10 * 60 * 1000,
+  message: 'Terlalu banyak permintaan operasi database Supabase. Coba beberapa saat lagi.',
+  keyFn: (req) => `${getClientIp(req)}:${(req as AuthRequest).user?.id ?? 'anon'}`,
+});
+
+apiRouter.get('/supabase/status', requireAuth, requireAdmin, async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const status = await getSupabaseDetailedStatus();
+    res.json(status);
+  } catch {
+    res.status(500).json({ error: 'Gagal memeriksa status koneksi Supabase.' });
+  }
+});
+
+apiRouter.get('/supabase/schema', requireAuth, requireAdmin, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const sql = getSupabaseSchemaSql();
+  res.json({
+    filename: 'schema.sql',
+    sql,
+    tables: ['users', 'kelas', 'siswa', 'absensi', 'pengumuman', 'hari_libur', 'pengaturan'],
+  });
+});
+
+apiRouter.post(
+  '/supabase/create-tables',
+  requireAuth,
+  requireAdmin,
+  supabaseAdminActionLimiter,
+  async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const connectionString =
+      typeof req.body?.connection_string === 'string' ? req.body.connection_string : '';
+
+    const result = await executeSupabaseSchemaDDL(connectionString);
+    if (!result.ok) {
+      const isValidationError =
+        result.error === 'INVALID_URI' ||
+        result.message.includes('wajib') ||
+        result.message.includes('Format') ||
+        result.message.includes('Protokol') ||
+        result.message.includes('hanya host resmi') ||
+        result.message.includes('Port PostgreSQL');
+      res.status(isValidationError ? 400 : 502).json({
+        ok: false,
+        error: result.message,
+        code: result.error,
+      });
+      return;
+    }
+
+    const updatedStatus = await getSupabaseDetailedStatus();
+    res.json({
+      ok: true,
+      message: result.message,
+      created_tables: result.createdTables,
+      status: updatedStatus,
+    });
+  }
+);
+
+apiRouter.post(
+  '/supabase/sync-updates',
+  requireAuth,
+  requireAdmin,
+  supabaseAdminActionLimiter,
+  async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const summary = await migrateInitialDataToSupabase({
+      includeUsers: true,
+      includeClasses: true,
+      includeStudents: true,
+      includeAnnouncements: true,
+      includeAttendance: true,
+      includeHolidays: true,
+      includeSettings: true,
+    });
+
+    if (summary.schemaPending) {
+      res.status(409).json({
+        ok: false,
+        schema_pending: true,
+        error: summary.message,
+        migrated: summary.migrated,
+      });
+      return;
+    }
+
+    const updatedStatus = await getSupabaseDetailedStatus();
+    res.json({
+      ...summary,
+      status: updatedStatus,
+    });
+  }
+);
+
+apiRouter.post(
+  '/supabase/migrate-initial-data',
+  requireAuth,
+  requireAdmin,
+  supabaseAdminActionLimiter,
+  async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const includeUsers = req.body?.include_users !== false;
+    const includeClasses = Boolean(req.body?.include_classes);
+    const includeStudents = Boolean(req.body?.include_students);
+    const includeAnnouncements = Boolean(req.body?.include_announcements);
+    const includeAttendance = Boolean(req.body?.include_attendance);
+    const includeHolidays = Boolean(req.body?.include_holidays);
+    const includeSettings = Boolean(req.body?.include_settings);
+
+    if (
+      !includeUsers &&
+      !includeClasses &&
+      !includeStudents &&
+      !includeAnnouncements &&
+      !includeAttendance &&
+      !includeHolidays &&
+      !includeSettings
+    ) {
+      res.status(400).json({
+        error: 'Pilih minimal satu jenis data yang akan disinkronkan ke Supabase.',
+      });
+      return;
+    }
+
+    const summary = await migrateInitialDataToSupabase({
+      includeUsers,
+      includeClasses,
+      includeStudents,
+      includeAnnouncements,
+      includeAttendance,
+      includeHolidays,
+      includeSettings,
+    });
+
+    if (summary.schemaPending) {
+      res.status(409).json({
+        ok: false,
+        schema_pending: true,
+        error: summary.message,
+        migrated: summary.migrated,
+      });
+      return;
+    }
+
+    const totalDone =
+      summary.migrated.users +
+      summary.migrated.siswa +
+      summary.migrated.kelas +
+      summary.migrated.pengumuman +
+      summary.migrated.absensi +
+      summary.migrated.hari_libur +
+      summary.migrated.pengaturan;
+
+    if (!summary.ok && totalDone === 0) {
+      res.status(502).json({
+        ok: false,
+        error: summary.message,
+        warnings: summary.warnings,
+      });
+      return;
+    }
+
+    const updatedStatus = await getSupabaseDetailedStatus();
+    res.json({
+      ...summary,
+      status: updatedStatus,
+    });
+  }
+);
+
+
+// ==========================================
+// 4. DATA SISWA & REGISTRASI KARTU RFID (PAGINATED)
+// ==========================================
+apiRouter.get('/students', requireAuth, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const classId = req.query.classId ? Number(req.query.classId) : null;
+  const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
+  const { page, limit, offset } = parsePagination(req, 10, 100);
+
+  let whereClause = 'WHERE 1=1';
+  const params: Array<string | number> = [];
+
+  if (classId) {
+    whereClause += ' AND s.class_id = ?';
+    params.push(classId);
+  }
+
+  if (statusFilter === 'active') {
+    whereClause += ' AND s.is_active = 1';
+  } else if (statusFilter === 'inactive') {
+    whereClause += ' AND s.is_active = 0';
+  } else if (statusFilter === 'pending_password') {
+    whereClause += ' AND s.pending_password_hash IS NOT NULL';
+  }
+
+  if (search) {
+    whereClause +=
+      " AND (LOWER(s.full_name) LIKE ? OR LOWER(s.nisn) LIKE ? OR LOWER(COALESCE(s.username, '')) LIKE ? OR LOWER(COALESCE(s.rfid_uid, '')) LIKE ?)";
+    const pattern = `%${search}%`;
+    params.push(pattern, pattern, pattern, pattern);
+  }
+
+  const statsRow = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+              SUM(CASE WHEN s.rfid_uid IS NOT NULL AND s.rfid_uid != '' THEN 1 ELSE 0 END) AS registered_cards,
+              SUM(CASE WHEN s.is_active = 1 THEN 1 ELSE 0 END) AS active_count,
+              SUM(CASE WHEN s.pending_password_hash IS NOT NULL THEN 1 ELSE 0 END) AS pending_password_count
+       FROM students s
+       ${whereClause}`
+    )
+    .get(...params) as {
+    total: number;
+    registered_cards: number | null;
+    active_count: number | null;
+    pending_password_count: number | null;
+  };
+
+  const total = statsRow.total || 0;
+  const totalRegisteredCards = Number(statsRow.registered_cards || 0);
+  const totalActiveStudents = Number(statsRow.active_count || 0);
+  const totalPendingPasswords = Number(statsRow.pending_password_count || 0);
+
+  const rawStudents = db
+    .prepare(
+      `SELECT s.id, s.nisn, COALESCE(NULLIF(s.username, ''), s.nisn) AS username,
+              s.full_name, s.gender, s.class_id, COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name,
+              s.rfid_uid, s.parent_phone, s.is_active,
+              COALESCE(s.missed_card_count, 0) AS missed_card_count,
+              COALESCE(s.deactivated_reason, '') AS deactivated_reason,
+              CASE WHEN s.password_hash IS NOT NULL THEN 1 ELSE 0 END AS has_custom_password,
+              s.password_verified_at,
+              CASE WHEN s.pending_password_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pending_password,
+              s.pending_password_requested_at
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.class_id
+       ${whereClause}
+       ORDER BY s.full_name ASC
+       LIMIT ? OFFSET ?`
+    )
+    .all(...params, limit, offset) as Array<Record<string, unknown>>;
+
+  const students = rawStudents.map((row) => ({
+    ...row,
+    username: String(row.username || row.nisn || ''),
+    is_active: Number(row.is_active ?? 1) === 1,
+    missed_card_count: Number(row.missed_card_count ?? 0),
+    deactivated_reason: String(row.deactivated_reason ?? ''),
+    has_custom_password: Number(row.has_custom_password ?? 0) === 1,
+    password_verified_at: row.password_verified_at ? String(row.password_verified_at) : null,
+    has_pending_password: Number(row.has_pending_password ?? 0) === 1,
+    pending_password_requested_at: row.pending_password_requested_at
+      ? String(row.pending_password_requested_at)
+      : null,
+  }));
+
+  res.json({
+    students,
+    totalRegisteredCards,
+    totalActiveStudents,
+    totalPendingPasswords,
+    pagination: buildPaginationMeta(page, limit, total),
+  });
+});
+
+apiRouter.get('/students/password-requests', requireAuth, requireAdmin, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const requests = db
+    .prepare(
+      `SELECT s.id, s.nisn, COALESCE(NULLIF(s.username, ''), s.nisn) AS username, s.full_name,
+              COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name,
+              COALESCE(s.pending_password_requested_at, '') AS pending_password_requested_at
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.class_id
+       WHERE s.pending_password_hash IS NOT NULL
+       ORDER BY s.pending_password_requested_at ASC, s.full_name ASC`
+    )
+    .all();
+
+  res.json({ requests });
+});
+
+apiRouter.post('/students/:id/password-verify', requireAuth, requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const id = Number(req.params.id);
+  const action = req.body?.action === 'reject' ? 'reject' : 'approve';
+
+  if (!id) {
+    res.status(400).json({ error: 'ID siswa tidak valid.' });
+    return;
+  }
+
+  const student = db
+    .prepare('SELECT id, full_name, pending_password_hash FROM students WHERE id = ?')
+    .get(id) as { id: number; full_name: string; pending_password_hash: string | null } | undefined;
+
+  if (!student) {
+    res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+    return;
+  }
+
+  if (!student.pending_password_hash) {
+    res.status(400).json({ error: 'Tidak ada permintaan ganti password yang menunggu verifikasi.' });
+    return;
+  }
+
+  if (action === 'approve') {
+    const { date, time } = getJakartaDateTime();
+    const verifiedAt = `${date} ${time}`;
+    db.prepare(
+      `UPDATE students
+       SET password_hash = pending_password_hash,
+           pending_password_hash = NULL,
+           pending_password_requested_at = NULL,
+           password_verified_at = ?
+       WHERE id = ?`
+    ).run(verifiedAt, id);
+
+    void syncStudentToSupabase(id);
+
+    res.json({
+      verified: true,
+      action: 'approve',
+      id,
+      message: `Password baru ${student.full_name} berhasil diverifikasi dan sudah dapat digunakan untuk login.`,
+    });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE students
+     SET pending_password_hash = NULL,
+         pending_password_requested_at = NULL
+     WHERE id = ?`
+  ).run(id);
+
+  res.json({
+    verified: false,
+    action: 'reject',
+    id,
+    message: `Permintaan ganti password ${student.full_name} ditolak. Password lama tetap berlaku.`,
+  });
+});
+
+function parseBulkGenderStrict(raw: unknown): { value: 'L' | 'P'; error?: string } {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!s) return { value: 'L' };
+  if (s === 'l' || s === 'lk' || s === 'laki-laki' || s === 'laki laki' || s === 'male' || s === 'pria') {
+    return { value: 'L' };
+  }
+  if (s === 'p' || s === 'pr' || s === 'perempuan' || s === 'wanita' || s === 'female') {
+    return { value: 'P' };
+  }
+  return {
+    value: 'L',
+    error: 'Jenis kelamin tidak valid (gunakan L / P atau Laki-laki / Perempuan).',
+  };
+}
+
+interface ValidatedBulkRow {
+  row: number;
+  nisn: string;
+  full_name: string;
+  gender: 'L' | 'P';
+  class_name: string;
+  username: string;
+  has_custom_password: boolean;
+  password_mode: 'default_nisn' | 'custom' | 'keep_existing';
+  rfid_uid: string | null;
+  action: 'create' | 'update' | 'skip' | 'error';
+  existing_student_id?: number;
+  reason?: string;
+  changes: string[];
+  rawPassword: string;
+}
+
+function validateBulkStudentRows(
+  rows: unknown[],
+  updateExisting: boolean,
+  resetBlankPasswordOnUpdate: boolean
+): {
+  items: ValidatedBulkRow[];
+  summary: {
+    total: number;
+    toCreate: number;
+    toUpdate: number;
+    toSkip: number;
+    invalid: number;
+    newClasses: string[];
+  };
+} {
+  const existingStudents = db
+    .prepare(
+      `SELECT s.id, s.nisn, COALESCE(NULLIF(s.username, ''), s.nisn) AS username,
+              s.full_name, s.gender, s.rfid_uid, s.password_hash,
+              COALESCE(c.class_name, '') AS class_name
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.class_id`
+    )
+    .all() as Array<{
+    id: number;
+    nisn: string;
+    username: string;
+    full_name: string;
+    gender: 'L' | 'P';
+    rfid_uid: string | null;
+    password_hash: string | null;
+    class_name: string;
+  }>;
+
+  const existingClasses = db.prepare('SELECT id, class_name FROM classes').all() as Array<{
+    id: number;
+    class_name: string;
+  }>;
+
+  const classByLower = new Map(existingClasses.map((c) => [c.class_name.toLowerCase(), c.class_name]));
+  const studentByNisn = new Map(existingStudents.map((s) => [s.nisn, s]));
+  const studentByUsernameLower = new Map(
+    existingStudents.map((s) => [s.username.toLowerCase(), s])
+  );
+  const studentByRfidUpper = new Map<string, (typeof existingStudents)[number]>();
+  for (const s of existingStudents) {
+    if (s.rfid_uid) {
+      studentByRfidUpper.set(s.rfid_uid.toUpperCase(), s);
+    }
+  }
+
+  const seenNisn = new Map<string, number>();
+  const seenUsername = new Map<string, number>();
+  const seenRfid = new Map<string, number>();
+  const newClassSet = new Set<string>();
+
+  const items: ValidatedBulkRow[] = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const raw = (rows[i] ?? {}) as Record<string, unknown>;
+    const rowNum = i + 1;
+
+    const rawNis = raw.nis ?? raw.nisn;
+    const nisn =
+      typeof rawNis === 'string' || typeof rawNis === 'number' ? String(rawNis).trim() : '';
+    const fullName = typeof raw.full_name === 'string' ? raw.full_name.trim() : '';
+    const className = typeof raw.class_name === 'string' ? raw.class_name.trim() : '';
+    const genderCheck = parseBulkGenderStrict(raw.gender ?? raw.jenis_kelamin);
+    const rawUsername = typeof raw.username === 'string' ? raw.username.trim() : '';
+    const rawPassword = typeof raw.password === 'string' ? raw.password.trim() : '';
+    const rawRfid =
+      typeof raw.rfid_uid === 'string'
+        ? raw.rfid_uid.trim().toUpperCase()
+        : typeof raw.nomor_rfid === 'string'
+          ? raw.nomor_rfid.trim().toUpperCase()
+          : '';
+    const rfidUid = rawRfid.length > 0 ? rawRfid : null;
+
+    const usernameCheck = sanitizeStudentUsername(rawUsername, nisn);
+    const resolvedUsername = nisn ? usernameCheck.value : rawUsername;
+
+    const rowErrors: string[] = [];
+    if (!nisn || !fullName || !className) {
+      rowErrors.push('NIS, Nama, dan Kelas wajib diisi.');
+    }
+    if (nisn && nisn.length > 32) {
+      rowErrors.push('NIS/NISN maksimal 32 karakter.');
+    }
+    if (genderCheck.error) {
+      rowErrors.push(genderCheck.error);
+    }
+    if (nisn && usernameCheck.error) {
+      rowErrors.push(usernameCheck.error);
+    }
+    if (rfidUid && !/^[A-Z0-9:_-]{4,32}$/.test(rfidUid)) {
+      rowErrors.push('Format Nomor RFID tidak valid (4-32 karakter huruf/angka).');
+    }
+    if (rawPassword.length > 0 && rawPassword.length < 4) {
+      rowErrors.push('Password minimal 4 karakter (atau kosongkan untuk default NISN).');
+    }
+
+    // Intra-file duplicate checks
+    if (nisn) {
+      const prevRow = seenNisn.get(nisn);
+      if (prevRow !== undefined) {
+        rowErrors.push(`Duplikat NIS di dalam file (sama dengan baris ${prevRow}).`);
+      } else {
+        seenNisn.set(nisn, rowNum);
+      }
+    }
+
+    if (resolvedUsername && !usernameCheck.error) {
+      const uLower = resolvedUsername.toLowerCase();
+      const prevRow = seenUsername.get(uLower);
+      if (prevRow !== undefined) {
+        rowErrors.push(`Duplikat Username "${resolvedUsername}" di dalam file (baris ${prevRow}).`);
+      } else {
+        seenUsername.set(uLower, rowNum);
+      }
+    }
+
+    if (rfidUid) {
+      const prevRow = seenRfid.get(rfidUid);
+      if (prevRow !== undefined) {
+        rowErrors.push(`Duplikat Nomor RFID "${rfidUid}" di dalam file (baris ${prevRow}).`);
+      } else {
+        seenRfid.set(rfidUid, rowNum);
+      }
+    }
+
+    const existing = nisn ? studentByNisn.get(nisn) : undefined;
+
+    // Cross-database conflict checks (username & RFID owned by a different student)
+    if (resolvedUsername && !usernameCheck.error) {
+      const owner = studentByUsernameLower.get(resolvedUsername.toLowerCase());
+      if (owner && (!existing || owner.id !== existing.id)) {
+        rowErrors.push(`Username "${resolvedUsername}" sudah dipakai siswa lain (${owner.full_name}).`);
+      }
+    }
+    if (rfidUid) {
+      const owner = studentByRfidUpper.get(rfidUid);
+      if (owner && (!existing || owner.id !== existing.id)) {
+        rowErrors.push(`Nomor RFID "${rfidUid}" sudah terdaftar pada ${owner.full_name} (${owner.nisn}).`);
+      }
+    }
+
+    const isDefaultPassword = rawPassword.length === 0 || rawPassword === nisn;
+    const passwordMode: ValidatedBulkRow['password_mode'] = existing
+      ? rawPassword.length > 0
+        ? rawPassword === nisn
+          ? 'default_nisn'
+          : 'custom'
+        : resetBlankPasswordOnUpdate
+          ? 'default_nisn'
+          : 'keep_existing'
+      : isDefaultPassword
+        ? 'default_nisn'
+        : 'custom';
+
+    const changes: string[] = [];
+    if (existing && rowErrors.length === 0) {
+      if (existing.full_name !== fullName) {
+        changes.push(`Nama: ${existing.full_name} → ${fullName}`);
+      }
+      if (existing.gender !== genderCheck.value) {
+        changes.push(`JK: ${existing.gender} → ${genderCheck.value}`);
+      }
+      if (existing.class_name.toLowerCase() !== className.toLowerCase()) {
+        changes.push(`Kelas: ${existing.class_name || '-'} → ${className}`);
+      }
+      if (existing.username.toLowerCase() !== resolvedUsername.toLowerCase()) {
+        changes.push(`Username: ${existing.username} → ${resolvedUsername}`);
+      }
+      if (rfidUid && (existing.rfid_uid || '').toUpperCase() !== rfidUid) {
+        changes.push(`RFID: ${existing.rfid_uid || 'Kosong'} → ${rfidUid}`);
+      }
+      if (passwordMode === 'custom') {
+        changes.push('Password: Diperbarui (Kustom)');
+      } else if (passwordMode === 'default_nisn' && existing.password_hash) {
+        changes.push('Password: Reset ke Default (NISN)');
+      }
+    }
+
+    let action: ValidatedBulkRow['action'];
+    let reason: string | undefined;
+
+    if (rowErrors.length > 0) {
+      action = 'error';
+      reason = rowErrors.join(' ');
+    } else if (existing) {
+      if (updateExisting) {
+        action = 'update';
+        reason = changes.length > 0 ? changes.join(' · ') : 'Data sudah sama (tetap diverifikasi)';
+      } else {
+        action = 'skip';
+        reason = 'NIS sudah terdaftar (opsi Perbarui Data tidak dicentang).';
+      }
+    } else {
+      action = 'create';
+      reason =
+        passwordMode === 'default_nisn'
+          ? 'Siswa baru · Password default (NISN)'
+          : 'Siswa baru · Password kustom';
+    }
+
+    if ((action === 'create' || action === 'update') && className && !classByLower.has(className.toLowerCase())) {
+      newClassSet.add(className);
+    }
+
+    items.push({
+      row: rowNum,
+      nisn,
+      full_name: fullName,
+      gender: genderCheck.value,
+      class_name: className,
+      username: resolvedUsername,
+      has_custom_password: passwordMode === 'custom',
+      password_mode: passwordMode,
+      rfid_uid: rfidUid,
+      action,
+      existing_student_id: existing?.id,
+      reason,
+      changes,
+      rawPassword,
+    });
+  }
+
+  return {
+    items,
+    summary: {
+      total: items.length,
+      toCreate: items.filter((it) => it.action === 'create').length,
+      toUpdate: items.filter((it) => it.action === 'update').length,
+      toSkip: items.filter((it) => it.action === 'skip').length,
+      invalid: items.filter((it) => it.action === 'error').length,
+      newClasses: Array.from(newClassSet),
+    },
+  };
+}
+
+apiRouter.get('/students/template', requireAuth, requireAdmin, (_req, res) => {
+  const headers = [
+    'NIS',
+    'Nama',
+    'Jenis Kelamin',
+    'Kelas',
+    'Username',
+    'Password',
+    'Nomor RFID',
+  ];
+  const sampleRows = [
+    ['0081234520', 'Contoh Siswa Satu', 'L', 'X IPA 1', 'siswa.satu', '', 'A1B2C3E1'],
+    ['0081234521', 'Contoh Siswi Dua', 'P', 'X IPS 1', '', 'Siswa@2026', ''],
+  ];
+
+  const lines = [
+    headers.map(csvSafeCell).join(','),
+    ...sampleRows.map((row) => row.map(csvSafeCell).join(',')),
+  ];
+
+  const csvContent = '\uFEFF' + lines.join('\r\n');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="template-upload-siswa.csv"');
+  res.send(csvContent);
+});
+
+apiRouter.post('/students/bulk/validate', requireAuth, requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rows = Array.isArray(req.body?.rows) ? req.body.rows : null;
+  const updateExisting = Boolean(req.body?.updateExisting);
+  const resetBlankPassword = Boolean(req.body?.resetBlankPassword);
+
+  if (!rows || rows.length === 0) {
+    res.status(400).json({ error: 'Data siswa untuk diperiksa masih kosong.' });
+    return;
+  }
+  if (rows.length > 1000) {
+    res.status(400).json({ error: 'Maksimal 1000 baris siswa per satu kali unggah.' });
+    return;
+  }
+
+  const report = validateBulkStudentRows(rows, updateExisting, resetBlankPassword);
+  res.json({
+    summary: report.summary,
+    items: report.items.map(({ rawPassword: _strip, ...safeItem }) => safeItem),
+  });
+});
+
+apiRouter.post('/students/bulk', requireAuth, requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rows = Array.isArray(req.body?.rows) ? req.body.rows : null;
+  const updateExisting = Boolean(req.body?.updateExisting);
+  const resetBlankPassword = Boolean(req.body?.resetBlankPassword);
+
+  if (!rows || rows.length === 0) {
+    res.status(400).json({ error: 'Data siswa untuk diimport masih kosong.' });
+    return;
+  }
+
+  if (rows.length > 1000) {
+    res.status(400).json({ error: 'Maksimal 1000 baris siswa per satu kali unggah.' });
+    return;
+  }
+
+  const report = validateBulkStudentRows(rows, updateExisting, resetBlankPassword);
+
+  let created = 0;
+  let updated = 0;
+  let skipped = 0;
+  const errors: Array<{ row: number; nisn: string; reason: string }> = [];
+
+  const findClassByName = db.prepare('SELECT id FROM classes WHERE LOWER(class_name) = LOWER(?)');
+  const insertClass = db.prepare('INSERT INTO classes (class_name, homeroom_teacher_id) VALUES (?, NULL)');
+  const insertStudent = db.prepare(
+    `INSERT INTO students (nisn, username, full_name, gender, class_id, rfid_uid, password_hash, password_verified_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  const updateStudentWithPw = db.prepare(
+    `UPDATE students
+     SET username = ?, full_name = ?, gender = ?, class_id = ?,
+         rfid_uid = COALESCE(?, rfid_uid),
+         password_hash = ?, pending_password_hash = NULL,
+         pending_password_requested_at = NULL, password_verified_at = ?
+     WHERE id = ?`
+  );
+  const updateStudentKeepPw = db.prepare(
+    `UPDATE students
+     SET username = ?, full_name = ?, gender = ?, class_id = ?,
+         rfid_uid = COALESCE(?, rfid_uid)
+     WHERE id = ?`
+  );
+
+  const nowInfo = getJakartaDateTime();
+  const verifiedTimestamp = `${nowInfo.date} ${nowInfo.time}`;
+
+  db.exec('BEGIN TRANSACTION');
+  try {
+    for (const item of report.items) {
+      if (item.action === 'error' || item.action === 'skip') {
+        skipped++;
+        errors.push({
+          row: item.row,
+          nisn: item.nisn || '-',
+          reason: item.reason || 'Dilewati saat pengecekan.',
+        });
+        continue;
+      }
+
+      let resolvedClassId: number | null = null;
+      const existingClass = findClassByName.get(item.class_name) as { id: number } | undefined;
+      if (existingClass) {
+        resolvedClassId = existingClass.id;
+      } else {
+        const createdClass = insertClass.run(item.class_name);
+        resolvedClassId = Number(createdClass.lastInsertRowid);
+      }
+
+      try {
+        if (item.action === 'update' && item.existing_student_id) {
+          if (item.password_mode === 'custom') {
+            updateStudentWithPw.run(
+              item.username,
+              item.full_name,
+              item.gender,
+              resolvedClassId,
+              item.rfid_uid,
+              hashPassword(item.rawPassword),
+              verifiedTimestamp,
+              item.existing_student_id
+            );
+          } else if (item.password_mode === 'default_nisn') {
+            updateStudentWithPw.run(
+              item.username,
+              item.full_name,
+              item.gender,
+              resolvedClassId,
+              item.rfid_uid,
+              null,
+              null,
+              item.existing_student_id
+            );
+          } else {
+            updateStudentKeepPw.run(
+              item.username,
+              item.full_name,
+              item.gender,
+              resolvedClassId,
+              item.rfid_uid,
+              item.existing_student_id
+            );
+          }
+          updated++;
+        } else {
+          const pwHash = item.password_mode === 'custom' ? hashPassword(item.rawPassword) : null;
+          const pwVerified = pwHash ? verifiedTimestamp : null;
+          insertStudent.run(
+            item.nisn,
+            item.username,
+            item.full_name,
+            item.gender,
+            resolvedClassId,
+            item.rfid_uid,
+            pwHash,
+            pwVerified
+          );
+          created++;
+        }
+      } catch (rowErr) {
+        const msg = rowErr instanceof Error ? rowErr.message : '';
+        skipped++;
+        errors.push({
+          row: item.row,
+          nisn: item.nisn,
+          reason: msg.includes('rfid_uid')
+            ? 'Nomor RFID sudah digunakan siswa lain.'
+            : msg.includes('username')
+              ? 'Username sudah digunakan siswa lain.'
+              : 'Data bentrok dengan siswa lain.',
+        });
+      }
+    }
+
+    db.exec('COMMIT');
+  } catch (txErr) {
+    db.exec('ROLLBACK');
+    console.error('Bulk student import failed:', txErr);
+    res.status(500).json({ error: 'Gagal memproses import masal data siswa.' });
+    return;
+  }
+
+  if (created > 0 || updated > 0) {
+    void migrateInitialDataToSupabase({
+      includeUsers: false,
+      includeClasses: true,
+      includeStudents: true,
+    });
+  }
+
+  res.json({ created, updated, skipped, errors });
+});
+
+apiRouter.post('/students/bulk-delete', requireAuth, requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : null;
+  if (!rawIds || rawIds.length === 0) {
+    res.status(400).json({ error: 'Pilih minimal 1 siswa untuk dihapus.' });
+    return;
+  }
+  if (rawIds.length > 500) {
+    res.status(400).json({ error: 'Maksimal 500 siswa per satu kali hapus masal.' });
+    return;
+  }
+
+  const ids: number[] = Array.from(
+    new Set<number>(
+      rawIds
+        .map((val: unknown) => Number(val))
+        .filter((n: number) => Number.isInteger(n) && n > 0)
+    )
+  );
+
+  if (ids.length === 0) {
+    res.status(400).json({ error: 'Daftar ID siswa tidak valid.' });
+    return;
+  }
+
+  const nisnsToDelete: string[] = [];
+  let deletedCount = 0;
+
+  db.exec('BEGIN TRANSACTION');
+  try {
+    const CHUNK = 400;
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const batch = ids.slice(i, i + CHUNK);
+      const placeholders = batch.map(() => '?').join(',');
+      const found = db
+        .prepare(`SELECT id, nisn FROM students WHERE id IN (${placeholders})`)
+        .all(...batch) as Array<{ id: number; nisn: string }>;
+      for (const row of found) {
+        if (row.nisn) nisnsToDelete.push(row.nisn);
+      }
+      const info = db
+        .prepare(`DELETE FROM students WHERE id IN (${placeholders})`)
+        .run(...batch);
+      deletedCount += Number(info.changes || 0);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    console.error('Bulk delete students failed:', err);
+    res.status(500).json({ error: 'Gagal menghapus data siswa secara masal.' });
+    return;
+  }
+
+  if (nisnsToDelete.length > 0) {
+    void deleteStudentsBulkFromSupabase(nisnsToDelete);
+  }
+
+  res.json({
+    deleted: deletedCount,
+    message: `${deletedCount} data siswa beserta riwayat absensinya berhasil dihapus permanen.`,
+  });
+});
+
+apiRouter.post('/students', requireAuth, requireRoles('admin', 'piket'), (req: AuthRequest, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const nisn = typeof req.body?.nisn === 'string' ? req.body.nisn.trim() : '';
+  const fullName = typeof req.body?.full_name === 'string' ? req.body.full_name.trim() : '';
+  const gender = normalizeGender(req.body?.gender);
+  const classId = req.body?.class_id ? Number(req.body.class_id) : null;
+  const rawUid = typeof req.body?.rfid_uid === 'string' ? req.body.rfid_uid.trim().toUpperCase() : '';
+  const rfidUid = rawUid.length > 0 ? rawUid : null;
+  const parentPhone = typeof req.body?.parent_phone === 'string' ? req.body.parent_phone.trim() : '';
+  const isAdmin = req.user?.role === 'admin';
+  const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!nisn || !fullName) {
+    res.status(400).json({ error: 'NISN dan Nama Lengkap siswa wajib diisi.' });
+    return;
+  }
+
+  const parsedUsername = sanitizeStudentUsername(isAdmin ? req.body?.username : nisn, nisn);
+  if (parsedUsername.error) {
+    res.status(400).json({ error: parsedUsername.error });
+    return;
+  }
+
+  let passwordHash: string | null = null;
+  let passwordVerifiedAt: string | null = null;
+  if (isAdmin && rawPassword.length > 0) {
+    const pwErr = validateStrongStudentPassword(rawPassword);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+    passwordHash = hashPassword(rawPassword);
+    const nowInfo = getJakartaDateTime();
+    passwordVerifiedAt = `${nowInfo.date} ${nowInfo.time}`;
+  }
+
+  try {
+    const result = db
+      .prepare(
+        `INSERT INTO students (nisn, username, full_name, gender, class_id, rfid_uid, parent_phone, password_hash, password_verified_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        nisn,
+        parsedUsername.value,
+        fullName,
+        gender,
+        classId,
+        rfidUid,
+        parentPhone,
+        passwordHash,
+        passwordVerifiedAt
+      );
+    const newStudentId = Number(result.lastInsertRowid);
+    void syncStudentToSupabase(newStudentId);
+    res.status(201).json({
+      id: newStudentId,
+      nisn,
+      username: parsedUsername.value,
+      full_name: fullName,
+      gender,
+      class_id: classId,
+      rfid_uid: rfidUid,
+      parent_phone: parentPhone,
+      has_custom_password: Boolean(passwordHash),
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg.includes('rfid_uid')) {
+      res.status(409).json({ error: 'Kartu RFID UID ini sudah terdaftar pada siswa lain.' });
+      return;
+    }
+    if (msg.includes('username')) {
+      res.status(409).json({ error: 'Username siswa ini sudah digunakan oleh siswa lain.' });
+      return;
+    }
+    res.status(409).json({ error: 'NISN, username, atau RFID UID sudah terdaftar.' });
+  }
+});
+
+apiRouter.put('/students/:id', requireAuth, requireRoles('admin', 'piket'), (req: AuthRequest, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const id = Number(req.params.id);
+  const nisn = typeof req.body?.nisn === 'string' ? req.body.nisn.trim() : '';
+  const fullName = typeof req.body?.full_name === 'string' ? req.body.full_name.trim() : '';
+  const gender = normalizeGender(req.body?.gender);
+  const classId = req.body?.class_id ? Number(req.body.class_id) : null;
+  const rawUid = typeof req.body?.rfid_uid === 'string' ? req.body.rfid_uid.trim().toUpperCase() : '';
+  const rfidUid = rawUid.length > 0 ? rawUid : null;
+  const parentPhone = typeof req.body?.parent_phone === 'string' ? req.body.parent_phone.trim() : '';
+  const isAdmin = req.user?.role === 'admin';
+  const resetPassword = isAdmin && Boolean(req.body?.reset_password);
+  const rawPassword = isAdmin && typeof req.body?.password === 'string' ? req.body.password : '';
+  const hasIsActive = typeof req.body?.is_active === 'boolean';
+  const nextIsActive = req.body?.is_active ? 1 : 0;
+
+  if (!Number.isInteger(id) || id <= 0 || !nisn || !fullName) {
+    res.status(400).json({ error: 'Data siswa tidak lengkap.' });
+    return;
+  }
+
+  const existingStudent = db
+    .prepare("SELECT id, nisn, COALESCE(NULLIF(username, ''), nisn) AS username FROM students WHERE id = ?")
+    .get(id) as { id: number; nisn: string; username: string } | undefined;
+
+  if (!existingStudent) {
+    res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+    return;
+  }
+
+  const nextUsernameInput = isAdmin && typeof req.body?.username === 'string' ? req.body.username : existingStudent.username;
+  const parsedUsername = sanitizeStudentUsername(nextUsernameInput, nisn);
+  if (parsedUsername.error) {
+    res.status(400).json({ error: parsedUsername.error });
+    return;
+  }
+
+  let newPasswordHash: string | null = null;
+  let newVerifiedAt: string | null = null;
+  if (isAdmin && rawPassword.length > 0) {
+    const pwErr = validateStrongStudentPassword(rawPassword);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+    newPasswordHash = hashPassword(rawPassword);
+    const nowInfo = getJakartaDateTime();
+    newVerifiedAt = `${nowInfo.date} ${nowInfo.time}`;
+  }
+
+  try {
+    // Update core fields (and username when Admin edits)
+    db.prepare(
+      'UPDATE students SET nisn = ?, username = ?, full_name = ?, gender = ?, class_id = ?, rfid_uid = ?, parent_phone = ? WHERE id = ?'
+    ).run(nisn, parsedUsername.value, fullName, gender, classId, rfidUid, parentPhone, id);
+
+    // Strictly Admin-only account controls (status & password management)
+    if (isAdmin && hasIsActive) {
+      if (nextIsActive === 1) {
+        db.prepare(
+          "UPDATE students SET is_active = 1, missed_card_count = 0, deactivated_reason = '' WHERE id = ?"
+        ).run(id);
+      } else {
+        db.prepare(
+          "UPDATE students SET is_active = 0, deactivated_reason = CASE WHEN deactivated_reason = 'auto_missed_card' THEN 'auto_missed_card' ELSE 'manual_admin' END WHERE id = ?"
+        ).run(id);
+      }
+    }
+
+    if (isAdmin && newPasswordHash) {
+      db.prepare(
+        `UPDATE students
+         SET password_hash = ?, pending_password_hash = NULL, pending_password_requested_at = NULL, password_verified_at = ?
+         WHERE id = ?`
+      ).run(newPasswordHash, newVerifiedAt, id);
+    } else if (isAdmin && resetPassword) {
+      db.prepare(
+        `UPDATE students
+         SET password_hash = NULL, pending_password_hash = NULL, pending_password_requested_at = NULL, password_verified_at = NULL
+         WHERE id = ?`
+      ).run(id);
+    }
+
+    const updatedRow = db
+      .prepare(
+        `SELECT COALESCE(NULLIF(username, ''), nisn) AS username, is_active, missed_card_count, deactivated_reason,
+                CASE WHEN password_hash IS NOT NULL THEN 1 ELSE 0 END AS has_custom_password
+         FROM students WHERE id = ?`
+      )
+      .get(id) as
+      | {
+          username: string;
+          is_active: number;
+          missed_card_count: number;
+          deactivated_reason: string;
+          has_custom_password: number;
+        }
+      | undefined;
+
+    void syncStudentToSupabase(id, existingStudent.nisn);
+
+    res.json({
+      id,
+      nisn,
+      username: updatedRow?.username ?? parsedUsername.value,
+      full_name: fullName,
+      gender,
+      class_id: classId,
+      rfid_uid: rfidUid,
+      parent_phone: parentPhone,
+      is_active: Number(updatedRow?.is_active ?? 1) === 1,
+      missed_card_count: Number(updatedRow?.missed_card_count ?? 0),
+      deactivated_reason: updatedRow?.deactivated_reason ?? '',
+      has_custom_password: Number(updatedRow?.has_custom_password ?? 0) === 1,
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg.includes('rfid_uid')) {
+      res.status(409).json({ error: 'Kartu RFID UID sudah digunakan siswa lain.' });
+      return;
+    }
+    if (msg.includes('username')) {
+      res.status(409).json({ error: 'Username siswa sudah digunakan siswa lain.' });
+      return;
+    }
+    res.status(409).json({ error: 'NISN, username, atau RFID UID bentrok dengan siswa lain.' });
+  }
+});
+
+apiRouter.patch('/students/:id/status', requireAuth, requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0 || typeof req.body?.is_active !== 'boolean') {
+    res.status(400).json({ error: 'ID siswa dan status aktif (boolean) wajib diisi.' });
+    return;
+  }
+
+  const nextActive = req.body.is_active ? 1 : 0;
+  const info =
+    nextActive === 1
+      ? db
+          .prepare(
+            "UPDATE students SET is_active = 1, missed_card_count = 0, deactivated_reason = '' WHERE id = ?"
+          )
+          .run(id)
+      : db
+          .prepare(
+            "UPDATE students SET is_active = 0, deactivated_reason = CASE WHEN deactivated_reason = 'auto_missed_card' THEN 'auto_missed_card' ELSE 'manual_admin' END WHERE id = ?"
+          )
+          .run(id);
+
+  if (Number(info.changes) === 0) {
+    res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+    return;
+  }
+
+  const row = db
+    .prepare('SELECT is_active, missed_card_count, deactivated_reason FROM students WHERE id = ?')
+    .get(id) as { is_active: number; missed_card_count: number; deactivated_reason: string } | undefined;
+
+  void syncStudentToSupabase(id);
+
+  res.json({
+    id,
+    is_active: Number(row?.is_active ?? nextActive) === 1,
+    missed_card_count: Number(row?.missed_card_count ?? 0),
+    deactivated_reason: row?.deactivated_reason ?? '',
+  });
+});
+
+apiRouter.delete('/students/:id', requireAuth, requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID siswa tidak valid.' });
+    return;
+  }
+  const prev = db.prepare('SELECT nisn FROM students WHERE id = ?').get(id) as { nisn: string } | undefined;
+  const result = db.prepare('DELETE FROM students WHERE id = ?').run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+    return;
+  }
+  if (prev?.nisn) {
+    void deleteStudentFromSupabase(prev.nisn);
+  }
+  res.json({ deleted: true });
+});
+
+// ==========================================
+// 5. ABSENSI MANUAL & REKAP LAPORAN (PAGINATED)
+// ==========================================
+apiRouter.get('/attendance/roster', requireAuth, requireRoles('admin', 'piket'), (req, res) => {
+  const { date: today } = getJakartaDateTime();
+  const date = typeof req.query.date === 'string' && req.query.date ? req.query.date : today;
+  const classId = req.query.classId ? Number(req.query.classId) : null;
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const { page, limit, offset } = parsePagination(req, 10, 100);
+
+  let whereClause = 'WHERE 1=1';
+  const filterParams: Array<string | number> = [];
+
+  if (classId) {
+    whereClause += ' AND s.class_id = ?';
+    filterParams.push(classId);
+  }
+  if (search) {
+    whereClause += ' AND (LOWER(s.full_name) LIKE ? OR LOWER(s.nisn) LIKE ?)';
+    const pat = `%${search}%`;
+    filterParams.push(pat, pat);
+  }
+
+  // Single SQL aggregate query for counts across all matching students (not just current page)
+  const countsRow = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+              SUM(CASE WHEN a.status IN ('hadir', 'terlambat') THEN 1 ELSE 0 END) AS hadir_count,
+              SUM(CASE WHEN a.status IN ('izin', 'sakit') THEN 1 ELSE 0 END) AS izin_sakit_count,
+              SUM(CASE WHEN a.status IS NULL THEN 1 ELSE 0 END) AS belum_count
+       FROM students s
+       LEFT JOIN attendance_logs a ON a.student_id = s.id AND a.date = ?
+       ${whereClause}`
+    )
+    .get(date, ...filterParams) as {
+    total: number;
+    hadir_count: number | null;
+    izin_sakit_count: number | null;
+    belum_count: number | null;
+  };
+
+  const total = countsRow.total || 0;
+
+  const rawRoster = db
+    .prepare(
+      `SELECT s.id AS student_id, s.nisn, s.full_name, s.rfid_uid, s.class_id, s.is_active,
+              COALESCE(s.missed_card_count, 0) AS missed_card_count,
+              COALESCE(s.deactivated_reason, '') AS deactivated_reason,
+              COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name,
+              a.id AS log_id, a.check_in_time, a.check_out_time, a.status,
+              COALESCE(a.card_issue_reason, '') AS card_issue_reason,
+              COALESCE(a.notes, '') AS notes
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.class_id
+       LEFT JOIN attendance_logs a ON a.student_id = s.id AND a.date = ?
+       ${whereClause}
+       ORDER BY c.class_name ASC, s.full_name ASC
+       LIMIT ? OFFSET ?`
+    )
+    .all(date, ...filterParams, limit, offset) as Array<Record<string, unknown>>;
+
+  const roster = rawRoster.map((row) => ({
+    ...row,
+    is_active: Number(row.is_active ?? 1) === 1,
+    missed_card_count: Number(row.missed_card_count ?? 0),
+    deactivated_reason: String(row.deactivated_reason ?? ''),
+    card_issue_reason: String(row.card_issue_reason ?? ''),
+  }));
+
+  const dayStatus = getDayStatus(date);
+
+  res.json({
+    date,
+    dayStatus,
+    summary: {
+      total,
+      hadirCount: Number(countsRow.hadir_count || 0),
+      izinSakitCount: Number(countsRow.izin_sakit_count || 0),
+      belumCount: Number(countsRow.belum_count || 0),
+    },
+    roster,
+    pagination: buildPaginationMeta(page, limit, total),
+  });
+});
+
+const CARD_ISSUE_LABELS: Record<'kartu_hilang' | 'kartu_ketinggalan', string> = {
+  kartu_hilang: 'Kartu hilang',
+  kartu_ketinggalan: 'Kartu ketinggalan',
+};
+
+const MISSED_CARD_AUTO_DEACTIVATE_THRESHOLD = 3;
+
+apiRouter.post('/attendance/manual', requireAuth, requireRoles('admin', 'piket'), (req, res) => {
+  const studentId = Number(req.body?.student_id);
+  const { date: today, time } = getJakartaDateTime();
+  const rawDate = typeof req.body?.date === 'string' && req.body.date.trim() ? req.body.date.trim() : today;
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : today;
+  const status = typeof req.body?.status === 'string' ? req.body.status : '';
+  const rawReason = typeof req.body?.card_issue_reason === 'string' ? req.body.card_issue_reason.trim() : '';
+  const checkInTime =
+    typeof req.body?.check_in_time === 'string' && req.body.check_in_time.trim()
+      ? req.body.check_in_time.trim()
+      : null;
+  const checkOutTime =
+    typeof req.body?.check_out_time === 'string' && req.body.check_out_time.trim()
+      ? req.body.check_out_time.trim()
+      : null;
+  const rawNotes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 200) : '';
+
+  const validStatuses = ['hadir', 'terlambat', 'izin', 'sakit', 'alpa'];
+  const validCardReasons = ['', 'kartu_hilang', 'kartu_ketinggalan'];
+  if (!studentId || !validStatuses.includes(status)) {
+    res.status(400).json({ error: 'Student ID dan status valid wajib diisi.' });
+    return;
+  }
+  if (!validCardReasons.includes(rawReason)) {
+    res.status(400).json({ error: 'Pilihan keterangan kartu tidak valid.' });
+    return;
+  }
+
+  const cardIssueReason = rawReason as '' | 'kartu_hilang' | 'kartu_ketinggalan';
+
+  const student = db
+    .prepare(
+      'SELECT id, nisn, full_name, is_active, COALESCE(missed_card_count, 0) AS missed_card_count, COALESCE(deactivated_reason, \'\') AS deactivated_reason FROM students WHERE id = ?'
+    )
+    .get(studentId) as
+    | {
+        id: number;
+        nisn: string;
+        full_name: string;
+        is_active: number;
+        missed_card_count: number;
+        deactivated_reason: string;
+      }
+    | undefined;
+
+  if (!student) {
+    res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+    return;
+  }
+
+  // Normalize note so card issue reason is always clear in logs and reports
+  const cleanExtraNotes = rawNotes
+    .replace(/^(Kartu hilang|Kartu ketinggalan)(\s*-\s*)?/i, '')
+    .trim();
+  let finalNotes = rawNotes || 'Input Manual';
+  if (cardIssueReason) {
+    const label = CARD_ISSUE_LABELS[cardIssueReason];
+    finalNotes =
+      cleanExtraNotes && cleanExtraNotes.toLowerCase() !== 'input manual'
+        ? `${label} - ${cleanExtraNotes}`
+        : label;
+  }
+
+  const finalCheckIn =
+    (status === 'hadir' || status === 'terlambat') && !checkInTime ? time : checkInTime;
+
+  let nextMissedCount = Number(student.missed_card_count || 0);
+  let nextIsActive = Number(student.is_active ?? 1);
+  let nextDeactivatedReason = student.deactivated_reason || '';
+  let autoDeactivated = false;
+
+  db.exec('BEGIN TRANSACTION');
+  try {
+    const existingLog = db
+      .prepare('SELECT id, COALESCE(card_issue_reason, \'\') AS card_issue_reason FROM attendance_logs WHERE student_id = ? AND date = ?')
+      .get(studentId, date) as { id: number; card_issue_reason: string } | undefined;
+
+    const prevReason = existingLog?.card_issue_reason ?? '';
+    const wasMissed = prevReason === 'kartu_ketinggalan';
+    const isMissed = cardIssueReason === 'kartu_ketinggalan';
+
+    if (!wasMissed && isMissed) {
+      nextMissedCount = nextMissedCount + 1;
+    } else if (wasMissed && !isMissed) {
+      nextMissedCount = Math.max(0, nextMissedCount - 1);
+    }
+
+    if (isMissed && nextMissedCount >= MISSED_CARD_AUTO_DEACTIVATE_THRESHOLD) {
+      if (nextIsActive === 1) {
+        autoDeactivated = true;
+      }
+      nextIsActive = 0;
+      nextDeactivatedReason = 'auto_missed_card';
+    }
+
+    db.prepare(
+      `INSERT INTO attendance_logs (student_id, date, check_in_time, check_out_time, status, card_issue_reason, notes, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+       ON CONFLICT(student_id, date) DO UPDATE SET
+         check_in_time = excluded.check_in_time,
+         check_out_time = excluded.check_out_time,
+         status = excluded.status,
+         card_issue_reason = excluded.card_issue_reason,
+         notes = excluded.notes,
+         updated_at = datetime('now')`
+    ).run(studentId, date, finalCheckIn, checkOutTime, status, cardIssueReason, finalNotes);
+
+    if (
+      nextMissedCount !== Number(student.missed_card_count || 0) ||
+      nextIsActive !== Number(student.is_active ?? 1) ||
+      nextDeactivatedReason !== (student.deactivated_reason || '')
+    ) {
+      db.prepare(
+        'UPDATE students SET missed_card_count = ?, is_active = ?, deactivated_reason = ? WHERE id = ?'
+      ).run(nextMissedCount, nextIsActive, nextDeactivatedReason, studentId);
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    console.error('Failed to save manual attendance:', err);
+    res.status(500).json({ error: 'Gagal menyimpan absensi manual.' });
+    return;
+  }
+
+  broadcastEvent({
+    type: 'attendance:updated',
+    payload: { studentId, date, status, cardIssueReason, autoDeactivated },
+  });
+
+  void mirrorAbsensiToSupabase({
+    siswa_id: studentId,
+    nisn: student.nisn,
+    tanggal: date,
+    jam_masuk: finalCheckIn,
+    jam_pulang: checkOutTime,
+    status,
+    card_issue_reason: cardIssueReason,
+    keterangan: finalNotes,
+  });
+  if (
+    nextMissedCount !== Number(student.missed_card_count || 0) ||
+    nextIsActive !== Number(student.is_active ?? 1)
+  ) {
+    void syncStudentToSupabase(studentId);
+  }
+
+  res.json({
+    saved: true,
+    student_id: studentId,
+    date,
+    status,
+    card_issue_reason: cardIssueReason,
+    notes: finalNotes,
+    check_in_time: finalCheckIn,
+    check_out_time: checkOutTime,
+    missed_card_count: nextMissedCount,
+    is_active: nextIsActive === 1,
+    auto_deactivated: autoDeactivated,
+    deactivated_reason: nextDeactivatedReason,
+  });
+});
+
+apiRouter.get('/attendance/reports', requireAuth, (req, res) => {
+  const { date: today } = getJakartaDateTime();
+  const startDate = typeof req.query.startDate === 'string' && req.query.startDate ? req.query.startDate : today;
+  const endDate = typeof req.query.endDate === 'string' && req.query.endDate ? req.query.endDate : today;
+  const classId = req.query.classId ? Number(req.query.classId) : null;
+  const status = typeof req.query.status === 'string' && req.query.status ? req.query.status : '';
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const isPrintAll = req.query.printAll === '1';
+  const { page, limit, offset } = isPrintAll
+    ? { page: 1, limit: 2000, offset: 0 }
+    : parsePagination(req, 15, 100);
+
+  let whereClause = 'WHERE a.date >= ? AND a.date <= ?';
+  const params: Array<string | number> = [startDate, endDate];
+
+  if (classId) {
+    whereClause += ' AND s.class_id = ?';
+    params.push(classId);
+  }
+  if (status) {
+    whereClause += ' AND a.status = ?';
+    params.push(status);
+  }
+  if (search) {
+    whereClause += ' AND (LOWER(s.full_name) LIKE ? OR LOWER(s.nisn) LIKE ?)';
+    const pat = `%${search}%`;
+    params.push(pat, pat);
+  }
+
+  const statsRow = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+              SUM(CASE WHEN a.status = 'hadir' THEN 1 ELSE 0 END) AS hadir,
+              SUM(CASE WHEN a.status = 'terlambat' THEN 1 ELSE 0 END) AS terlambat,
+              SUM(CASE WHEN a.status IN ('izin', 'sakit') THEN 1 ELSE 0 END) AS izin_sakit,
+              SUM(CASE WHEN a.status = 'alpa' THEN 1 ELSE 0 END) AS alpa
+       FROM attendance_logs a
+       JOIN students s ON s.id = a.student_id
+       ${whereClause}`
+    )
+    .get(...params) as {
+    total: number;
+    hadir: number | null;
+    terlambat: number | null;
+    izin_sakit: number | null;
+    alpa: number | null;
+  };
+
+  const total = statsRow.total || 0;
+
+  const records = db
+    .prepare(
+      `SELECT a.id, a.date, a.check_in_time, a.check_out_time, a.status, a.notes,
+              s.nisn, s.full_name, COALESCE(c.class_name, '-') AS class_name
+       FROM attendance_logs a
+       JOIN students s ON s.id = a.student_id
+       LEFT JOIN classes c ON c.id = s.class_id
+       ${whereClause}
+       ORDER BY a.date DESC, c.class_name ASC, s.full_name ASC
+       LIMIT ? OFFSET ?`
+    )
+    .all(...params, limit, offset);
+
+  res.json({
+    startDate,
+    endDate,
+    stats: {
+      total,
+      hadir: Number(statsRow.hadir || 0),
+      terlambat: Number(statsRow.terlambat || 0),
+      izinSakit: Number(statsRow.izin_sakit || 0),
+      alpa: Number(statsRow.alpa || 0),
+    },
+    records,
+    pagination: buildPaginationMeta(page, limit, total),
+  });
+});
+
+// Optimized per-student attendance summary: paginates students in SQL first, then aggregates only those IDs
+function buildStudentAttendanceSummary(
+  startDate: string,
+  endDate: string,
+  classId: number | null,
+  search: string,
+  paging?: { page: number; limit: number; offset: number }
+) {
+  const periodInfo = countEffectiveSchoolDays(startDate, endDate);
+
+  let whereClause = 'WHERE 1=1';
+  const stuParams: Array<string | number> = [];
+  if (classId) {
+    whereClause += ' AND s.class_id = ?';
+    stuParams.push(classId);
+  }
+  if (search) {
+    whereClause += ' AND (LOWER(s.full_name) LIKE ? OR LOWER(s.nisn) LIKE ?)';
+    const pat = `%${search}%`;
+    stuParams.push(pat, pat);
+  }
+
+  const totalStudents = (
+    db.prepare(`SELECT COUNT(*) AS count FROM students s ${whereClause}`).get(...stuParams) as { count: number }
+  ).count;
+
+  let stuQuery = `
+    SELECT s.id AS student_id, s.nisn, s.full_name,
+           COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name
+    FROM students s
+    LEFT JOIN classes c ON c.id = s.class_id
+    ${whereClause}
+    ORDER BY c.class_name ASC, s.full_name ASC
+  `;
+
+  const studentsList = (
+    paging
+      ? db.prepare(`${stuQuery} LIMIT ? OFFSET ?`).all(...stuParams, paging.limit, paging.offset)
+      : db.prepare(stuQuery).all(...stuParams)
+  ) as Array<{
+    student_id: number;
+    nisn: string;
+    full_name: string;
+    class_name: string;
+  }>;
+
+  const perStudentMap = new Map<
+    number,
+    { hadir: number; terlambat: number; izin: number; sakit: number; alpa: number; recordedCount: number }
+  >();
+
+  // Query attendance_logs in safe batches to avoid SQLite parameter limits for 800+ students
+  if (studentsList.length > 0 && periodInfo.effectiveDates.length > 0) {
+    const studentIds = studentsList.map((s) => s.student_id);
+    const effectiveSet = new Set(periodInfo.effectiveDates);
+    const BATCH_SIZE = 400;
+
+    for (let i = 0; i < studentIds.length; i += BATCH_SIZE) {
+      const batchIds = studentIds.slice(i, i + BATCH_SIZE);
+      const idPlaceholders = batchIds.map(() => '?').join(',');
+      const logs = db
+        .prepare(
+          `SELECT student_id, date, status
+           FROM attendance_logs
+           WHERE date >= ? AND date <= ? AND student_id IN (${idPlaceholders})`
+        )
+        .all(startDate, endDate, ...batchIds) as Array<{ student_id: number; date: string; status: string }>;
+
+      for (const log of logs) {
+        if (!effectiveSet.has(log.date)) continue;
+        let bucket = perStudentMap.get(log.student_id);
+        if (!bucket) {
+          bucket = { hadir: 0, terlambat: 0, izin: 0, sakit: 0, alpa: 0, recordedCount: 0 };
+          perStudentMap.set(log.student_id, bucket);
+        }
+        bucket.recordedCount++;
+        if (log.status === 'hadir') bucket.hadir++;
+        else if (log.status === 'terlambat') bucket.terlambat++;
+        else if (log.status === 'izin') bucket.izin++;
+        else if (log.status === 'sakit') bucket.sakit++;
+        else if (log.status === 'alpa') bucket.alpa++;
+      }
+    }
+  }
+
+  const summary = studentsList.map((stu) => {
+    const bucket = perStudentMap.get(stu.student_id);
+    const hadir = bucket?.hadir ?? 0;
+    const terlambat = bucket?.terlambat ?? 0;
+    const izin = bucket?.izin ?? 0;
+    const sakit = bucket?.sakit ?? 0;
+    const alpa = bucket?.alpa ?? 0;
+    const recordedCount = bucket?.recordedCount ?? 0;
+    const belumAbsen = Math.max(0, periodInfo.effectiveDays - recordedCount);
+    const totalMasuk = hadir + terlambat;
+    const percentage =
+      periodInfo.effectiveDays > 0 ? Math.round((totalMasuk / periodInfo.effectiveDays) * 100) : 0;
+
+    return {
+      ...stu,
+      effective_days: periodInfo.effectiveDays,
+      hadir,
+      terlambat,
+      izin,
+      sakit,
+      alpa,
+      belum_absen: belumAbsen,
+      total_masuk: totalMasuk,
+      percentage,
+    };
+  });
+
+  return {
+    startDate,
+    endDate,
+    effectiveDays: periodInfo.effectiveDays,
+    holidayDays: periodInfo.holidayDays,
+    totalCalendarDays: periodInfo.totalCalendarDays,
+    summary,
+    pagination: paging
+      ? buildPaginationMeta(paging.page, paging.limit, totalStudents)
+      : buildPaginationMeta(1, Math.max(1, totalStudents), totalStudents),
+  };
+}
+
+apiRouter.get('/attendance/summary', requireAuth, (req, res) => {
+  const { date: today } = getJakartaDateTime();
+  const startDate = typeof req.query.startDate === 'string' && req.query.startDate ? req.query.startDate : today;
+  const endDate = typeof req.query.endDate === 'string' && req.query.endDate ? req.query.endDate : today;
+  const classId = req.query.classId ? Number(req.query.classId) : null;
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const isPrintAll = req.query.printAll === '1';
+  const paging = isPrintAll ? undefined : parsePagination(req, 10, 100);
+
+  res.json(buildStudentAttendanceSummary(startDate, endDate, classId, search, paging));
+});
+
+apiRouter.get('/attendance/export', requireAuth, (req, res) => {
+  const { date: today } = getJakartaDateTime();
+  const startDate = typeof req.query.startDate === 'string' && req.query.startDate ? req.query.startDate : today;
+  const endDate = typeof req.query.endDate === 'string' && req.query.endDate ? req.query.endDate : today;
+  const classId = req.query.classId ? Number(req.query.classId) : null;
+  const status = typeof req.query.status === 'string' && req.query.status ? req.query.status : '';
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const mode = req.query.mode === 'summary' ? 'summary' : 'logs';
+
+  if (mode === 'summary') {
+    const result = buildStudentAttendanceSummary(startDate, endDate, classId, search);
+    const headers = [
+      'NISN',
+      'Nama Siswa',
+      'Kelas',
+      'Hari Efektif',
+      'Hadir Tepat Waktu',
+      'Terlambat',
+      'Total Masuk',
+      'Izin',
+      'Sakit',
+      'Alpa',
+      'Belum Absen',
+      'Persentase Kehadiran (%)',
+    ];
+    const lines = [headers.map(csvSafeCell).join(',')];
+
+    for (const row of result.summary) {
+      lines.push(
+        [
+          row.nisn,
+          row.full_name,
+          row.class_name,
+          row.effective_days,
+          row.hadir,
+          row.terlambat,
+          row.total_masuk,
+          row.izin,
+          row.sakit,
+          row.alpa,
+          row.belum_absen,
+          `${row.percentage}%`,
+        ]
+          .map(csvSafeCell)
+          .join(',')
+      );
+    }
+
+    const csvContent = '\uFEFF' + lines.join('\r\n');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="rekap-total-siswa-${startDate}-sd-${endDate}.csv"`);
+    res.send(csvContent);
+    return;
+  }
+
+  let query = `
+    SELECT a.date, s.nisn, s.full_name, COALESCE(c.class_name, '-') AS class_name,
+           COALESCE(s.rfid_uid, '-') AS rfid_uid,
+           COALESCE(a.check_in_time, '-') AS check_in_time,
+           COALESCE(a.check_out_time, '-') AS check_out_time,
+           a.status, a.notes
+    FROM attendance_logs a
+    JOIN students s ON s.id = a.student_id
+    LEFT JOIN classes c ON c.id = s.class_id
+    WHERE a.date >= ? AND a.date <= ?
+  `;
+  const params: Array<string | number> = [startDate, endDate];
+
+  if (classId) {
+    query += ' AND s.class_id = ?';
+    params.push(classId);
+  }
+  if (status) {
+    query += ' AND a.status = ?';
+    params.push(status);
+  }
+  if (search) {
+    query += ' AND (LOWER(s.full_name) LIKE ? OR LOWER(s.nisn) LIKE ?)';
+    const pat = `%${search}%`;
+    params.push(pat, pat);
+  }
+  query += ' ORDER BY a.date DESC, c.class_name ASC, s.full_name ASC';
+
+  const rows = db.prepare(query).all(...params) as Array<Record<string, unknown>>;
+
+  const headers = ['Tanggal', 'NISN', 'Nama Siswa', 'Kelas', 'RFID UID', 'Jam Masuk', 'Jam Pulang', 'Status', 'Keterangan'];
+  const lines = [headers.map(csvSafeCell).join(',')];
+
+  for (const row of rows) {
+    lines.push(
+      [
+        row.date,
+        row.nisn,
+        row.full_name,
+        row.class_name,
+        row.rfid_uid,
+        row.check_in_time,
+        row.check_out_time,
+        String(row.status || '').toUpperCase(),
+        row.notes,
+      ]
+        .map(csvSafeCell)
+        .join(',')
+    );
+  }
+
+  const csvContent = '\uFEFF' + lines.join('\r\n');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="rekap-absensi-${startDate}-sd-${endDate}.csv"`);
+  res.send(csvContent);
+});
+
+// ==========================================
+// 6. ANALITIK & GRAFIK (SINGLE GROUPED QUERY)
+// ==========================================
+apiRouter.get('/analytics', requireAuth, (_req, res) => {
+  const dateKeys: string[] = [];
+  const dayMap = new Map<
+    string,
+    { date: string; hadir: number; terlambat: number; izin: number; sakit: number; alpa: number }
+  >();
+
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(Date.now() - i * 86400000);
+    const dateStr = getJakartaDateTime(d).date;
+    dateKeys.push(dateStr);
+    dayMap.set(dateStr, { date: dateStr, hadir: 0, terlambat: 0, izin: 0, sakit: 0, alpa: 0 });
+  }
+
+  const startDate = dateKeys[0];
+  const endDate = dateKeys[dateKeys.length - 1];
+
+  // Single SQL query instead of 7 separate per-day queries
+  const trendRows = db
+    .prepare(
+      `SELECT date, status, COUNT(*) AS count
+       FROM attendance_logs
+       WHERE date >= ? AND date <= ?
+       GROUP BY date, status`
+    )
+    .all(startDate, endDate) as Array<{ date: string; status: string; count: number }>;
+
+  for (const row of trendRows) {
+    const entry = dayMap.get(row.date);
+    if (entry && row.status in entry) {
+      entry[row.status as keyof typeof entry] = row.count as never;
+    }
+  }
+
+  const days = dateKeys.map((k) => dayMap.get(k)!);
+
+  const classBreakdown = db
+    .prepare(
+      `SELECT c.id, c.class_name,
+              COUNT(DISTINCT s.id) AS total_students,
+              SUM(CASE WHEN a.status = 'hadir' THEN 1 ELSE 0 END) AS hadir_count,
+              SUM(CASE WHEN a.status = 'terlambat' THEN 1 ELSE 0 END) AS terlambat_count,
+              SUM(CASE WHEN a.status IN ('izin', 'sakit') THEN 1 ELSE 0 END) AS izin_sakit_count,
+              SUM(CASE WHEN a.status = 'alpa' THEN 1 ELSE 0 END) AS alpa_count
+       FROM classes c
+       LEFT JOIN students s ON s.class_id = c.id
+       LEFT JOIN attendance_logs a ON a.student_id = s.id AND a.date >= ?
+       GROUP BY c.id
+       ORDER BY c.class_name ASC`
+    )
+    .all(startDate);
+
+  res.json({ dailyTrend: days, classBreakdown });
+});
+
+// ==========================================
+// 7. DATA USER (ADMIN ONLY, PAGINATED)
+// ==========================================
+apiRouter.get('/users', requireAuth, requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const { page, limit, offset } = parsePagination(req, 10, 100);
+
+  let whereClause = 'WHERE 1=1';
+  const params: Array<string | number> = [];
+  if (search) {
+    whereClause += ' AND (LOWER(name) LIKE ? OR LOWER(email) LIKE ?)';
+    const pat = `%${search}%`;
+    params.push(pat, pat);
+  }
+
+  const total = (
+    db.prepare(`SELECT COUNT(*) AS count FROM users ${whereClause}`).get(...params) as { count: number }
+  ).count;
+
+  const users = db
+    .prepare(
+      `SELECT id, name, email, role, COALESCE(phone, '') AS phone, created_at
+       FROM users
+       ${whereClause}
+       ORDER BY role ASC, name ASC
+       LIMIT ? OFFSET ?`
+    )
+    .all(...params, limit, offset);
+
+  res.json({
+    users,
+    pagination: buildPaginationMeta(page, limit, total),
+  });
+});
+
+function parseStaffRole(raw: unknown): StaffRole {
+  if (raw === 'admin' || raw === 'piket') return raw;
+  return 'teacher';
+}
+
+function sanitizePhone(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[^\d+\-\s]/g, '').trim().slice(0, 24);
+}
+
+apiRouter.post('/users', requireAuth, requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const role = parseStaffRole(req.body?.role);
+  const phone = sanitizePhone(req.body?.phone);
+
+  if (!name || !email || password.length < 6) {
+    res.status(400).json({ error: 'Nama, email, dan password minimal 6 karakter wajib diisi.' });
+    return;
+  }
+
+  try {
+    const result = db
+      .prepare('INSERT INTO users (name, email, password_hash, role, phone) VALUES (?, ?, ?, ?, ?)')
+      .run(name, email, hashPassword(password), role, phone);
+    const newUserId = Number(result.lastInsertRowid);
+    void syncUserToSupabase(newUserId);
+    res.status(201).json({ id: newUserId, name, email, role, phone });
+  } catch {
+    res.status(409).json({ error: 'Email sudah terdaftar.' });
+  }
+});
+
+apiRouter.put('/users/:id', requireAuth, requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const id = Number(req.params.id);
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const role = parseStaffRole(req.body?.role);
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const phone = sanitizePhone(req.body?.phone);
+
+  if (!Number.isInteger(id) || id <= 0 || !name || !email) {
+    res.status(400).json({ error: 'Nama dan email wajib diisi.' });
+    return;
+  }
+
+  const targetUser = db.prepare('SELECT id, email, role FROM users WHERE id = ?').get(id) as
+    | { id: number; email: string; role: StaffRole }
+    | undefined;
+  if (!targetUser) {
+    res.status(404).json({ error: 'User tidak ditemukan.' });
+    return;
+  }
+
+  // Prevent demoting the last remaining Administrator account
+  if (targetUser.role === 'admin' && role !== 'admin') {
+    const adminCount = (
+      db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'").get() as { cnt: number }
+    ).cnt;
+    if (adminCount <= 1) {
+      res.status(400).json({ error: 'Minimal harus tersisa satu akun Administrator aktif.' });
+      return;
+    }
+  }
+
+  try {
+    if (password.length > 0) {
+      if (password.length < 6) {
+        res.status(400).json({ error: 'Password baru minimal 6 karakter.' });
+        return;
+      }
+      db.prepare('UPDATE users SET name = ?, email = ?, role = ?, phone = ?, password_hash = ? WHERE id = ?').run(
+        name,
+        email,
+        role,
+        phone,
+        hashPassword(password),
+        id
+      );
+    } else {
+      db.prepare('UPDATE users SET name = ?, email = ?, role = ?, phone = ? WHERE id = ?').run(
+        name,
+        email,
+        role,
+        phone,
+        id
+      );
+    }
+    void syncUserToSupabase(id, targetUser.email);
+    res.json({ id, name, email, role, phone });
+  } catch {
+    res.status(409).json({ error: 'Email bentrok dengan user lain.' });
+  }
+});
+
+apiRouter.delete('/users/:id', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID user tidak valid.' });
+    return;
+  }
+  if (req.user?.id === id) {
+    res.status(400).json({ error: 'Tidak dapat menghapus akun yang sedang login.' });
+    return;
+  }
+  const prev = db.prepare('SELECT email FROM users WHERE id = ?').get(id) as { email: string } | undefined;
+  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  if (prev?.email) {
+    void deleteUserFromSupabase(prev.email);
+  }
+  res.json({ deleted: true });
+});
+
+// ==========================================
+// 8. PENGATURAN ABSENSI & KELOLA MENU
+// ==========================================
+apiRouter.get('/settings', requireAuth, (req: AuthRequest, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const settings = db
+    .prepare('SELECT school_name, check_in_limit, check_out_start FROM settings WHERE id = 1')
+    .get() as { school_name: string; check_in_limit: string; check_out_start: string };
+  const schoolDays = getSchoolDays();
+  const holidays = db
+    .prepare('SELECT id, date, name, category FROM holidays ORDER BY date ASC')
+    .all();
+
+  if (req.user?.role === 'admin') {
+    const tokenInfo = getActiveDeviceToken();
+    res.json({
+      ...settings,
+      school_days: schoolDays,
+      holidays,
+      device_token: tokenInfo.token,
+      token_from_env: tokenInfo.fromEnv,
+    });
+    return;
+  }
+  res.json({ ...settings, school_days: schoolDays, holidays });
+});
+
+apiRouter.put('/settings', requireAuth, requireAdmin, (req, res) => {
+  const schoolName = typeof req.body?.school_name === 'string' ? req.body.school_name.trim() : '';
+  const checkInLimit = typeof req.body?.check_in_limit === 'string' ? req.body.check_in_limit.trim() : '';
+  const checkOutStart = typeof req.body?.check_out_start === 'string' ? req.body.check_out_start.trim() : '';
+  const rawSchoolDays = Array.isArray(req.body?.school_days)
+    ? req.body.school_days.filter((d: unknown): d is number => typeof d === 'number' && d >= 0 && d <= 6)
+    : getSchoolDays();
+
+  const timePattern = /^\d{2}:\d{2}$/;
+  if (!schoolName || !timePattern.test(checkInLimit) || !timePattern.test(checkOutStart)) {
+    res.status(400).json({ error: 'Format jam harus HH:MM (misal 07:15) dan nama sekolah wajib diisi.' });
+    return;
+  }
+
+  db.prepare(
+    'UPDATE settings SET school_name = ?, check_in_limit = ?, check_out_start = ?, school_days = ? WHERE id = 1'
+  ).run(schoolName, checkInLimit, checkOutStart, JSON.stringify(rawSchoolDays));
+
+  invalidateScheduleCache();
+  void syncSettingsToSupabase();
+
+  res.json({
+    school_name: schoolName,
+    check_in_limit: checkInLimit,
+    check_out_start: checkOutStart,
+    school_days: rawSchoolDays,
+  });
+});
+
+apiRouter.post('/holidays', requireAuth, requireAdmin, (req, res) => {
+  const date = typeof req.body?.date === 'string' ? req.body.date.trim() : '';
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const category = ['nasional', 'sekolah', 'dapodik'].includes(req.body?.category)
+    ? String(req.body.category)
+    : 'dapodik';
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !name) {
+    res.status(400).json({ error: 'Tanggal (YYYY-MM-DD) dan nama hari libur wajib diisi.' });
+    return;
+  }
+
+  try {
+    const result = db
+      .prepare('INSERT INTO holidays (date, name, category) VALUES (?, ?, ?)')
+      .run(date, name, category);
+    const newHolId = Number(result.lastInsertRowid);
+    void syncHolidayToSupabase(newHolId);
+    res.status(201).json({ id: newHolId, date, name, category });
+  } catch {
+    res.status(409).json({ error: 'Tanggal libur ini sudah terdaftar.' });
+  }
+});
+
+apiRouter.delete('/holidays/:id', requireAuth, requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID hari libur tidak valid.' });
+    return;
+  }
+  const prev = db.prepare('SELECT date FROM holidays WHERE id = ?').get(id) as { date: string } | undefined;
+  db.prepare('DELETE FROM holidays WHERE id = ?').run(id);
+  if (prev?.date) {
+    void deleteHolidayFromSupabase(prev.date);
+  }
+  res.json({ deleted: true });
+});
+
+apiRouter.post('/settings/rotate-token', requireAuth, requireAdmin, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const newToken = crypto.randomBytes(16).toString('hex');
+  db.prepare('UPDATE settings SET device_token = ? WHERE id = 1').run(newToken);
+  const tokenInfo = getActiveDeviceToken();
+  res.json({ device_token: tokenInfo.token, token_from_env: tokenInfo.fromEnv });
+});
+
+apiRouter.get('/menu', requireAuth, (_req, res) => {
+  const row = db.prepare('SELECT menu_config FROM settings WHERE id = 1').get() as
+    | { menu_config: string }
+    | undefined;
+  let items: MenuItemConfig[] = DEFAULT_MENU_CONFIG;
+  if (row?.menu_config) {
+    try {
+      items = JSON.parse(row.menu_config) as MenuItemConfig[];
+    } catch {
+      items = DEFAULT_MENU_CONFIG;
+    }
+  }
+  res.json({ items: items.sort((a, b) => a.order - b.order) });
+});
+
+apiRouter.put('/menu', requireAuth, requireAdmin, (req, res) => {
+  const items = Array.isArray(req.body?.items) ? (req.body.items as MenuItemConfig[]) : null;
+  if (!items || items.length === 0) {
+    res.status(400).json({ error: 'Konfigurasi menu tidak valid.' });
+    return;
+  }
+
+  const validStaffRoles: StaffRole[] = ['admin', 'piket', 'teacher'];
+  const sanitized = items.map((item, idx) => ({
+    id: String(item.id),
+    label: String(item.label || item.id).trim().slice(0, 40),
+    icon: String(item.icon || 'LayoutGrid'),
+    visible: Boolean(item.visible),
+    order: idx + 1,
+    roles: Array.isArray(item.roles)
+      ? item.roles.filter((r): r is StaffRole => validStaffRoles.includes(r as StaffRole))
+      : (['admin', 'piket', 'teacher'] as StaffRole[]),
+  }));
+
+  db.prepare('UPDATE settings SET menu_config = ? WHERE id = 1').run(JSON.stringify(sanitized));
+  res.json({ items: sanitized });
+});
+
+// ======================== ANNOUNCEMENTS (ADMIN CRUD) ========================
+
+const VALID_ANNOUNCEMENT_CATEGORIES = ['umum', 'penting', 'akademik', 'kegiatan'] as const;
+type AnnouncementCategory = (typeof VALID_ANNOUNCEMENT_CATEGORIES)[number];
+
+function parseAnnouncementCategory(raw: unknown): AnnouncementCategory {
+  if (typeof raw === 'string' && (VALID_ANNOUNCEMENT_CATEGORIES as readonly string[]).includes(raw)) {
+    return raw as AnnouncementCategory;
+  }
+  return 'umum';
+}
+
+apiRouter.get('/announcements', requireAuth, requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const status = typeof req.query.status === 'string' ? req.query.status : 'all';
+
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (status === 'active') {
+    clauses.push('is_active = 1');
+  } else if (status === 'inactive') {
+    clauses.push('is_active = 0');
+  }
+
+  if (search) {
+    clauses.push('(LOWER(title) LIKE ? OR LOWER(content) LIKE ?)');
+    params.push(`%${search}%`, `%${search}%`);
+  }
+
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const rows = db
+    .prepare(
+      `SELECT id, title, content, category, is_active, created_by_name, created_at, updated_at
+       FROM announcements
+       ${whereSql}
+       ORDER BY is_active DESC, updated_at DESC, id DESC`
+    )
+    .all(...params) as Array<{
+    id: number;
+    title: string;
+    content: string;
+    category: AnnouncementCategory;
+    is_active: number;
+    created_by_name: string;
+    created_at: string;
+    updated_at: string;
+  }>;
+
+  const summaryRow = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active,
+         SUM(CASE WHEN is_active = 1 AND category = 'penting' THEN 1 ELSE 0 END) AS important,
+         SUM(CASE WHEN is_active = 0 THEN 1 ELSE 0 END) AS hidden
+       FROM announcements`
+    )
+    .get() as {
+    total: number;
+    active: number | null;
+    important: number | null;
+    hidden: number | null;
+  };
+
+  res.json({
+    items: rows.map((row) => ({
+      ...row,
+      is_active: row.is_active === 1,
+    })),
+    summary: {
+      total: Number(summaryRow?.total ?? 0),
+      active: Number(summaryRow?.active ?? 0),
+      important: Number(summaryRow?.important ?? 0),
+      hidden: Number(summaryRow?.hidden ?? 0),
+    },
+  });
+});
+
+apiRouter.post('/announcements', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+  const category = parseAnnouncementCategory(req.body?.category);
+  const isActive = req.body?.is_active === false ? 0 : 1;
+
+  if (title.length < 3 || title.length > 140) {
+    res.status(400).json({ error: 'Judul pengumuman wajib 3 sampai 140 karakter.' });
+    return;
+  }
+  if (content.length < 5 || content.length > 1500) {
+    res.status(400).json({ error: 'Isi pengumuman wajib 5 sampai 1500 karakter.' });
+    return;
+  }
+
+  const nowInfo = getJakartaDateTime();
+  const nowStamp = `${nowInfo.date} ${nowInfo.time}`;
+  const authorId = req.user?.id ?? null;
+  const authorName = req.user?.name || 'Administrator';
+
+  const result = db
+    .prepare(
+      `INSERT INTO announcements (title, content, category, is_active, created_by, created_by_name, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(title, content, category, isActive, authorId, authorName, nowStamp, nowStamp);
+
+  const newAnnouncementId = Number(result.lastInsertRowid);
+  await syncAnnouncementToSupabase(newAnnouncementId);
+
+  const created = db
+    .prepare(
+      `SELECT id, title, content, category, is_active, created_by_name, created_at, updated_at
+       FROM announcements
+       WHERE id = ?`
+    )
+    .get(newAnnouncementId) as {
+    id: number;
+    title: string;
+    content: string;
+    category: AnnouncementCategory;
+    is_active: number;
+    created_by_name: string;
+    created_at: string;
+    updated_at: string;
+  };
+
+  res.status(201).json({
+    item: {
+      ...created,
+      is_active: created.is_active === 1,
+    },
+  });
+});
+
+apiRouter.put('/announcements/:id', requireAuth, requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID pengumuman tidak valid.' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT id FROM announcements WHERE id = ?').get(id) as { id: number } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Pengumuman tidak ditemukan.' });
+    return;
+  }
+
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+  const category = parseAnnouncementCategory(req.body?.category);
+  const isActive = req.body?.is_active === false ? 0 : 1;
+
+  if (title.length < 3 || title.length > 140) {
+    res.status(400).json({ error: 'Judul pengumuman wajib 3 sampai 140 karakter.' });
+    return;
+  }
+  if (content.length < 5 || content.length > 1500) {
+    res.status(400).json({ error: 'Isi pengumuman wajib 5 sampai 1500 karakter.' });
+    return;
+  }
+
+  const nowInfo = getJakartaDateTime();
+  const nowStamp = `${nowInfo.date} ${nowInfo.time}`;
+
+  db.prepare(
+    `UPDATE announcements
+     SET title = ?, content = ?, category = ?, is_active = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(title, content, category, isActive, nowStamp, id);
+
+  await syncAnnouncementToSupabase(id);
+
+  const updated = db
+    .prepare(
+      `SELECT id, title, content, category, is_active, created_by_name, created_at, updated_at
+       FROM announcements
+       WHERE id = ?`
+    )
+    .get(id) as {
+    id: number;
+    title: string;
+    content: string;
+    category: AnnouncementCategory;
+    is_active: number;
+    created_by_name: string;
+    created_at: string;
+    updated_at: string;
+  };
+
+  res.json({
+    item: {
+      ...updated,
+      is_active: updated.is_active === 1,
+    },
+  });
+});
+
+apiRouter.delete('/announcements/:id', requireAuth, requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID pengumuman tidak valid.' });
+    return;
+  }
+
+  const result = db.prepare('DELETE FROM announcements WHERE id = ?').run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Pengumuman tidak ditemukan.' });
+    return;
+  }
+
+  await deleteAnnouncementFromSupabase(id);
+  res.json({ deleted: true });
+});

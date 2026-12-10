@@ -1,0 +1,6 @@
+{
+  "name": "SiAbsen RFID — SMAN 1 Lumbung",
+  "description": "Sistem Absensi Siswa Berbasis RFID dengan Live Monitoring, Manajemen Kartu, dan Rekap Laporan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
