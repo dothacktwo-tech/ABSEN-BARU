@@ -30,6 +30,7 @@ import type {
   PaginationMeta,
   TapEvent,
 } from '../types';
+import { AbsentStudentsPanel } from './AbsentStudentsPanel';
 import { Pagination } from './Pagination';
 import { DashboardSkeleton, TableSkeletonRows } from './Skeleton';
 import { StatusTag } from './StatusTag';
@@ -96,7 +97,7 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
   const wsRefreshTimerRef = useRef<number | undefined>(undefined);
 
   const loadDashboard = useCallback(
-    async (silent = false) => {
+    async (silent = false, forceRefresh = false) => {
       if (!silent) {
         setLogsLoading(true);
       }
@@ -105,6 +106,9 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
           logsPage: String(logsPage),
           logsLimit: String(logsLimit),
         });
+        if (forceRefresh) {
+          params.set('refresh', '1');
+        }
         const dash = await apiFetch<DashboardResponse>(`/api/dashboard?${params.toString()}`);
         setData(dash);
       } catch (err) {
@@ -156,7 +160,8 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
     setSimUid(cleaned);
     setSimLoading(true);
     try {
-      const json = await processRfidTapDirect(cleaned, { simulated: false });
+      // Strictly simulated preview: never writes to Supabase or Live Monitoring feed
+      const json = await processRfidTapDirect(cleaned, { simulated: true });
       setSimResult({
         ok: json.ok,
         status: json.status,
@@ -167,9 +172,6 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
         message: json.message,
         late_detail: json.late_detail ?? null,
       });
-      if (json.ok) {
-        await loadDashboard(true);
-      }
     } catch (err) {
       setSimResult({
         ok: false,
@@ -279,6 +281,26 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {(() => {
+              const checkOutStart = data?.settings?.check_out_start || '14:00';
+              const serverHHMM = (data?.serverTime || '').slice(0, 5);
+              const isCheckOutOpen = Boolean(serverHHMM && serverHHMM >= checkOutStart);
+              return (
+                <div className="inline-flex items-center gap-2 rounded-xl border border-white/25 bg-white/15 backdrop-blur-xs px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap tabular-nums">
+                  <span
+                    className={`h-2 w-2 rounded-full shrink-0 ${
+                      isCheckOutOpen ? 'bg-emerald-300' : 'bg-sky-200'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {isCheckOutOpen
+                      ? `Absen Pulang Dibuka (≥ ${checkOutStart})`
+                      : `Absen Pulang Mulai ${checkOutStart} WIB`}
+                  </span>
+                </div>
+              );
+            })()}
             <div className="inline-flex items-center gap-2 rounded-xl border border-white/25 bg-white/15 backdrop-blur-xs px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap">
               <span
                 className={`h-2 w-2 rounded-full shrink-0 ${wsConnected ? 'bg-emerald-300' : 'bg-amber-300'}`}
@@ -288,7 +310,7 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
             </div>
             <button
               type="button"
-              onClick={() => void loadDashboard()}
+              onClick={() => void loadDashboard(false, true)}
               className="inline-flex items-center justify-center gap-2 rounded-xl bg-white hover:bg-sky-50 px-4 py-2 text-xs font-bold text-sky-700 shadow-xs transition-colors whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${logsLoading ? 'animate-spin' : ''}`} />
@@ -354,6 +376,18 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
                 className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 transition-all duration-300"
                 style={{ width: `${attendancePct}%` }}
               />
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-2 text-[11.5px] text-slate-500 tabular-nums">
+              <span>
+                Sudah Pulang:{' '}
+                <strong className="font-semibold text-emerald-700">{kpis.sudahPulang ?? 0}</strong>
+              </span>
+              <span>
+                Belum:{' '}
+                <strong className="font-semibold text-slate-700">
+                  {kpis.belumPulang ?? Math.max(0, kpis.hadirHariIni - (kpis.sudahPulang ?? 0))}
+                </strong>
+              </span>
             </div>
           </div>
         </div>
@@ -835,6 +869,19 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
           }}
         />
       </section>
+
+      {/* Daftar Siswa Belum Melakukan Absensi (Khusus Admin & Guru Piket / Operator) */}
+      {canOperate && (
+        <AbsentStudentsPanel
+          schoolName={data?.settings?.school_name || 'SMAN 1 Lumbung'}
+          todayDate={data?.today}
+          dayStatus={data?.dayStatus}
+          totalStudents={kpis.totalStudents}
+          hadirHariIni={kpis.hadirHariIni}
+          belumAbsenCount={kpis.belumAbsen}
+          onNavigateManual={onNavigate ? () => onNavigate('manual') : undefined}
+        />
+      )}
     </div>
   );
 }

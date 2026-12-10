@@ -146,7 +146,11 @@ export function resolveKioskAudioFeedback(payload: {
     action === 'cooldown' ||
     action === 'already_out' ||
     action === 'before_checkout' ||
-    (status === 'rejected' && messageLower.includes('sudah absen'))
+    action === 'duplicate' ||
+    action === 'early_checkout' ||
+    action === 'non_present_status' ||
+    (status === 'rejected' &&
+      (messageLower.includes('sudah absen') || messageLower.includes('sudah melakukan absen')))
   ) {
     return {
       tone: 'warning',

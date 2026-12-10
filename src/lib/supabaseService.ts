@@ -51,7 +51,8 @@ const COLS = {
     'id, nisn, username, nama, jenis_kelamin, kelas, rfid_uid, no_hp_ortu, aktif, kartu_ketinggalan_count, alasan_nonaktif, password_hash, pending_password_requested_at, password_verified_at',
   siswaAuth:
     'id, nisn, username, nama, jenis_kelamin, kelas, rfid_uid, aktif, password_hash, pending_password_requested_at, password_verified_at, first_login_at, alasan_nonaktif, kartu_ketinggalan_count',
-  siswaLite: 'id, nisn, nama, kelas, rfid_uid, aktif, kartu_ketinggalan_count, alasan_nonaktif',
+  siswaLite:
+    'id, nisn, nama, jenis_kelamin, kelas, rfid_uid, aktif, kartu_ketinggalan_count, alasan_nonaktif',
   siswaRfid: 'id, nisn, nama, kelas, rfid_uid, aktif, alasan_nonaktif',
   siswaRanking: 'id, nama, kelas, jenis_kelamin',
   absensi: 'id, siswa_id, tanggal, jam_masuk, jam_pulang, status, keterangan_kartu, keterangan',
@@ -85,9 +86,72 @@ interface SettingsRow {
   hari_sekolah: string;
 }
 
-let settingsCache: { data: SettingsRow; expiresAt: number } | null = null;
-let holidaysCache: { data: HolidayItem[]; expiresAt: number } | null = null;
-let kelasCache: { data: Array<{ id: number; nama_kelas: string; wali_kelas_email: string | null }>; expiresAt: number } | null = null;
+interface KelasRow {
+  id: number;
+  nama_kelas: string;
+  wali_kelas_email: string | null;
+}
+
+interface StudentLiteRow {
+  id: number;
+  nisn: string;
+  nama: string;
+  jenis_kelamin: 'L' | 'P';
+  kelas: string;
+  rfid_uid: string | null;
+  aktif: boolean;
+  kartu_ketinggalan_count: number;
+  alasan_nonaktif: string;
+}
+
+interface AbsensiRow {
+  id: number;
+  siswa_id: number;
+  tanggal: string;
+  jam_masuk: string | null;
+  jam_pulang: string | null;
+  status: string;
+  keterangan_kartu: string;
+  keterangan: string;
+}
+
+interface CacheEntry<T> {
+  data: T;
+  expiresAt: number;
+}
+
+const REFERENCE_TTL_MS = 5 * 60_000; // 5 minutes for settings, holidays, kelas, teachers
+const STUDENTS_LITE_TTL_MS = 90_000; // 90 seconds for lightweight student directory
+const ABSENSI_DAY_TTL_MS = 20_000; // 20 seconds for single-day attendance (auto-invalidated on write/realtime)
+const ABSENSI_RANGE_TTL_MS = 30_000; // 30 seconds for report/analytics date ranges
+const ANNOUNCEMENTS_TTL_MS = 2 * 60_000; // 2 minutes for active announcements
+
+let settingsCache: CacheEntry<SettingsRow> | null = null;
+let settingsInFlight: Promise<SettingsRow> | null = null;
+
+let holidaysCache: CacheEntry<HolidayItem[]> | null = null;
+let holidaysInFlight: Promise<HolidayItem[]> | null = null;
+
+let kelasCache: CacheEntry<KelasRow[]> | null = null;
+let kelasInFlight: Promise<KelasRow[]> | null = null;
+
+let teachersCache: CacheEntry<UserItem[]> | null = null;
+let teachersInFlight: Promise<UserItem[]> | null = null;
+
+let studentsLiteCache: CacheEntry<StudentLiteRow[]> | null = null;
+let studentsLiteInFlight: Promise<StudentLiteRow[]> | null = null;
+
+let activeAnnouncementsCache: CacheEntry<AnnouncementItem[]> | null = null;
+let activeAnnouncementsInFlight: Promise<AnnouncementItem[]> | null = null;
+
+const absensiByDateCache = new Map<string, CacheEntry<AbsensiRow[]>>();
+const absensiByDateInFlight = new Map<string, Promise<AbsensiRow[]>>();
+
+const absensiRangeCache = new Map<string, CacheEntry<AbsensiRow[]>>();
+const absensiRangeInFlight = new Map<string, Promise<AbsensiRow[]>>();
+
+let firstAttendanceDateCache: CacheEntry<string | null> | null = null;
+let firstAttendanceDateInFlight: Promise<string | null> | null = null;
 
 export function setCurrentSessionUser(user: AuthUser | null): void {
   currentSessionUser = user;
@@ -100,10 +164,38 @@ export function getCurrentSessionUser(): AuthUser | null {
   return currentSessionUser;
 }
 
+export function invalidateStudentsCache(): void {
+  studentsLiteCache = null;
+  studentsLiteInFlight = null;
+}
+
+export function invalidateAttendanceCaches(date?: string): void {
+  if (date) {
+    absensiByDateCache.delete(date);
+    absensiByDateInFlight.delete(date);
+  } else {
+    absensiByDateCache.clear();
+    absensiByDateInFlight.clear();
+  }
+  absensiRangeCache.clear();
+  absensiRangeInFlight.clear();
+  firstAttendanceDateCache = null;
+  firstAttendanceDateInFlight = null;
+}
+
 export function invalidateReferenceCaches(): void {
   settingsCache = null;
+  settingsInFlight = null;
   holidaysCache = null;
+  holidaysInFlight = null;
   kelasCache = null;
+  kelasInFlight = null;
+  teachersCache = null;
+  teachersInFlight = null;
+  activeAnnouncementsCache = null;
+  activeAnnouncementsInFlight = null;
+  invalidateStudentsCache();
+  invalidateAttendanceCaches();
 }
 
 function createHttpError(message: string, status = 400, payload?: unknown): Error {
@@ -133,9 +225,62 @@ function requireStudentSession(): AuthUser {
   return currentSessionUser;
 }
 
+// Memory-bounded sliding-window rate limiter for auth & credential mutations
+interface ClientRateBucket {
+  count: number;
+  resetAt: number;
+}
+const clientRateBuckets = new Map<string, ClientRateBucket>();
+const MAX_CLIENT_RATE_BUCKETS = 500;
+
+function checkClientRateLimit(
+  namespace: string,
+  key: string,
+  maxAttempts: number,
+  windowMs: number
+): void {
+  const now = Date.now();
+  if (clientRateBuckets.size >= MAX_CLIENT_RATE_BUCKETS) {
+    for (const [k, b] of clientRateBuckets.entries()) {
+      if (b.resetAt <= now) clientRateBuckets.delete(k);
+    }
+  }
+  const bucketKey = `${namespace}:${key}`;
+  const existing = clientRateBuckets.get(bucketKey);
+  if (!existing || existing.resetAt <= now) {
+    clientRateBuckets.set(bucketKey, { count: 1, resetAt: now + windowMs });
+    return;
+  }
+  if (existing.count >= maxAttempts) {
+    const waitSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+    throw createHttpError(
+      `Terlalu banyak percobaan. Silakan tunggu ${waitSec} detik sebelum mencoba lagi.`,
+      429
+    );
+  }
+  existing.count += 1;
+}
+
+function resetClientRateLimit(namespace: string, key: string): void {
+  clientRateBuckets.delete(`${namespace}:${key}`);
+}
+
+function isStrongStudentPassword(pw: string): boolean {
+  return (
+    pw.length >= 8 &&
+    /[A-Z]/.test(pw) &&
+    /[0-9]/.test(pw) &&
+    /[^A-Za-z0-9\s]/.test(pw)
+  );
+}
+
 // Sanitize user input before placing inside PostgREST `.or(...)` filter expressions
 function sanitizeSearchTerm(raw: string): string {
-  return raw.replace(/[,()\\*%']/g, ' ').trim();
+  return raw.replace(/[,()\\*%'":;{}]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+}
+
+function sanitizeLoginIdentifier(raw: string): string {
+  return raw.replace(/[,()\\*%'":;{}\s]/g, '').trim().slice(0, 120);
 }
 
 function normalizePagination(pageRaw: unknown, limitRaw: unknown, defaultLimit = 10, maxLimit = 50) {
@@ -264,93 +409,407 @@ function offsetDateStr(baseDate: string, offsetDays: number): string {
 }
 
 // ============================================================================
-// Cached Reference Loaders (Settings, Holidays, Kelas)
+// Deduplicated & Cached Reference / Entity Loaders (Zero Duplicate Round-Trips)
 // ============================================================================
 async function loadSettingsRow(force = false): Promise<SettingsRow> {
   if (!force && settingsCache && Date.now() < settingsCache.expiresAt) {
     return settingsCache.data;
   }
-  const sb = requireSupabase();
-  const { data, error } = await sb
-    .from('pengaturan')
-    .select(COLS.pengaturan)
-    .order('id', { ascending: true })
-    .limit(1);
-
-  if (error) {
-    throw createHttpError(`Gagal memuat pengaturan sekolah: ${error.message}`, 500);
+  if (!force && settingsInFlight) {
+    return settingsInFlight;
   }
-  const row: SettingsRow = data && data.length > 0
-    ? {
-        id: Number(data[0].id),
-        nama_sekolah: String(data[0].nama_sekolah || 'SMAN 1 Lumbung'),
-        alamat_sekolah: String(
-          data[0].alamat_sekolah || 'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258'
-        ),
-        created_by: String(data[0].created_by || 'Tim IT Sekolah'),
-        batas_jam_masuk: String(data[0].batas_jam_masuk || '07:15'),
-        mulai_jam_pulang: String(data[0].mulai_jam_pulang || '14:00'),
-        hari_sekolah: String(data[0].hari_sekolah || '[1,2,3,4,5]'),
-      }
-    : {
-        id: 1,
-        nama_sekolah: 'SMAN 1 Lumbung',
-        alamat_sekolah: 'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258',
-        created_by: 'Tim IT Sekolah',
-        batas_jam_masuk: '07:15',
-        mulai_jam_pulang: '14:00',
-        hari_sekolah: '[1,2,3,4,5]',
-      };
+  const sb = requireSupabase();
+  const promise = (async () => {
+    const { data, error } = await sb
+      .from('pengaturan')
+      .select(COLS.pengaturan)
+      .order('id', { ascending: true })
+      .limit(1);
 
-  settingsCache = { data: row, expiresAt: Date.now() + 60_000 };
-  return row;
+    if (error) {
+      throw createHttpError(`Gagal memuat pengaturan sekolah: ${error.message}`, 500);
+    }
+    const row: SettingsRow = data && data.length > 0
+      ? {
+          id: Number(data[0].id),
+          nama_sekolah: String(data[0].nama_sekolah || 'SMAN 1 Lumbung'),
+          alamat_sekolah: String(
+            data[0].alamat_sekolah || 'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258'
+          ),
+          created_by: String(data[0].created_by || 'Tim IT Sekolah'),
+          batas_jam_masuk: String(data[0].batas_jam_masuk || '07:15'),
+          mulai_jam_pulang: String(data[0].mulai_jam_pulang || '14:00'),
+          hari_sekolah: String(data[0].hari_sekolah || '[1,2,3,4,5]'),
+        }
+      : {
+          id: 1,
+          nama_sekolah: 'SMAN 1 Lumbung',
+          alamat_sekolah: 'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258',
+          created_by: 'Tim IT Sekolah',
+          batas_jam_masuk: '07:15',
+          mulai_jam_pulang: '14:00',
+          hari_sekolah: '[1,2,3,4,5]',
+        };
+
+    settingsCache = { data: row, expiresAt: Date.now() + REFERENCE_TTL_MS };
+    return row;
+  })();
+
+  settingsInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (settingsInFlight === promise) settingsInFlight = null;
+  }
 }
 
 async function loadHolidays(force = false): Promise<HolidayItem[]> {
   if (!force && holidaysCache && Date.now() < holidaysCache.expiresAt) {
     return holidaysCache.data;
   }
-  const sb = requireSupabase();
-  const { data, error } = await sb
-    .from('hari_libur')
-    .select(COLS.hariLibur)
-    .order('tanggal', { ascending: true })
-    .limit(200);
-
-  if (error) {
-    throw createHttpError(`Gagal memuat daftar hari libur: ${error.message}`, 500);
+  if (!force && holidaysInFlight) {
+    return holidaysInFlight;
   }
-  const list: HolidayItem[] = (data || []).map((h) => ({
-    id: Number(h.id),
-    date: String(h.tanggal),
-    name: String(h.nama),
-    category: (h.kategori === 'sekolah' || h.kategori === 'dapodik' ? h.kategori : 'nasional') as HolidayItem['category'],
-  }));
-  holidaysCache = { data: list, expiresAt: Date.now() + 60_000 };
-  return list;
+  const sb = requireSupabase();
+  const promise = (async () => {
+    const { data, error } = await sb
+      .from('hari_libur')
+      .select(COLS.hariLibur)
+      .order('tanggal', { ascending: true })
+      .limit(200);
+
+    if (error) {
+      throw createHttpError(`Gagal memuat daftar hari libur: ${error.message}`, 500);
+    }
+    const list: HolidayItem[] = (data || []).map((h) => ({
+      id: Number(h.id),
+      date: String(h.tanggal),
+      name: String(h.nama),
+      category: (h.kategori === 'sekolah' || h.kategori === 'dapodik' ? h.kategori : 'nasional') as HolidayItem['category'],
+    }));
+    holidaysCache = { data: list, expiresAt: Date.now() + REFERENCE_TTL_MS };
+    return list;
+  })();
+
+  holidaysInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (holidaysInFlight === promise) holidaysInFlight = null;
+  }
 }
 
-async function loadAllKelas(force = false): Promise<Array<{ id: number; nama_kelas: string; wali_kelas_email: string | null }>> {
+async function loadAllKelas(force = false): Promise<KelasRow[]> {
   if (!force && kelasCache && Date.now() < kelasCache.expiresAt) {
     return kelasCache.data;
   }
-  const sb = requireSupabase();
-  const { data, error } = await sb
-    .from('kelas')
-    .select(COLS.kelas)
-    .order('nama_kelas', { ascending: true })
-    .limit(200);
-
-  if (error) {
-    throw createHttpError(`Gagal memuat daftar kelas: ${error.message}`, 500);
+  if (!force && kelasInFlight) {
+    return kelasInFlight;
   }
-  const list = (data || []).map((k) => ({
-    id: Number(k.id),
-    nama_kelas: String(k.nama_kelas),
-    wali_kelas_email: k.wali_kelas_email ? String(k.wali_kelas_email) : null,
-  }));
-  kelasCache = { data: list, expiresAt: Date.now() + 60_000 };
-  return list;
+  const sb = requireSupabase();
+  const promise = (async () => {
+    const { data, error } = await sb
+      .from('kelas')
+      .select(COLS.kelas)
+      .order('nama_kelas', { ascending: true })
+      .limit(200);
+
+    if (error) {
+      throw createHttpError(`Gagal memuat daftar kelas: ${error.message}`, 500);
+    }
+    const list: KelasRow[] = (data || []).map((k) => ({
+      id: Number(k.id),
+      nama_kelas: String(k.nama_kelas),
+      wali_kelas_email: k.wali_kelas_email ? String(k.wali_kelas_email) : null,
+    }));
+    kelasCache = { data: list, expiresAt: Date.now() + REFERENCE_TTL_MS };
+    return list;
+  })();
+
+  kelasInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (kelasInFlight === promise) kelasInFlight = null;
+  }
+}
+
+async function loadAllTeachers(force = false): Promise<UserItem[]> {
+  if (!force && teachersCache && Date.now() < teachersCache.expiresAt) {
+    return teachersCache.data;
+  }
+  if (!force && teachersInFlight) {
+    return teachersInFlight;
+  }
+  const sb = requireSupabase();
+  const promise = (async () => {
+    const { data, error } = await sb
+      .from('users')
+      .select(COLS.usersTeacher)
+      .order('name', { ascending: true })
+      .limit(200);
+
+    if (error) {
+      throw createHttpError(`Gagal memuat daftar guru/staf: ${error.message}`, 500);
+    }
+    const list: UserItem[] = (data || []).map((t) => ({
+      id: Number(t.id),
+      name: String(t.name),
+      email: String(t.email),
+      role: (t.role === 'admin' || t.role === 'piket' ? t.role : 'teacher') as UserRole,
+      phone: String(t.phone || ''),
+    }));
+    teachersCache = { data: list, expiresAt: Date.now() + REFERENCE_TTL_MS };
+    return list;
+  })();
+
+  teachersInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (teachersInFlight === promise) teachersInFlight = null;
+  }
+}
+
+async function loadStudentsLite(force = false): Promise<StudentLiteRow[]> {
+  if (!force && studentsLiteCache && Date.now() < studentsLiteCache.expiresAt) {
+    return studentsLiteCache.data;
+  }
+  if (!force && studentsLiteInFlight) {
+    return studentsLiteInFlight;
+  }
+  const sb = requireSupabase();
+  const promise = (async () => {
+    const { data, error } = await sb
+      .from('siswa')
+      .select(COLS.siswaLite)
+      .order('kelas', { ascending: true })
+      .order('nama', { ascending: true })
+      .limit(2500);
+
+    if (error) {
+      throw createHttpError(`Gagal memuat direktori siswa: ${error.message}`, 500);
+    }
+    const list: StudentLiteRow[] = (data || []).map((s) => ({
+      id: Number(s.id),
+      nisn: String(s.nisn),
+      nama: String(s.nama),
+      jenis_kelamin: s.jenis_kelamin === 'P' ? 'P' : 'L',
+      kelas: String(s.kelas || 'Belum Ada Kelas'),
+      rfid_uid: s.rfid_uid ? String(s.rfid_uid) : null,
+      aktif: s.aktif !== false,
+      kartu_ketinggalan_count: Number(s.kartu_ketinggalan_count || 0),
+      alasan_nonaktif: String(s.alasan_nonaktif || ''),
+    }));
+    studentsLiteCache = { data: list, expiresAt: Date.now() + STUDENTS_LITE_TTL_MS };
+    return list;
+  })();
+
+  studentsLiteInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (studentsLiteInFlight === promise) studentsLiteInFlight = null;
+  }
+}
+
+function mapAbsensiRaw(r: Record<string, unknown>): AbsensiRow {
+  return {
+    id: Number(r.id),
+    siswa_id: Number(r.siswa_id),
+    tanggal: String(r.tanggal),
+    jam_masuk: r.jam_masuk ? String(r.jam_masuk) : null,
+    jam_pulang: r.jam_pulang ? String(r.jam_pulang) : null,
+    status: String(r.status),
+    keterangan_kartu: String(r.keterangan_kartu || ''),
+    keterangan: String(r.keterangan || ''),
+  };
+}
+
+async function loadAbsensiByDate(date: string, force = false): Promise<AbsensiRow[]> {
+  const cached = absensiByDateCache.get(date);
+  if (!force && cached && Date.now() < cached.expiresAt) {
+    return cached.data;
+  }
+  const existingFlight = absensiByDateInFlight.get(date);
+  if (!force && existingFlight) {
+    return existingFlight;
+  }
+  const sb = requireSupabase();
+  const promise = (async () => {
+    const { data, error } = await sb
+      .from('absensi')
+      .select(COLS.absensi)
+      .eq('tanggal', date)
+      .order('id', { ascending: false })
+      .limit(2000);
+
+    if (error) {
+      throw createHttpError(`Gagal memuat data absensi tanggal ${date}: ${error.message}`, 500);
+    }
+    const list = (data || []).map((r) => mapAbsensiRaw(r as Record<string, unknown>));
+    // Keep cache bounded to max 7 distinct dates
+    if (absensiByDateCache.size >= 7 && !absensiByDateCache.has(date)) {
+      const oldestKey = absensiByDateCache.keys().next().value;
+      if (oldestKey) absensiByDateCache.delete(oldestKey);
+    }
+    absensiByDateCache.set(date, { data: list, expiresAt: Date.now() + ABSENSI_DAY_TTL_MS });
+    return list;
+  })();
+
+  absensiByDateInFlight.set(date, promise);
+  try {
+    return await promise;
+  } finally {
+    if (absensiByDateInFlight.get(date) === promise) {
+      absensiByDateInFlight.delete(date);
+    }
+  }
+}
+
+async function loadAbsensiRange(startDate: string, endDate: string, force = false): Promise<AbsensiRow[]> {
+  if (startDate === endDate) {
+    return loadAbsensiByDate(startDate, force);
+  }
+  const key = `${startDate}:${endDate}`;
+  const cached = absensiRangeCache.get(key);
+  if (!force && cached && Date.now() < cached.expiresAt) {
+    return cached.data;
+  }
+  const existingFlight = absensiRangeInFlight.get(key);
+  if (!force && existingFlight) {
+    return existingFlight;
+  }
+  const sb = requireSupabase();
+  const promise = (async () => {
+    const { data, error } = await sb
+      .from('absensi')
+      .select(COLS.absensi)
+      .gte('tanggal', startDate)
+      .lte('tanggal', endDate)
+      .order('tanggal', { ascending: false })
+      .order('id', { ascending: false })
+      .limit(10000);
+
+    if (error) {
+      throw createHttpError(`Gagal memuat riwayat absensi: ${error.message}`, 500);
+    }
+    const list = (data || []).map((r) => mapAbsensiRaw(r as Record<string, unknown>));
+    if (absensiRangeCache.size >= 5 && !absensiRangeCache.has(key)) {
+      const oldestKey = absensiRangeCache.keys().next().value;
+      if (oldestKey) absensiRangeCache.delete(oldestKey);
+    }
+    absensiRangeCache.set(key, { data: list, expiresAt: Date.now() + ABSENSI_RANGE_TTL_MS });
+    return list;
+  })();
+
+  absensiRangeInFlight.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    if (absensiRangeInFlight.get(key) === promise) {
+      absensiRangeInFlight.delete(key);
+    }
+  }
+}
+
+const RANKING_MIN_DAYS = 7;
+
+function diffCalendarDays(startDate: string, endDate: string): number {
+  const startMs = Date.parse(`${startDate}T00:00:00Z`);
+  const endMs = Date.parse(`${endDate}T00:00:00Z`);
+  if (Number.isNaN(startMs) || Number.isNaN(endMs)) return 0;
+  return Math.max(0, Math.floor((endMs - startMs) / 86_400_000));
+}
+
+function evaluateRankingAvailability(firstAttendanceDate: string | null, today: string) {
+  if (!firstAttendanceDate) {
+    return {
+      available: false,
+      minDays: RANKING_MIN_DAYS,
+      elapsedDays: 0,
+      remainingDays: RANKING_MIN_DAYS,
+      firstAttendanceDate: null as string | null,
+      unlockDate: null as string | null,
+    };
+  }
+  const elapsedDays = diffCalendarDays(firstAttendanceDate, today);
+  const unlockDate = offsetDateStr(firstAttendanceDate, RANKING_MIN_DAYS);
+  const available = elapsedDays >= RANKING_MIN_DAYS;
+  const remainingDays = Math.max(0, RANKING_MIN_DAYS - elapsedDays);
+  return {
+    available,
+    minDays: RANKING_MIN_DAYS,
+    elapsedDays,
+    remainingDays,
+    firstAttendanceDate,
+    unlockDate,
+  };
+}
+
+async function loadFirstAttendanceDate(force = false): Promise<string | null> {
+  if (!force && firstAttendanceDateCache && Date.now() < firstAttendanceDateCache.expiresAt) {
+    return firstAttendanceDateCache.data;
+  }
+  if (!force && firstAttendanceDateInFlight) {
+    return firstAttendanceDateInFlight;
+  }
+  const sb = requireSupabase();
+  const promise = (async () => {
+    const { data, error } = await sb
+      .from('absensi')
+      .select('tanggal')
+      .order('tanggal', { ascending: true })
+      .limit(1);
+
+    if (error) {
+      return null;
+    }
+    const earliest = data?.[0]?.tanggal ? String(data[0].tanggal).slice(0, 10) : null;
+    firstAttendanceDateCache = { data: earliest, expiresAt: Date.now() + REFERENCE_TTL_MS };
+    return earliest;
+  })();
+
+  firstAttendanceDateInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (firstAttendanceDateInFlight === promise) {
+      firstAttendanceDateInFlight = null;
+    }
+  }
+}
+
+async function loadActiveAnnouncements(force = false): Promise<AnnouncementItem[]> {
+  if (!force && activeAnnouncementsCache && Date.now() < activeAnnouncementsCache.expiresAt) {
+    return activeAnnouncementsCache.data;
+  }
+  if (!force && activeAnnouncementsInFlight) {
+    return activeAnnouncementsInFlight;
+  }
+  const sb = requireSupabase();
+  const promise = (async () => {
+    const { data, error } = await sb
+      .from('pengumuman')
+      .select(COLS.pengumuman)
+      .eq('aktif', true)
+      .order('id', { ascending: false })
+      .limit(10);
+
+    if (error) {
+      throw createHttpError(`Gagal memuat pengumuman aktif: ${error.message}`, 500);
+    }
+    const list = (data || []).map((r) => mapPengumumanRow(r as Record<string, unknown>));
+    activeAnnouncementsCache = { data: list, expiresAt: Date.now() + ANNOUNCEMENTS_TTL_MS };
+    return list;
+  })();
+
+  activeAnnouncementsInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (activeAnnouncementsInFlight === promise) activeAnnouncementsInFlight = null;
+  }
 }
 
 async function resolveClassNameById(classIdParam: string | null): Promise<string | null> {
@@ -382,22 +841,41 @@ export function subscribeLiveTaps(listener: (tap: TapEvent) => void): () => void
   };
 }
 
+// Singleton shared Realtime channel so multiple views don't open duplicate WebSocket subscriptions
+const attendanceRealtimeListeners = new Set<() => void>();
+let sharedAttendanceChannel: ReturnType<NonNullable<typeof supabase>['channel']> | null = null;
+
 export function subscribeAttendanceRealtime(onChange: () => void): () => void {
   if (!supabase) return () => {};
-  const channelName = `siabsen-absensi-${Math.random().toString(36).slice(2, 8)}`;
-  const channel = supabase
-    .channel(channelName)
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'absensi' },
-      () => {
-        onChange();
-      }
-    )
-    .subscribe();
+  attendanceRealtimeListeners.add(onChange);
+
+  if (!sharedAttendanceChannel) {
+    sharedAttendanceChannel = supabase
+      .channel('siabsen-absensi-shared')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'absensi' },
+        () => {
+          invalidateAttendanceCaches();
+          for (const listener of attendanceRealtimeListeners) {
+            try {
+              listener();
+            } catch {
+              // ignore listener errors
+            }
+          }
+        }
+      )
+      .subscribe();
+  }
 
   return () => {
-    void supabase?.removeChannel(channel);
+    attendanceRealtimeListeners.delete(onChange);
+    if (attendanceRealtimeListeners.size === 0 && sharedAttendanceChannel) {
+      const ch = sharedAttendanceChannel;
+      sharedAttendanceChannel = null;
+      void supabase?.removeChannel(ch);
+    }
   };
 }
 
@@ -432,11 +910,17 @@ async function handleStaffLogin(body: { username?: string; email?: string; passw
     throw createHttpError('Username dan password wajib diisi.', 400);
   }
 
-  const safeLogin = sanitizeSearchTerm(rawLogin);
+  checkClientRateLimit('staff-login', rawLogin, 10, 5 * 60_000);
+
+  const safeLogin = sanitizeLoginIdentifier(rawLogin);
+  if (!safeLogin) {
+    throw createHttpError('Format username tidak valid.', 400);
+  }
+
   const { data, error } = await sb
     .from('users')
     .select(COLS.usersAuth)
-    .or(`email.ilike.${safeLogin},email.ilike.${safeLogin}@%`)
+    .or(`email.ilike."${safeLogin}",email.ilike."${safeLogin}@%"`)
     .limit(10);
 
   if (error) {
@@ -458,6 +942,8 @@ async function handleStaffLogin(body: { username?: string; email?: string; passw
     throw createHttpError('Username atau password salah.', 401);
   }
 
+  resetClientRateLimit('staff-login', rawLogin);
+
   const user: AuthUser = {
     id: Number(matched.id),
     name: String(matched.name),
@@ -466,6 +952,8 @@ async function handleStaffLogin(body: { username?: string; email?: string; passw
   };
 
   currentSessionUser = user;
+  // Non-blocking background warm-up of school reference data for instant workspace transitions
+  void Promise.allSettled([loadSettingsRow(), loadAllKelas(), loadHolidays()]);
   return { token: `sb-session-${user.role}-${user.id}`, user };
 }
 
@@ -478,11 +966,18 @@ async function handleStudentLogin(body: { username?: string; nisn?: string; pass
     throw createHttpError('Username/NISN dan password wajib diisi.', 400);
   }
 
-  const safeLogin = sanitizeSearchTerm(rawLogin);
+  const rlKey = rawLogin.toLowerCase();
+  checkClientRateLimit('student-login', rlKey, 12, 5 * 60_000);
+
+  const safeLogin = sanitizeLoginIdentifier(rawLogin);
+  if (!safeLogin) {
+    throw createHttpError('Format username/NISN tidak valid.', 400);
+  }
+
   const { data, error } = await sb
     .from('siswa')
     .select(COLS.siswaAuth)
-    .or(`nisn.eq.${safeLogin},username.ilike.${safeLogin}`)
+    .or(`nisn.eq."${safeLogin}",username.ilike."${safeLogin}"`)
     .limit(5);
 
   if (error) {
@@ -492,7 +987,7 @@ async function handleStudentLogin(body: { username?: string; nisn?: string; pass
   const stu = (data || []).find((row) => {
     const rowNisn = String(row.nisn || '').trim().toLowerCase();
     const rowUsername = String(row.username || '').trim().toLowerCase();
-    return rowNisn === rawLogin.toLowerCase() || rowUsername === rawLogin.toLowerCase();
+    return rowNisn === rlKey || rowUsername === rlKey;
   });
 
   if (!stu) {
@@ -519,6 +1014,8 @@ async function handleStudentLogin(body: { username?: string; nisn?: string; pass
   if (!valid) {
     throw createHttpError('Username/NISN atau password salah.', 401);
   }
+
+  resetClientRateLimit('student-login', rlKey);
 
   // Record first_login_at if unset
   if (!stu.first_login_at) {
@@ -551,8 +1048,12 @@ async function handleStudentLogin(body: { username?: string; nisn?: string; pass
 // ============================================================================
 async function handleDashboard(params: URLSearchParams) {
   requireStaff();
-  const sb = requireSupabase();
   const { date: today, time: serverTime } = getJakartaNow();
+  const forceRefresh = params.get('refresh') === '1';
+  if (forceRefresh) {
+    invalidateAttendanceCaches(today);
+    invalidateStudentsCache();
+  }
   const { page: logsPage, limit: logsLimit, offset } = normalizePagination(
     params.get('logsPage'),
     params.get('logsLimit'),
@@ -560,68 +1061,71 @@ async function handleDashboard(params: URLSearchParams) {
     30
   );
 
-  const [settings, holidays, kelasList, stuCountRes, todayAllLogsRes, quickCardsRes] = await Promise.all([
-    loadSettingsRow(),
-    loadHolidays(),
-    loadAllKelas(),
-    sb.from('siswa').select('id', { count: 'exact', head: true }).eq('aktif', true),
-    sb.from('absensi').select(COLS.absensi).eq('tanggal', today).order('id', { ascending: false }).limit(1000),
-    sb.from('siswa').select('id, nama, rfid_uid').eq('aktif', true).not('rfid_uid', 'is', null).limit(6),
+  // Single parallel burst sharing in-flight caches across DashboardView, AbsentStudentsPanel, and App
+  const [settings, holidays, kelasList, allStudents, allTodayRows] = await Promise.all([
+    loadSettingsRow(forceRefresh),
+    loadHolidays(forceRefresh),
+    loadAllKelas(forceRefresh),
+    loadStudentsLite(forceRefresh),
+    loadAbsensiByDate(today, forceRefresh),
   ]);
 
   const schoolDays = parseSchoolDays(settings.hari_sekolah);
   const dayStatus = evaluateDayStatus(today, schoolDays, holidays);
-  const totalStudents = stuCountRes.count ?? 0;
+  const studentMap = new Map<number, StudentLiteRow>();
+  const quickTestCards: Array<{ id: number; full_name: string; rfid_uid: string }> = [];
+  let totalStudents = 0;
+
+  for (const s of allStudents) {
+    studentMap.set(s.id, s);
+    if (s.aktif) {
+      totalStudents++;
+      if (s.rfid_uid && quickTestCards.length < 6) {
+        quickTestCards.push({ id: s.id, full_name: s.nama, rfid_uid: s.rfid_uid });
+      }
+    }
+  }
   const totalClasses = kelasList.length;
 
-  const allTodayRows = todayAllLogsRes.data || [];
   let tepatWaktu = 0;
   let terlambat = 0;
   let izinSakit = 0;
   let alpa = 0;
+  let sudahPulang = 0;
   for (const r of allTodayRows) {
-    if (r.status === 'hadir') tepatWaktu++;
-    else if (r.status === 'terlambat') terlambat++;
-    else if (r.status === 'izin' || r.status === 'sakit') izinSakit++;
-    else if (r.status === 'alpa') alpa++;
-  }
-  const hadirHariIni = tepatWaktu + terlambat;
-  const belumAbsen = Math.max(0, totalStudents - allTodayRows.length);
-
-  // Paginate today's logs and fetch only those students' names (minimal egress!)
-  const paginatedRows = allTodayRows.slice(offset, offset + logsLimit);
-  const studentIds = Array.from(new Set(paginatedRows.map((r) => Number(r.siswa_id))));
-  const studentMap = new Map<number, { nisn: string; nama: string; kelas: string; rfid_uid: string | null }>();
-  if (studentIds.length > 0) {
-    const { data: stus } = await sb
-      .from('siswa')
-      .select('id, nisn, nama, kelas, rfid_uid')
-      .in('id', studentIds);
-    for (const s of stus || []) {
-      studentMap.set(Number(s.id), {
-        nisn: String(s.nisn),
-        nama: String(s.nama),
-        kelas: String(s.kelas || 'Belum Ada Kelas'),
-        rfid_uid: s.rfid_uid ? String(s.rfid_uid) : null,
-      });
+    if (r.status === 'hadir') {
+      tepatWaktu++;
+      if (r.jam_pulang) sudahPulang++;
+    } else if (r.status === 'terlambat') {
+      terlambat++;
+      if (r.jam_pulang) sudahPulang++;
+    } else if (r.status === 'izin' || r.status === 'sakit') {
+      izinSakit++;
+    } else if (r.status === 'alpa') {
+      alpa++;
     }
   }
+  const hadirHariIni = tepatWaktu + terlambat;
+  const belumPulang = Math.max(0, hadirHariIni - sudahPulang);
+  const belumAbsen = Math.max(0, totalStudents - allTodayRows.length);
 
+  // Paginate today's logs using already-loaded student directory (zero 2nd round-trip!)
+  const paginatedRows = allTodayRows.slice(offset, offset + logsLimit);
   const todayLogs: AttendanceRecord[] = paginatedRows.map((r) => {
-    const stu = studentMap.get(Number(r.siswa_id));
-    const lateMeta = computeLateMeta(String(r.status), r.jam_masuk ? String(r.jam_masuk) : null, settings.batas_jam_masuk);
+    const stu = studentMap.get(r.siswa_id);
+    const lateMeta = computeLateMeta(r.status, r.jam_masuk, settings.batas_jam_masuk);
     return {
-      id: Number(r.id),
-      student_id: Number(r.siswa_id),
+      id: r.id,
+      student_id: r.siswa_id,
       nisn: stu?.nisn || '-',
       full_name: stu?.nama || 'Siswa',
       rfid_uid: stu?.rfid_uid ?? null,
       class_name: stu?.kelas || '-',
-      date: String(r.tanggal),
-      check_in_time: r.jam_masuk ? String(r.jam_masuk).slice(0, 8) : null,
-      check_out_time: r.jam_pulang ? String(r.jam_pulang).slice(0, 8) : null,
+      date: r.tanggal,
+      check_in_time: r.jam_masuk ? r.jam_masuk.slice(0, 8) : null,
+      check_out_time: r.jam_pulang ? r.jam_pulang.slice(0, 8) : null,
       status: r.status as AttendanceRecord['status'],
-      notes: String(r.keterangan || ''),
+      notes: r.keterangan,
       ...lateMeta,
     };
   });
@@ -635,6 +1139,8 @@ async function handleDashboard(params: URLSearchParams) {
     izinSakit,
     alpa,
     belumAbsen,
+    sudahPulang,
+    belumPulang,
   };
 
   return {
@@ -645,11 +1151,7 @@ async function handleDashboard(params: URLSearchParams) {
     liveFeed: recentTapFeed,
     todayLogs,
     todayLogsPagination: buildPaginationMeta(logsPage, logsLimit, allTodayRows.length),
-    quickTestCards: (quickCardsRes.data || []).map((c) => ({
-      id: Number(c.id),
-      full_name: String(c.nama),
-      rfid_uid: String(c.rfid_uid),
-    })),
+    quickTestCards,
     settings: {
       school_name: settings.nama_sekolah,
       check_in_limit: settings.batas_jam_masuk,
@@ -676,39 +1178,64 @@ export async function processRfidTapDirect(
   requireStaff(['admin', 'piket']);
   const sb = requireSupabase();
   const uid = rawUid.trim().toUpperCase();
+  const isSimulated = Boolean(options.simulated);
   const { date: today, time, hhmm } = getJakartaNow();
 
   if (!uid) {
-    return { ok: false, status: 'error', message: 'UID Kartu RFID tidak boleh kosong.' };
+    return {
+      ok: false,
+      status: 'error',
+      message: 'UID Kartu RFID tidak boleh kosong.',
+      simulated: isSimulated,
+    };
   }
 
-  const [settings, holidays, stuRes] = await Promise.all([
+  // Fast-path: check warm in-memory student directory first; fallback to index-friendly exact query
+  const cachedStudent =
+    studentsLiteCache && Date.now() < studentsLiteCache.expiresAt
+      ? studentsLiteCache.data.find((s) => s.rfid_uid && s.rfid_uid.toUpperCase() === uid)
+      : undefined;
+
+  const [settings, holidays, queriedStudent] = await Promise.all([
     loadSettingsRow(),
     loadHolidays(),
-    sb.from('siswa').select(COLS.siswaRfid).ilike('rfid_uid', uid).limit(1),
+    cachedStudent
+      ? Promise.resolve(cachedStudent)
+      : (async () => {
+          const exactRes = await sb.from('siswa').select(COLS.siswaRfid).eq('rfid_uid', uid).limit(1);
+          if (exactRes.error) {
+            throw createHttpError(`Gagal membaca kartu dari Supabase: ${exactRes.error.message}`, 500);
+          }
+          if (exactRes.data && exactRes.data.length > 0) {
+            return exactRes.data[0];
+          }
+          const ilikeRes = await sb.from('siswa').select(COLS.siswaRfid).ilike('rfid_uid', uid).limit(1);
+          if (ilikeRes.error) {
+            throw createHttpError(`Gagal membaca kartu dari Supabase: ${ilikeRes.error.message}`, 500);
+          }
+          return ilikeRes.data?.[0];
+        })(),
   ]);
 
-  if (stuRes.error) {
-    throw createHttpError(`Gagal membaca kartu dari Supabase: ${stuRes.error.message}`, 500);
-  }
-
-  const student = stuRes.data?.[0];
+  const student = queriedStudent;
   if (!student) {
-    const tap: TapEvent = {
-      id: tapSeq++,
-      rfid_uid: uid,
-      student_id: null,
-      student_name: 'Kartu Tidak Terdaftar',
-      class_name: '-',
-      action: 'unknown',
-      status: 'error',
-      attendance_status: 'error',
-      message: `Kartu RFID ${uid} belum terdaftar di sistem.`,
-      tap_time: time,
-      tap_date: today,
-    };
-    pushTapEvent(tap);
-    return { ok: false, status: 'error', action: 'unknown', message: tap.message, time };
+    const msg = `Kartu RFID ${uid} belum terdaftar di sistem.`;
+    if (!isSimulated) {
+      pushTapEvent({
+        id: tapSeq++,
+        rfid_uid: uid,
+        student_id: null,
+        student_name: 'Kartu Tidak Terdaftar',
+        class_name: '-',
+        action: 'unknown',
+        status: 'error',
+        attendance_status: 'error',
+        message: msg,
+        tap_time: time,
+        tap_date: today,
+      });
+    }
+    return { ok: false, status: 'error', action: 'unknown', message: msg, time, simulated: isSimulated };
   }
 
   const studentId = Number(student.id);
@@ -717,26 +1244,44 @@ export async function processRfidTapDirect(
 
   if (student.aktif === false) {
     const msg = `Akun ${studentName} sedang nonaktif (${student.alasan_nonaktif || 'hubungi Admin'}).`;
-    pushTapEvent({
-      id: tapSeq++,
-      rfid_uid: uid,
-      student_id: studentId,
+    if (!isSimulated) {
+      pushTapEvent({
+        id: tapSeq++,
+        rfid_uid: uid,
+        student_id: studentId,
+        student_name: studentName,
+        class_name: className,
+        action: 'rejected',
+        status: 'rejected',
+        attendance_status: 'rejected',
+        message: msg,
+        tap_time: time,
+        tap_date: today,
+      });
+    }
+    return {
+      ok: false,
+      status: 'rejected',
       student_name: studentName,
       class_name: className,
-      action: 'rejected',
-      status: 'rejected',
-      attendance_status: 'rejected',
+      time,
       message: msg,
-      tap_time: time,
-      tap_date: today,
-    });
-    return { ok: false, status: 'rejected', student_name: studentName, class_name: className, time, message: msg };
+      simulated: isSimulated,
+    };
   }
 
   const dayStatus = evaluateDayStatus(today, parseSchoolDays(settings.hari_sekolah), holidays);
   if (dayStatus.isHoliday) {
     const msg = `Hari ini libur: ${dayStatus.reason}.`;
-    return { ok: false, status: 'rejected', student_name: studentName, class_name: className, time, message: msg };
+    return {
+      ok: false,
+      status: 'rejected',
+      student_name: studentName,
+      class_name: className,
+      time,
+      message: msg,
+      simulated: isSimulated,
+    };
   }
 
   const { data: existingRows } = await sb
@@ -755,7 +1300,7 @@ export async function processRfidTapDirect(
     const attStatus: 'hadir' | 'terlambat' = isLate ? 'terlambat' : 'hadir';
     const lateMeta = computeLateMeta(attStatus, time, checkInLimit);
 
-    if (!options.simulated) {
+    if (!isSimulated) {
       const { error: insErr } = await sb.from('absensi').insert({
         siswa_id: studentId,
         tanggal: today,
@@ -767,26 +1312,29 @@ export async function processRfidTapDirect(
       if (insErr) {
         throw createHttpError(`Gagal menyimpan absensi masuk: ${insErr.message}`, 500);
       }
+      invalidateAttendanceCaches(today);
     }
 
     const msg = isLate
       ? `Absen masuk tercatat (${lateMeta.late_detail || 'Terlambat'}).`
       : 'Absen masuk tepat waktu berhasil dicatat.';
 
-    pushTapEvent({
-      id: tapSeq++,
-      rfid_uid: uid,
-      student_id: studentId,
-      student_name: studentName,
-      class_name: className,
-      action: 'check_in',
-      status: 'success',
-      attendance_status: attStatus,
-      message: msg,
-      tap_time: time,
-      tap_date: today,
-      ...lateMeta,
-    });
+    if (!isSimulated) {
+      pushTapEvent({
+        id: tapSeq++,
+        rfid_uid: uid,
+        student_id: studentId,
+        student_name: studentName,
+        class_name: className,
+        action: 'check_in',
+        status: 'success',
+        attendance_status: attStatus,
+        message: msg,
+        tap_time: time,
+        tap_date: today,
+        ...lateMeta,
+      });
+    }
 
     return {
       ok: true,
@@ -798,12 +1346,30 @@ export async function processRfidTapDirect(
       attendance_status: attStatus,
       message: msg,
       late_detail: lateMeta.late_detail,
-      simulated: options.simulated,
+      simulated: isSimulated,
     };
   }
 
+  // Already recorded as non-present (izin/sakit/alpa): inform only, do NOT log or write
+  if (existing.status !== 'hadir' && existing.status !== 'terlambat') {
+    const statusText = String(existing.status || '').toUpperCase();
+    const msg = `${studentName} sudah tercatat ${statusText} hari ini, tidak perlu tap ulang.`;
+    return {
+      ok: false,
+      status: 'rejected',
+      action: 'non_present_status',
+      student_name: studentName,
+      class_name: className,
+      time,
+      attendance_status: String(existing.status),
+      message: msg,
+      simulated: isSimulated,
+    };
+  }
+
+  // Already checked in AND checked out: inform only, do NOT log or write
   if (existing.jam_pulang) {
-    const msg = `${studentName} sudah melakukan absen masuk & pulang hari ini.`;
+    const msg = `${studentName} sudah melakukan absensi masuk & pulang hari ini.`;
     return {
       ok: false,
       status: 'rejected',
@@ -813,11 +1379,14 @@ export async function processRfidTapDirect(
       time,
       attendance_status: String(existing.status),
       message: msg,
+      simulated: isSimulated,
     };
   }
 
+  // Already checked in, tapping again before check-out window: inform only, do NOT log or write
   if (hhmm < checkOutStart) {
-    const msg = `Absen pulang baru dibuka mulai pukul ${checkOutStart} WIB.`;
+    const inLabel = existing.jam_masuk ? ` pukul ${String(existing.jam_masuk).slice(0, 5)} WIB` : '';
+    const msg = `${studentName} sudah melakukan absen masuk${inLabel}. Absen pulang dibuka mulai pukul ${checkOutStart} WIB.`;
     return {
       ok: false,
       status: 'rejected',
@@ -827,10 +1396,11 @@ export async function processRfidTapDirect(
       time,
       attendance_status: String(existing.status),
       message: msg,
+      simulated: isSimulated,
     };
   }
 
-  if (!options.simulated) {
+  if (!isSimulated) {
     const { error: updErr } = await sb
       .from('absensi')
       .update({ jam_pulang: time, updated_at: new Date().toISOString() })
@@ -838,22 +1408,25 @@ export async function processRfidTapDirect(
     if (updErr) {
       throw createHttpError(`Gagal menyimpan absen pulang: ${updErr.message}`, 500);
     }
+    invalidateAttendanceCaches(today);
   }
 
   const msg = 'Absen pulang berhasil dicatat. Hati-hati di jalan!';
-  pushTapEvent({
-    id: tapSeq++,
-    rfid_uid: uid,
-    student_id: studentId,
-    student_name: studentName,
-    class_name: className,
-    action: 'check_out',
-    status: 'success',
-    attendance_status: String(existing.status),
-    message: msg,
-    tap_time: time,
-    tap_date: today,
-  });
+  if (!isSimulated) {
+    pushTapEvent({
+      id: tapSeq++,
+      rfid_uid: uid,
+      student_id: studentId,
+      student_name: studentName,
+      class_name: className,
+      action: 'check_out',
+      status: 'success',
+      attendance_status: String(existing.status),
+      message: msg,
+      tap_time: time,
+      tap_date: today,
+    });
+  }
 
   return {
     ok: true,
@@ -864,24 +1437,26 @@ export async function processRfidTapDirect(
     time,
     attendance_status: String(existing.status),
     message: msg,
-    simulated: options.simulated,
+    simulated: isSimulated,
   };
 }
 
 async function handleKioskStatus() {
   requireStaff(['admin', 'piket']);
-  const sb = requireSupabase();
   const { date: today, time: serverTime } = getJakartaNow();
 
-  const [settings, holidays, stuCountRes, todayLogsRes] = await Promise.all([
+  const [settings, holidays, allStudents, rows] = await Promise.all([
     loadSettingsRow(),
     loadHolidays(),
-    sb.from('siswa').select('id', { count: 'exact', head: true }).eq('aktif', true),
-    sb.from('absensi').select('id, status, jam_pulang').eq('tanggal', today).limit(1000),
+    loadStudentsLite(),
+    loadAbsensiByDate(today),
   ]);
 
-  const totalStudents = stuCountRes.count ?? 0;
-  const rows = todayLogsRes.data || [];
+  let totalStudents = 0;
+  for (const s of allStudents) {
+    if (s.aktif) totalStudents++;
+  }
+
   let checkedInCount = 0;
   let checkedOutCount = 0;
   let lateCount = 0;
@@ -898,6 +1473,7 @@ async function handleKioskStatus() {
     serverDate: today,
     serverTime,
     dayStatus: evaluateDayStatus(today, parseSchoolDays(settings.hari_sekolah), holidays),
+    checkedOutCount,
     summary: {
       totalStudents,
       checkedInCount,
@@ -911,41 +1487,44 @@ async function handleKioskStatus() {
 
 async function handleKioskAbsent(params: URLSearchParams) {
   requireStaff(['admin', 'piket']);
-  const sb = requireSupabase();
   const { date: today } = getJakartaNow();
+  const forceRefresh = params.get('refresh') === '1';
   const { page, limit, offset } = normalizePagination(params.get('page'), params.get('limit'), 15, 30);
   const classIdFilter = params.get('class_id');
   const search = (params.get('search') || '').trim().toLowerCase();
 
-  const [kelasList, teachersRes, todayIdsRes, allStudentsRes] = await Promise.all([
-    loadAllKelas(),
-    sb.from('users').select(COLS.usersTeacher).limit(200),
-    sb.from('absensi').select('siswa_id').eq('tanggal', today).limit(1500),
-    sb.from('siswa').select('id, nisn, nama, kelas, rfid_uid').eq('aktif', true).order('kelas').order('nama').limit(1500),
+  const [kelasList, teachersList, todayRows, allStudents] = await Promise.all([
+    loadAllKelas(forceRefresh),
+    loadAllTeachers(forceRefresh),
+    loadAbsensiByDate(today, forceRefresh),
+    loadStudentsLite(forceRefresh),
   ]);
 
-  const loggedIds = new Set((todayIdsRes.data || []).map((r) => Number(r.siswa_id)));
+  const loggedIds = new Set(todayRows.map((r) => r.siswa_id));
   const teacherByEmail = new Map<string, { id: number; name: string; phone: string }>();
-  for (const t of teachersRes.data || []) {
-    teacherByEmail.set(String(t.email || '').toLowerCase(), {
-      id: Number(t.id),
-      name: String(t.name),
-      phone: String(t.phone || ''),
+  for (const t of teachersList) {
+    teacherByEmail.set(t.email.toLowerCase(), {
+      id: t.id,
+      name: t.name,
+      phone: t.phone || '',
     });
   }
   const kelasByName = new Map(kelasList.map((k) => [k.nama_kelas, k]));
-  const filterClassName = await resolveClassNameById(classIdFilter);
+  const numClassId = classIdFilter ? Number(classIdFilter) : NaN;
+  const filterClassName = Number.isFinite(numClassId)
+    ? kelasList.find((k) => k.id === numClassId)?.nama_kelas ?? null
+    : null;
 
   const absentAll: KioskAbsentStudent[] = [];
-  for (const s of allStudentsRes.data || []) {
-    const sid = Number(s.id);
-    if (loggedIds.has(sid)) continue;
-    const className = String(s.kelas || 'Belum Ada Kelas');
+  for (const s of allStudents) {
+    if (!s.aktif) continue;
+    if (loggedIds.has(s.id)) continue;
+    const className = s.kelas || 'Belum Ada Kelas';
     if (filterClassName && className !== filterClassName) continue;
     if (
       search &&
-      !String(s.nama).toLowerCase().includes(search) &&
-      !String(s.nisn).toLowerCase().includes(search) &&
+      !s.nama.toLowerCase().includes(search) &&
+      !s.nisn.toLowerCase().includes(search) &&
       !className.toLowerCase().includes(search)
     ) {
       continue;
@@ -953,12 +1532,12 @@ async function handleKioskAbsent(params: URLSearchParams) {
     const kInfo = kelasByName.get(className);
     const teacher = kInfo?.wali_kelas_email ? teacherByEmail.get(kInfo.wali_kelas_email.toLowerCase()) : undefined;
     absentAll.push({
-      id: sid,
-      nisn: String(s.nisn),
-      full_name: String(s.nama),
+      id: s.id,
+      nisn: s.nisn,
+      full_name: s.nama,
       class_id: kInfo?.id ?? null,
       class_name: className,
-      rfid_uid: s.rfid_uid ? String(s.rfid_uid) : null,
+      rfid_uid: s.rfid_uid,
       homeroom_teacher_id: teacher?.id ?? null,
       homeroom_teacher_name: teacher?.name ?? null,
       homeroom_teacher_phone: teacher?.phone ?? '',
@@ -1003,29 +1582,22 @@ async function handleClassesOptions(): Promise<{ classes: ClassOption[] }> {
 
 async function handleClassesList(params: URLSearchParams) {
   requireStaff();
-  const sb = requireSupabase();
   const { page, limit, offset } = normalizePagination(params.get('page'), params.get('limit'), 10, 30);
   const search = (params.get('search') || '').trim().toLowerCase();
 
-  const [kelasList, teachersRes, stuClassesRes] = await Promise.all([
+  const [kelasList, teachers, allStudents] = await Promise.all([
     loadAllKelas(),
-    sb.from('users').select(COLS.usersTeacher).order('name').limit(200),
-    sb.from('siswa').select('kelas').eq('aktif', true).limit(2000),
+    loadAllTeachers(),
+    loadStudentsLite(),
   ]);
 
   const countByClass = new Map<string, number>();
-  for (const s of stuClassesRes.data || []) {
-    const cname = String(s.kelas || '');
+  for (const s of allStudents) {
+    if (!s.aktif) continue;
+    const cname = s.kelas || '';
     countByClass.set(cname, (countByClass.get(cname) || 0) + 1);
   }
 
-  const teachers: UserItem[] = (teachersRes.data || []).map((t) => ({
-    id: Number(t.id),
-    name: String(t.name),
-    email: String(t.email),
-    role: (t.role === 'admin' || t.role === 'piket' ? t.role : 'teacher') as UserRole,
-    phone: String(t.phone || ''),
-  }));
   const teacherByEmail = new Map(teachers.map((t) => [t.email.toLowerCase(), t]));
 
   const mapped: ClassItem[] = kelasList
@@ -1142,6 +1714,10 @@ async function handleUpdateClass(id: number, body: { class_name?: string; homero
   }
 
   kelasCache = null;
+  kelasInFlight = null;
+  if (oldName && oldName !== className) {
+    invalidateStudentsCache();
+  }
   const updated: ClassItem = {
     id: Number(data.id),
     class_name: String(data.nama_kelas),
@@ -1166,6 +1742,8 @@ async function handleDeleteClass(id: number) {
     await sb.from('siswa').update({ kelas: 'Belum Ada Kelas' }).eq('kelas', oldName);
   }
   kelasCache = null;
+  kelasInFlight = null;
+  invalidateStudentsCache();
   return { deleted: true, id };
 }
 
@@ -1204,11 +1782,15 @@ async function handleStudentsList(params: URLSearchParams) {
   const sb = requireSupabase();
   const { page, limit, offset } = normalizePagination(params.get('page'), params.get('limit'), 15, 30);
   const search = sanitizeSearchTerm(params.get('search') || '');
-  const className = await resolveClassNameById(params.get('classId'));
+  const classIdParam = params.get('classId');
   const statusFilter = params.get('status') || '';
 
-  const kelasList = await loadAllKelas();
+  const [kelasList, allStudentsLite] = await Promise.all([loadAllKelas(), loadStudentsLite()]);
   const kelasIdByName = new Map(kelasList.map((k) => [k.nama_kelas, k.id]));
+  const numClassId = classIdParam ? Number(classIdParam) : NaN;
+  const className = Number.isFinite(numClassId)
+    ? kelasList.find((k) => k.id === numClassId)?.nama_kelas ?? null
+    : null;
 
   let query = sb
     .from('siswa')
@@ -1225,21 +1807,23 @@ async function handleStudentsList(params: URLSearchParams) {
     );
   }
 
-  const [pageRes, cardsCountRes, activeCountRes] = await Promise.all([
-    query.range(offset, offset + limit - 1),
-    sb.from('siswa').select('id', { count: 'exact', head: true }).not('rfid_uid', 'is', null),
-    sb.from('siswa').select('id', { count: 'exact', head: true }).eq('aktif', true),
-  ]);
-
+  const pageRes = await query.range(offset, offset + limit - 1);
   if (pageRes.error) {
     throw createHttpError(`Gagal memuat data siswa: ${pageRes.error.message}`, 500);
+  }
+
+  let totalRegisteredCards = 0;
+  let totalActiveStudents = 0;
+  for (const s of allStudentsLite) {
+    if (s.rfid_uid) totalRegisteredCards++;
+    if (s.aktif) totalActiveStudents++;
   }
 
   const total = pageRes.count ?? 0;
   return {
     students: (pageRes.data || []).map((r) => mapSiswaToStudentItem(r, kelasIdByName)),
-    totalRegisteredCards: cardsCountRes.count ?? 0,
-    totalActiveStudents: activeCountRes.count ?? 0,
+    totalRegisteredCards,
+    totalActiveStudents,
     pagination: buildPaginationMeta(page, limit, total),
   };
 }
@@ -1287,6 +1871,7 @@ async function handleCreateStudent(body: Record<string, unknown>) {
     throw createHttpError(`Gagal menambah siswa: ${error.message}`, 500);
   }
 
+  invalidateStudentsCache();
   return mapSiswaToStudentItem(data, kelasIdByName);
 }
 
@@ -1352,6 +1937,7 @@ async function handleUpdateStudent(id: number, body: Record<string, unknown>) {
     throw createHttpError(`Gagal memperbarui data siswa: ${error.message}`, 500);
   }
 
+  invalidateStudentsCache();
   return mapSiswaToStudentItem(data, kelasIdByName);
 }
 
@@ -1371,6 +1957,7 @@ async function handleToggleStudentStatus(id: number, body: { is_active?: boolean
   }
   const { error } = await sb.from('siswa').update(updates).eq('id', id);
   if (error) throw createHttpError(`Gagal mengubah status siswa: ${error.message}`, 500);
+  invalidateStudentsCache();
   return {
     id,
     is_active: nextActive,
@@ -1383,6 +1970,7 @@ async function handleDeleteStudent(id: number) {
   const sb = requireSupabase();
   const { error } = await sb.from('siswa').delete().eq('id', id);
   if (error) throw createHttpError(`Gagal menghapus siswa: ${error.message}`, 500);
+  invalidateStudentsCache();
   return { deleted: true, id };
 }
 
@@ -1393,6 +1981,7 @@ async function handleBulkDeleteStudents(body: { ids?: number[] }) {
   if (ids.length === 0) throw createHttpError('Pilih minimal satu siswa untuk dihapus.', 400);
   const { error } = await sb.from('siswa').delete().in('id', ids);
   if (error) throw createHttpError(`Gagal menghapus siswa terpilih: ${error.message}`, 500);
+  invalidateStudentsCache();
   return { deletedCount: ids.length, message: `${ids.length} data siswa berhasil dihapus.` };
 }
 
@@ -1712,6 +2301,7 @@ async function handleBulkImportStudents(body: { rows?: Array<Record<string, stri
     }
   }
 
+  invalidateStudentsCache();
   return { created, updated, skipped, errors };
 }
 
@@ -1794,6 +2384,8 @@ async function handleCreateUser(body: {
     phone: String(data.phone || ''),
     created_at: data.created_at ? String(data.created_at) : undefined,
   };
+  teachersCache = null;
+  teachersInFlight = null;
   return created;
 }
 
@@ -1807,6 +2399,21 @@ async function handleUpdateUser(
   const email = String(body.email || '').trim().toLowerCase();
   const role: UserRole = body.role === 'admin' || body.role === 'piket' ? body.role : 'teacher';
   if (!name || !email) throw createHttpError('Nama dan username wajib diisi.', 400);
+
+  // Prevent demoting the last remaining Administrator account
+  if (role !== 'admin') {
+    const { data: targetRows } = await sb.from('users').select('id, role').eq('id', id).limit(1);
+    if (targetRows?.[0]?.role === 'admin') {
+      const { count: otherAdmins } = await sb
+        .from('users')
+        .select('id', { count: 'exact', head: true })
+        .eq('role', 'admin')
+        .neq('id', id);
+      if (!otherAdmins || otherAdmins < 1) {
+        throw createHttpError('Tidak dapat mengubah peran akun Administrator terakhir.', 400);
+      }
+    }
+  }
 
   const updates: Record<string, unknown> = {
     name,
@@ -1841,6 +2448,8 @@ async function handleUpdateUser(
     phone: String(data.phone || ''),
     created_at: data.created_at ? String(data.created_at) : undefined,
   };
+  teachersCache = null;
+  teachersInFlight = null;
   return updated;
 }
 
@@ -1850,8 +2459,22 @@ async function handleDeleteUser(id: number) {
     throw createHttpError('Anda tidak dapat menghapus akun Anda sendiri.', 400);
   }
   const sb = requireSupabase();
+  // Prevent deleting the last remaining Administrator account
+  const { data: targetRows } = await sb.from('users').select('id, role').eq('id', id).limit(1);
+  if (targetRows?.[0]?.role === 'admin') {
+    const { count: otherAdmins } = await sb
+      .from('users')
+      .select('id', { count: 'exact', head: true })
+      .eq('role', 'admin')
+      .neq('id', id);
+    if (!otherAdmins || otherAdmins < 1) {
+      throw createHttpError('Tidak dapat menghapus akun Administrator terakhir.', 400);
+    }
+  }
   const { error } = await sb.from('users').delete().eq('id', id);
   if (error) throw createHttpError(`Gagal menghapus user: ${error.message}`, 500);
+  teachersCache = null;
+  teachersInFlight = null;
   return { deleted: true, id };
 }
 
@@ -1920,6 +2543,8 @@ async function handleCreateAnnouncement(body: {
     .select(COLS.pengumuman)
     .single();
   if (error) throw createHttpError(`Gagal membuat pengumuman: ${error.message}`, 500);
+  activeAnnouncementsCache = null;
+  activeAnnouncementsInFlight = null;
   return { item: mapPengumumanRow(data) };
 }
 
@@ -1942,6 +2567,8 @@ async function handleUpdateAnnouncement(
     .select(COLS.pengumuman)
     .single();
   if (error) throw createHttpError(`Gagal memperbarui pengumuman: ${error.message}`, 500);
+  activeAnnouncementsCache = null;
+  activeAnnouncementsInFlight = null;
   return { item: mapPengumumanRow(data) };
 }
 
@@ -1950,6 +2577,8 @@ async function handleDeleteAnnouncement(id: number) {
   const sb = requireSupabase();
   const { error } = await sb.from('pengumuman').delete().eq('id', id);
   if (error) throw createHttpError(`Gagal menghapus pengumuman: ${error.message}`, 500);
+  activeAnnouncementsCache = null;
+  activeAnnouncementsInFlight = null;
   return { deleted: true, id };
 }
 
@@ -1958,33 +2587,29 @@ async function handleDeleteAnnouncement(id: number) {
 // ============================================================================
 async function handleAttendanceRoster(params: URLSearchParams) {
   requireStaff(['admin', 'piket']);
-  const sb = requireSupabase();
   const date = params.get('date') || getJakartaNow().date;
-  const className = await resolveClassNameById(params.get('classId'));
+  const classIdParam = params.get('classId');
   const statusFilter = params.get('status') || '';
   const search = (params.get('search') || '').trim().toLowerCase();
+  const forceRefresh = params.get('refresh') === '1';
   const { page, limit, offset } = normalizePagination(params.get('page'), params.get('limit'), 15, 30);
 
-  const [settings, holidays, kelasList, logsRes] = await Promise.all([
-    loadSettingsRow(),
-    loadHolidays(),
-    loadAllKelas(),
-    sb.from('absensi').select(COLS.absensi).eq('tanggal', date).limit(1500),
+  // Single parallel burst using cached student directory & daily attendance
+  const [settings, holidays, kelasList, dateLogs, allStudents] = await Promise.all([
+    loadSettingsRow(forceRefresh),
+    loadHolidays(forceRefresh),
+    loadAllKelas(forceRefresh),
+    loadAbsensiByDate(date, forceRefresh),
+    loadStudentsLite(forceRefresh),
   ]);
 
-  let stuQuery = sb
-    .from('siswa')
-    .select(COLS.siswaLite)
-    .order('kelas', { ascending: true })
-    .order('nama', { ascending: true })
-    .limit(1500);
-  if (className) stuQuery = stuQuery.eq('kelas', className);
-
-  const { data: stuData, error: stuErr } = await stuQuery;
-  if (stuErr) throw createHttpError(`Gagal memuat daftar siswa: ${stuErr.message}`, 500);
+  const numClassId = classIdParam ? Number(classIdParam) : NaN;
+  const className = Number.isFinite(numClassId)
+    ? kelasList.find((k) => k.id === numClassId)?.nama_kelas ?? null
+    : null;
 
   const kelasIdByName = new Map(kelasList.map((k) => [k.nama_kelas, k.id]));
-  const logByStudent = new Map((logsRes.data || []).map((l) => [Number(l.siswa_id), l]));
+  const logByStudent = new Map(dateLogs.map((l) => [l.siswa_id, l]));
 
   const summary = {
     total: 0,
@@ -1992,14 +2617,19 @@ async function handleAttendanceRoster(params: URLSearchParams) {
     izinSakitCount: 0,
     belumCount: 0,
     sudahCount: 0,
+    sudahPulangCount: 0,
+    belumPulangCount: 0,
     byStatus: { hadir: 0, terlambat: 0, sakit: 0, izin: 0, alpa: 0 },
   };
 
   const fullRoster: ManualRosterItem[] = [];
-  for (const s of stuData || []) {
-    const sid = Number(s.id);
+  for (const s of allStudents) {
+    if (className && s.kelas !== className) continue;
+    const sid = s.id;
     const log = logByStudent.get(sid);
     const st = (log?.status as ManualRosterItem['status']) ?? null;
+    const hasCheckOut = Boolean(log?.jam_pulang);
+    const isPresent = st === 'hadir' || st === 'terlambat';
 
     summary.total++;
     if (st) {
@@ -2019,31 +2649,39 @@ async function handleAttendanceRoster(params: URLSearchParams) {
       } else if (st === 'alpa') {
         summary.byStatus.alpa++;
       }
+      if (isPresent) {
+        if (hasCheckOut) summary.sudahPulangCount++;
+        else summary.belumPulangCount++;
+      }
     } else {
       summary.belumCount++;
     }
 
     if (search) {
       const matchSearch =
-        String(s.nama).toLowerCase().includes(search) ||
-        String(s.nisn).toLowerCase().includes(search) ||
-        String(s.kelas || '').toLowerCase().includes(search);
+        s.nama.toLowerCase().includes(search) ||
+        s.nisn.toLowerCase().includes(search) ||
+        s.kelas.toLowerCase().includes(search);
       if (!matchSearch) continue;
     }
 
     if (statusFilter === 'belum' && st !== null) continue;
     if (statusFilter === 'sudah' && st === null) continue;
+    if (statusFilter === 'belum_pulang' && (!isPresent || hasCheckOut)) continue;
+    if (statusFilter === 'sudah_pulang' && (!isPresent || !hasCheckOut)) continue;
     if (
       statusFilter &&
       statusFilter !== 'belum' &&
       statusFilter !== 'sudah' &&
+      statusFilter !== 'belum_pulang' &&
+      statusFilter !== 'sudah_pulang' &&
       st !== statusFilter
     ) {
       continue;
     }
 
     const lateMeta = st
-      ? computeLateMeta(st, log?.jam_masuk ? String(log.jam_masuk) : null, settings.batas_jam_masuk)
+      ? computeLateMeta(st, log?.jam_masuk ?? null, settings.batas_jam_masuk)
       : { late_minutes: null, late_detail: null };
     const lockKey = `${sid}:${date}`;
     const cardReason = (log?.keterangan_kartu === 'kartu_hilang' || log?.keterangan_kartu === 'kartu_ketinggalan'
@@ -2052,27 +2690,35 @@ async function handleAttendanceRoster(params: URLSearchParams) {
 
     fullRoster.push({
       student_id: sid,
-      nisn: String(s.nisn),
-      full_name: String(s.nama),
-      rfid_uid: s.rfid_uid ? String(s.rfid_uid) : null,
-      class_id: kelasIdByName.get(String(s.kelas || '')) ?? null,
-      class_name: String(s.kelas || 'Belum Ada Kelas'),
-      is_active: s.aktif !== false,
-      missed_card_count: Number(s.kartu_ketinggalan_count || 0),
-      deactivated_reason: String(s.alasan_nonaktif || ''),
-      log_id: log ? Number(log.id) : null,
-      check_in_time: log?.jam_masuk ? String(log.jam_masuk).slice(0, 8) : null,
-      check_out_time: log?.jam_pulang ? String(log.jam_pulang).slice(0, 8) : null,
+      nisn: s.nisn,
+      full_name: s.nama,
+      rfid_uid: s.rfid_uid,
+      class_id: kelasIdByName.get(s.kelas) ?? null,
+      class_name: s.kelas || 'Belum Ada Kelas',
+      is_active: s.aktif,
+      missed_card_count: s.kartu_ketinggalan_count,
+      deactivated_reason: s.alasan_nonaktif,
+      log_id: log ? log.id : null,
+      check_in_time: log?.jam_masuk ? log.jam_masuk.slice(0, 8) : null,
+      check_out_time: log?.jam_pulang ? log.jam_pulang.slice(0, 8) : null,
       status: st,
       card_issue_reason: cardReason,
-      notes: log?.keterangan ? String(log.keterangan) : '',
+      notes: log?.keterangan || '',
       is_locked: Boolean(log) && !manualUnlockedKeys.has(lockKey),
       ...lateMeta,
     });
   }
 
+  const now = getJakartaNow();
+  const checkOutStart = settings.mulai_jam_pulang || '14:00';
+  const isCheckOutOpen =
+    date < now.date || (date === now.date && now.hhmm >= checkOutStart);
+
   return {
     date,
+    serverTime: now.time,
+    checkOutStart,
+    isCheckOutOpen,
     dayStatus: evaluateDayStatus(date, parseSchoolDays(settings.hari_sekolah), holidays),
     summary,
     roster: fullRoster.slice(offset, offset + limit),
@@ -2141,6 +2787,7 @@ async function handleSaveManualAttendance(body: {
   }
 
   manualUnlockedKeys.delete(`${studentId}:${date}`);
+  invalidateAttendanceCaches(date);
 
   const { data: stuRow } = await sb
     .from('siswa')
@@ -2164,6 +2811,7 @@ async function handleSaveManualAttendance(body: {
       stuPatch.alasan_nonaktif = deactivatedReason;
     }
     await sb.from('siswa').update(stuPatch).eq('id', studentId);
+    invalidateStudentsCache();
   }
 
   const lateMeta = computeLateMeta(status, checkInTime, settings.batas_jam_masuk);
@@ -2187,41 +2835,227 @@ async function handleSaveManualAttendance(body: {
   };
 }
 
+async function handleManualCheckOut(body: {
+  student_id: number;
+  date?: string;
+  check_out_time?: string;
+}) {
+  requireStaff(['admin', 'piket']);
+  const sb = requireSupabase();
+  const studentId = Number(body.student_id);
+  const now = getJakartaNow();
+  const date = body.date || now.date;
+  const settings = await loadSettingsRow();
+  const checkOutStart = settings.mulai_jam_pulang || '14:00';
+
+  if (date > now.date) {
+    throw createHttpError('Tidak dapat mencatat absen pulang untuk tanggal yang akan datang.', 400);
+  }
+  if (date === now.date && now.hhmm < checkOutStart) {
+    throw createHttpError(
+      `Absen pulang baru dibuka mulai pukul ${checkOutStart} WIB.`,
+      400
+    );
+  }
+
+  const { data: logRows, error: logErr } = await sb
+    .from('absensi')
+    .select('id, status, jam_masuk, jam_pulang')
+    .eq('siswa_id', studentId)
+    .eq('tanggal', date)
+    .limit(1);
+
+  if (logErr) {
+    throw createHttpError(`Gagal memeriksa data absensi siswa: ${logErr.message}`, 500);
+  }
+
+  const existing = logRows?.[0];
+  if (!existing || (existing.status !== 'hadir' && existing.status !== 'terlambat')) {
+    throw createHttpError(
+      'Siswa harus berstatus Hadir atau Terlambat (sudah absen masuk) sebelum mencatat absen pulang.',
+      400
+    );
+  }
+
+  if (existing.jam_pulang) {
+    throw createHttpError(
+      `Siswa sudah tercatat absen pulang pada pukul ${String(existing.jam_pulang).slice(0, 8)} WIB.`,
+      400
+    );
+  }
+
+  const rawProvided = typeof body.check_out_time === 'string' ? body.check_out_time.trim() : '';
+  const checkOutTime =
+    rawProvided && /^\d{2}:\d{2}(:\d{2})?$/.test(rawProvided)
+      ? rawProvided.length === 5
+        ? `${rawProvided}:00`
+        : rawProvided
+      : date === now.date
+        ? now.time
+        : `${checkOutStart}:00`;
+
+  if (checkOutTime.slice(0, 5) < checkOutStart) {
+    throw createHttpError(
+      `Jam pulang tidak boleh lebih awal dari jam mulai pulang (${checkOutStart} WIB).`,
+      400
+    );
+  }
+
+  const { error: updErr } = await sb
+    .from('absensi')
+    .update({
+      jam_pulang: checkOutTime,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', Number(existing.id));
+
+  if (updErr) {
+    throw createHttpError(`Gagal menyimpan absen pulang: ${updErr.message}`, 500);
+  }
+  invalidateAttendanceCaches(date);
+
+  if (date === now.date) {
+    const { data: stuRows } = await sb
+      .from('siswa')
+      .select('nama, kelas, rfid_uid')
+      .eq('id', studentId)
+      .limit(1);
+    const stu = stuRows?.[0];
+    if (stu) {
+      pushTapEvent({
+        id: tapSeq++,
+        rfid_uid: stu.rfid_uid ? String(stu.rfid_uid) : undefined,
+        student_id: studentId,
+        student_name: String(stu.nama),
+        class_name: String(stu.kelas || '-'),
+        action: 'check_out',
+        status: 'success',
+        attendance_status: String(existing.status),
+        message: 'Absen pulang manual berhasil dicatat.',
+        tap_time: checkOutTime,
+        tap_date: date,
+      });
+    }
+  }
+
+  return {
+    saved: true,
+    student_id: studentId,
+    date,
+    check_out_time: checkOutTime,
+    check_out_start: checkOutStart,
+  };
+}
+
+async function handleBulkManualCheckOut(body: {
+  date?: string;
+  classId?: string | number;
+}) {
+  requireStaff(['admin', 'piket']);
+  const sb = requireSupabase();
+  const now = getJakartaNow();
+  const date = body.date || now.date;
+  const settings = await loadSettingsRow();
+  const checkOutStart = settings.mulai_jam_pulang || '14:00';
+
+  if (date > now.date) {
+    throw createHttpError('Tidak dapat mencatat absen pulang untuk tanggal yang akan datang.', 400);
+  }
+  if (date === now.date && now.hhmm < checkOutStart) {
+    throw createHttpError(
+      `Absen pulang massal baru dibuka mulai pukul ${checkOutStart} WIB.`,
+      400
+    );
+  }
+
+  const checkOutTime = date === now.date ? now.time : `${checkOutStart}:00`;
+
+  let allowedStudentIds: Set<number> | null = null;
+  if (body.classId) {
+    const kelasList = await loadAllKelas();
+    const targetClass = kelasList.find((k) => String(k.id) === String(body.classId));
+    if (targetClass) {
+      const { data: stus } = await sb
+        .from('siswa')
+        .select('id')
+        .eq('kelas', targetClass.nama_kelas)
+        .limit(1500);
+      allowedStudentIds = new Set((stus || []).map((s) => Number(s.id)));
+    }
+  }
+
+  const { data: pendingRows, error: fetchErr } = await sb
+    .from('absensi')
+    .select('id, siswa_id')
+    .eq('tanggal', date)
+    .in('status', ['hadir', 'terlambat'])
+    .is('jam_pulang', null)
+    .limit(1500);
+
+  if (fetchErr) {
+    throw createHttpError(`Gagal memuat daftar siswa belum pulang: ${fetchErr.message}`, 500);
+  }
+
+  const targetIds = (pendingRows || [])
+    .filter((r) => !allowedStudentIds || allowedStudentIds.has(Number(r.siswa_id)))
+    .map((r) => Number(r.id));
+
+  if (targetIds.length === 0) {
+    return {
+      updated: 0,
+      date,
+      check_out_time: checkOutTime,
+      message: 'Semua siswa yang hadir sudah tercatat absen pulang.',
+    };
+  }
+
+  const { error: updErr } = await sb
+    .from('absensi')
+    .update({
+      jam_pulang: checkOutTime,
+      updated_at: new Date().toISOString(),
+    })
+    .in('id', targetIds);
+
+  if (updErr) {
+    throw createHttpError(`Gagal mencatat absen pulang massal: ${updErr.message}`, 500);
+  }
+  invalidateAttendanceCaches(date);
+
+  return {
+    updated: targetIds.length,
+    date,
+    check_out_time: checkOutTime,
+    message: `Berhasil mencatat absen pulang untuk ${targetIds.length} siswa pada pukul ${checkOutTime} WIB.`,
+  };
+}
+
 // ============================================================================
 // Reports (Attendance Summary & Logs + Student Report + Analytics)
 // ============================================================================
 async function handleAttendanceSummary(params: URLSearchParams) {
   requireStaff();
-  const sb = requireSupabase();
   const today = getJakartaNow().date;
   const startDate = params.get('startDate') || today;
   const endDate = params.get('endDate') || today;
-  const className = await resolveClassNameById(params.get('classId'));
+  const classIdParam = params.get('classId');
   const search = (params.get('search') || '').trim().toLowerCase();
   const printAll = params.get('printAll') === '1';
   const { page, limit, offset } = normalizePagination(params.get('page'), params.get('limit'), 15, 50);
 
-  const [settings, holidays, logsRes] = await Promise.all([
+  // Single parallel burst instead of 3 sequential round-trips
+  const [settings, holidays, kelasList, allStudents, periodLogs] = await Promise.all([
     loadSettingsRow(),
     loadHolidays(),
-    sb
-      .from('absensi')
-      .select('siswa_id, tanggal, status')
-      .gte('tanggal', startDate)
-      .lte('tanggal', endDate)
-      .limit(10000),
+    loadAllKelas(),
+    loadStudentsLite(),
+    loadAbsensiRange(startDate, endDate),
   ]);
 
-  let stuQuery = sb
-    .from('siswa')
-    .select('id, nisn, nama, kelas, rfid_uid')
-    .eq('aktif', true)
-    .order('kelas')
-    .order('nama')
-    .limit(2000);
-  if (className) stuQuery = stuQuery.eq('kelas', className);
-  const { data: stuData, error: stuErr } = await stuQuery;
-  if (stuErr) throw createHttpError(`Gagal memuat rekap absensi: ${stuErr.message}`, 500);
+  const numClassId = classIdParam ? Number(classIdParam) : NaN;
+  const className = Number.isFinite(numClassId)
+    ? kelasList.find((k) => k.id === numClassId)?.nama_kelas ?? null
+    : null;
 
   const schoolDays = parseSchoolDays(settings.hari_sekolah);
   const allDates = enumerateDates(startDate, endDate);
@@ -2233,39 +3067,40 @@ async function handleAttendanceSummary(params: URLSearchParams) {
   }
 
   const countsByStudent = new Map<number, { hadir: number; terlambat: number; izin: number; sakit: number; alpa: number }>();
-  for (const l of logsRes.data || []) {
-    const sid = Number(l.siswa_id);
-    const cur = countsByStudent.get(sid) || { hadir: 0, terlambat: 0, izin: 0, sakit: 0, alpa: 0 };
+  for (const l of periodLogs) {
+    const cur = countsByStudent.get(l.siswa_id) || { hadir: 0, terlambat: 0, izin: 0, sakit: 0, alpa: 0 };
     if (l.status === 'hadir') cur.hadir++;
     else if (l.status === 'terlambat') cur.terlambat++;
     else if (l.status === 'izin') cur.izin++;
     else if (l.status === 'sakit') cur.sakit++;
     else if (l.status === 'alpa') cur.alpa++;
-    countsByStudent.set(sid, cur);
+    countsByStudent.set(l.siswa_id, cur);
   }
 
   const summaries: StudentAttendanceSummary[] = [];
-  for (const s of stuData || []) {
+  for (const s of allStudents) {
+    if (!s.aktif) continue;
+    if (className && s.kelas !== className) continue;
     if (
       search &&
-      !String(s.nama).toLowerCase().includes(search) &&
-      !String(s.nisn).toLowerCase().includes(search) &&
-      !String(s.kelas || '').toLowerCase().includes(search)
+      !s.nama.toLowerCase().includes(search) &&
+      !s.nisn.toLowerCase().includes(search) &&
+      !s.kelas.toLowerCase().includes(search)
     ) {
       continue;
     }
-    const c = countsByStudent.get(Number(s.id)) || { hadir: 0, terlambat: 0, izin: 0, sakit: 0, alpa: 0 };
+    const c = countsByStudent.get(s.id) || { hadir: 0, terlambat: 0, izin: 0, sakit: 0, alpa: 0 };
     const totalMasuk = c.hadir + c.terlambat;
     const totalLogged = totalMasuk + c.izin + c.sakit + c.alpa;
     const belumAbsen = Math.max(0, effectiveDays - totalLogged);
     const percentage = effectiveDays > 0 ? Math.min(100, Math.round((totalMasuk / effectiveDays) * 100)) : 0;
 
     summaries.push({
-      student_id: Number(s.id),
-      nisn: String(s.nisn),
-      full_name: String(s.nama),
-      rfid_uid: s.rfid_uid ? String(s.rfid_uid) : null,
-      class_name: String(s.kelas || 'Belum Ada Kelas'),
+      student_id: s.id,
+      nisn: s.nisn,
+      full_name: s.nama,
+      rfid_uid: s.rfid_uid,
+      class_name: s.kelas || 'Belum Ada Kelas',
       effective_days: effectiveDays,
       hadir: c.hadir,
       terlambat: c.terlambat,
@@ -2292,57 +3127,48 @@ async function handleAttendanceSummary(params: URLSearchParams) {
 
 async function handleAttendanceReports(params: URLSearchParams) {
   requireStaff();
-  const sb = requireSupabase();
   const today = getJakartaNow().date;
   const startDate = params.get('startDate') || today;
   const endDate = params.get('endDate') || today;
-  const className = await resolveClassNameById(params.get('classId'));
+  const classIdParam = params.get('classId');
   const statusFilter = params.get('status') || '';
   const search = (params.get('search') || '').trim().toLowerCase();
   const printAll = params.get('printAll') === '1';
   const { page, limit, offset } = normalizePagination(params.get('page'), params.get('limit'), 15, 50);
 
-  const settings = await loadSettingsRow();
+  // Single parallel burst instead of 4 sequential round-trips
+  const [settings, kelasList, allStudents, logData] = await Promise.all([
+    loadSettingsRow(),
+    loadAllKelas(),
+    loadStudentsLite(),
+    loadAbsensiRange(startDate, endDate),
+  ]);
 
-  let stuQuery = sb.from('siswa').select('id, nisn, nama, kelas, rfid_uid').limit(2000);
-  if (className) stuQuery = stuQuery.eq('kelas', className);
-  const { data: stuData } = await stuQuery;
-  const studentMap = new Map<number, { nisn: string; nama: string; kelas: string; rfid_uid: string | null }>();
-  for (const s of stuData || []) {
+  const numClassId = classIdParam ? Number(classIdParam) : NaN;
+  const className = Number.isFinite(numClassId)
+    ? kelasList.find((k) => k.id === numClassId)?.nama_kelas ?? null
+    : null;
+
+  const studentMap = new Map<number, StudentLiteRow>();
+  for (const s of allStudents) {
+    if (className && s.kelas !== className) continue;
     if (
       search &&
-      !String(s.nama).toLowerCase().includes(search) &&
-      !String(s.nisn).toLowerCase().includes(search) &&
-      !String(s.kelas || '').toLowerCase().includes(search)
+      !s.nama.toLowerCase().includes(search) &&
+      !s.nisn.toLowerCase().includes(search) &&
+      !s.kelas.toLowerCase().includes(search)
     ) {
       continue;
     }
-    studentMap.set(Number(s.id), {
-      nisn: String(s.nisn),
-      nama: String(s.nama),
-      kelas: String(s.kelas || 'Belum Ada Kelas'),
-      rfid_uid: s.rfid_uid ? String(s.rfid_uid) : null,
-    });
+    studentMap.set(s.id, s);
   }
-
-  let logQuery = sb
-    .from('absensi')
-    .select(COLS.absensi)
-    .gte('tanggal', startDate)
-    .lte('tanggal', endDate)
-    .order('tanggal', { ascending: false })
-    .order('id', { ascending: false })
-    .limit(5000);
-  if (statusFilter) logQuery = logQuery.eq('status', statusFilter);
-
-  const { data: logData, error } = await logQuery;
-  if (error) throw createHttpError(`Gagal memuat log absensi: ${error.message}`, 500);
 
   const stats = { total: 0, hadir: 0, terlambat: 0, izinSakit: 0, alpa: 0 };
   const matchedLogs: AttendanceRecord[] = [];
 
-  for (const r of logData || []) {
-    const stu = studentMap.get(Number(r.siswa_id));
+  for (const r of logData) {
+    if (statusFilter && r.status !== statusFilter) continue;
+    const stu = studentMap.get(r.siswa_id);
     if (!stu) continue;
     stats.total++;
     if (r.status === 'hadir') stats.hadir++;
@@ -2350,19 +3176,19 @@ async function handleAttendanceReports(params: URLSearchParams) {
     else if (r.status === 'izin' || r.status === 'sakit') stats.izinSakit++;
     else if (r.status === 'alpa') stats.alpa++;
 
-    const lateMeta = computeLateMeta(String(r.status), r.jam_masuk ? String(r.jam_masuk) : null, settings.batas_jam_masuk);
+    const lateMeta = computeLateMeta(r.status, r.jam_masuk, settings.batas_jam_masuk);
     matchedLogs.push({
-      id: Number(r.id),
-      student_id: Number(r.siswa_id),
+      id: r.id,
+      student_id: r.siswa_id,
       nisn: stu.nisn,
       full_name: stu.nama,
       rfid_uid: stu.rfid_uid,
       class_name: stu.kelas,
-      date: String(r.tanggal),
-      check_in_time: r.jam_masuk ? String(r.jam_masuk).slice(0, 8) : null,
-      check_out_time: r.jam_pulang ? String(r.jam_pulang).slice(0, 8) : null,
+      date: r.tanggal,
+      check_in_time: r.jam_masuk ? r.jam_masuk.slice(0, 8) : null,
+      check_out_time: r.jam_pulang ? r.jam_pulang.slice(0, 8) : null,
       status: r.status as AttendanceRecord['status'],
-      notes: String(r.keterangan || ''),
+      notes: r.keterangan,
       ...lateMeta,
     });
   }
@@ -2495,15 +3321,14 @@ async function handleResetStudentPasswords(body: {
 
 async function handleAnalytics() {
   requireStaff();
-  const sb = requireSupabase();
   const today = getJakartaNow().date;
   const startDate = offsetDateStr(today, -6);
   const dates = enumerateDates(startDate, today);
 
-  const [kelasList, stusRes, logsRes] = await Promise.all([
+  const [kelasList, allStudents, logsData] = await Promise.all([
     loadAllKelas(),
-    sb.from('siswa').select('id, kelas').eq('aktif', true).limit(2000),
-    sb.from('absensi').select('siswa_id, tanggal, status').gte('tanggal', startDate).lte('tanggal', today).limit(10000),
+    loadStudentsLite(),
+    loadAbsensiRange(startDate, today),
   ]);
 
   const trendMap = new Map(
@@ -2526,15 +3351,16 @@ async function handleAnalytics() {
       alpa_count: 0,
     });
   }
-  for (const s of stusRes.data || []) {
-    const cname = String(s.kelas || 'Belum Ada Kelas');
-    studentClassMap.set(Number(s.id), cname);
+  for (const s of allStudents) {
+    if (!s.aktif) continue;
+    const cname = s.kelas || 'Belum Ada Kelas';
+    studentClassMap.set(s.id, cname);
     const bucket = classCounts.get(cname);
     if (bucket) bucket.total_students++;
   }
 
-  for (const l of logsRes.data || []) {
-    const dayBucket = trendMap.get(String(l.tanggal));
+  for (const l of logsData) {
+    const dayBucket = trendMap.get(l.tanggal);
     if (dayBucket) {
       if (l.status === 'hadir') dayBucket.hadir++;
       else if (l.status === 'terlambat') dayBucket.terlambat++;
@@ -2542,7 +3368,7 @@ async function handleAnalytics() {
       else if (l.status === 'sakit') dayBucket.sakit++;
       else if (l.status === 'alpa') dayBucket.alpa++;
     }
-    const cname = studentClassMap.get(Number(l.siswa_id));
+    const cname = studentClassMap.get(l.siswa_id);
     const clsBucket = cname ? classCounts.get(cname) : undefined;
     if (clsBucket) {
       if (l.status === 'hadir') clsBucket.hadir_count++;
@@ -2660,7 +3486,14 @@ async function handleStudentDashboard(params: URLSearchParams): Promise<StudentD
         : `${today.slice(0, 7)}-01`;
   const endDate = today;
 
-  const [settings, holidays, stuRes, myLogsRes, allPeriodLogsRes, allStudentsRes, annRes] = await Promise.all([
+  const [
+    settings,
+    holidays,
+    stuRes,
+    myLogsRes,
+    activeAnnouncements,
+    firstAttendanceDate,
+  ] = await Promise.all([
     loadSettingsRow(),
     loadHolidays(),
     sb.from('siswa').select(COLS.siswaAuth).eq('id', session.id).limit(1),
@@ -2672,14 +3505,8 @@ async function handleStudentDashboard(params: URLSearchParams): Promise<StudentD
       .lte('tanggal', endDate)
       .order('tanggal', { ascending: false })
       .limit(100),
-    sb
-      .from('absensi')
-      .select('siswa_id, status, jam_masuk')
-      .gte('tanggal', startDate)
-      .lte('tanggal', endDate)
-      .limit(8000),
-    sb.from('siswa').select(COLS.siswaRanking).eq('aktif', true).limit(1500),
-    sb.from('pengumuman').select(COLS.pengumuman).eq('aktif', true).order('id', { ascending: false }).limit(10),
+    loadActiveAnnouncements(),
+    loadFirstAttendanceDate(),
   ]);
 
   const stu = stuRes.data?.[0];
@@ -2691,6 +3518,13 @@ async function handleStudentDashboard(params: URLSearchParams): Promise<StudentD
       { accountDeactivated: true }
     );
   }
+
+  const rankingAvailability = evaluateRankingAvailability(firstAttendanceDate, today);
+
+  // Performance optimization: skip school-wide attendance range & student directory queries before 1-week ranking unlocks
+  const [allPeriodLogs, allStudents] = rankingAvailability.available
+    ? await Promise.all([loadAbsensiRange(startDate, endDate), loadStudentsLite()])
+    : [[], []];
 
   const schoolDays = parseSchoolDays(settings.hari_sekolah);
   const dates = enumerateDates(startDate, endDate);
@@ -2718,6 +3552,8 @@ async function handleStudentDashboard(params: URLSearchParams): Promise<StudentD
   let izin = 0;
   let sakit = 0;
   let alpa = 0;
+  let myMinSum = 0;
+  let myMinCount = 0;
 
   const logs: StudentLogItem[] = (myLogsRes.data || []).map((l) => {
     if (l.status === 'hadir') hadir++;
@@ -2725,6 +3561,11 @@ async function handleStudentDashboard(params: URLSearchParams): Promise<StudentD
     else if (l.status === 'izin') izin++;
     else if (l.status === 'sakit') sakit++;
     else if (l.status === 'alpa') alpa++;
+    const mins = parseTimeToMinutes(l.jam_masuk ? String(l.jam_masuk) : null);
+    if (mins !== null) {
+      myMinSum += mins;
+      myMinCount++;
+    }
     const lateMeta = computeLateMeta(String(l.status), l.jam_masuk ? String(l.jam_masuk) : null, settings.batas_jam_masuk);
     return {
       id: Number(l.id),
@@ -2741,64 +3582,92 @@ async function handleStudentDashboard(params: URLSearchParams): Promise<StudentD
   const totalLogged = totalMasuk + izin + sakit + alpa;
   const belumAbsen = Math.max(0, effectiveDays - totalLogged);
   const percentage = effectiveDays > 0 ? Math.min(100, Math.round((totalMasuk / effectiveDays) * 100)) : 0;
+  const myAvgMin = myMinCount > 0 ? Math.round(myMinSum / myMinCount) : null;
+  const myAvgCheckIn =
+    myAvgMin !== null
+      ? `${String(Math.floor(myAvgMin / 60)).padStart(2, '0')}:${String(myAvgMin % 60).padStart(2, '0')}`
+      : null;
 
-  // Build compact leaderboard
-  const scoreMap = new Map<number, { hadir: number; terlambat: number; minSum: number; minCount: number }>();
-  for (const r of allPeriodLogsRes.data || []) {
-    const sid = Number(r.siswa_id);
-    const cur = scoreMap.get(sid) || { hadir: 0, terlambat: 0, minSum: 0, minCount: 0 };
-    if (r.status === 'hadir') cur.hadir++;
-    else if (r.status === 'terlambat') cur.terlambat++;
-    const mins = parseTimeToMinutes(r.jam_masuk ? String(r.jam_masuk) : null);
-    if (mins !== null) {
-      cur.minSum += mins;
-      cur.minCount++;
+  // Build compact leaderboard only when 1-week ranking window has unlocked
+  let rankedCount = 0;
+  let myRankNumber = 0;
+  let myInTopTen = false;
+  let myEntryAvgCheckIn = myAvgCheckIn;
+  let myEntryHadir = hadir;
+  let myEntryTerlambat = terlambat;
+  let myEntryTotalMasuk = totalMasuk;
+  let myEntryPercentage = percentage;
+  let topTen: StudentLeaderboardItem[] = [];
+
+  if (rankingAvailability.available) {
+    const scoreMap = new Map<number, { hadir: number; terlambat: number; minSum: number; minCount: number }>();
+    for (const r of allPeriodLogs) {
+      const sid = r.siswa_id;
+      const cur = scoreMap.get(sid) || { hadir: 0, terlambat: 0, minSum: 0, minCount: 0 };
+      if (r.status === 'hadir') cur.hadir++;
+      else if (r.status === 'terlambat') cur.terlambat++;
+      const mins = parseTimeToMinutes(r.jam_masuk);
+      if (mins !== null) {
+        cur.minSum += mins;
+        cur.minCount++;
+      }
+      scoreMap.set(sid, cur);
     }
-    scoreMap.set(sid, cur);
+
+    const ranked = allStudents
+      .filter((s) => s.aktif)
+      .map((s) => {
+        const sid = s.id;
+        const sc = scoreMap.get(sid) || { hadir: 0, terlambat: 0, minSum: 0, minCount: 0 };
+        const tot = sc.hadir + sc.terlambat;
+        const pct = effectiveDays > 0 ? Math.min(100, Math.round((tot / effectiveDays) * 100)) : 0;
+        const avgMin = sc.minCount > 0 ? Math.round(sc.minSum / sc.minCount) : null;
+        const avgCheckIn =
+          avgMin !== null
+            ? `${String(Math.floor(avgMin / 60)).padStart(2, '0')}:${String(avgMin % 60).padStart(2, '0')}`
+            : null;
+        return {
+          id: sid,
+          full_name: s.nama,
+          class_name: s.kelas || 'Belum Ada Kelas',
+          gender: s.jenis_kelamin,
+          hadir: sc.hadir,
+          terlambat: sc.terlambat,
+          total_masuk: tot,
+          effective_days: effectiveDays,
+          percentage: pct,
+          avgMin: avgMin ?? 9999,
+          avg_check_in: avgCheckIn,
+        };
+      })
+      .sort((a, b) => b.hadir - a.hadir || b.total_masuk - a.total_masuk || a.avgMin - b.avgMin);
+
+    rankedCount = ranked.length;
+    const myIndex = ranked.findIndex((r) => r.id === session.id);
+    const myEntry = myIndex >= 0 ? ranked[myIndex] : null;
+    myRankNumber = myIndex >= 0 ? myIndex + 1 : ranked.length;
+    myInTopTen = myIndex >= 0 && myIndex < 10;
+    if (myEntry) {
+      myEntryAvgCheckIn = myEntry.avg_check_in;
+      myEntryHadir = myEntry.hadir;
+      myEntryTerlambat = myEntry.terlambat;
+      myEntryTotalMasuk = myEntry.total_masuk;
+      myEntryPercentage = myEntry.percentage;
+    }
+    topTen = ranked.slice(0, 10).map((r, i) => ({
+      rank: i + 1,
+      full_name: r.full_name,
+      class_name: r.class_name,
+      gender: r.gender,
+      hadir: r.hadir,
+      terlambat: r.terlambat,
+      total_masuk: r.total_masuk,
+      effective_days: r.effective_days,
+      percentage: r.percentage,
+      avg_check_in: r.avg_check_in,
+      isCurrentStudent: r.id === session.id,
+    }));
   }
-
-  const ranked = (allStudentsRes.data || [])
-    .map((s) => {
-      const sid = Number(s.id);
-      const sc = scoreMap.get(sid) || { hadir: 0, terlambat: 0, minSum: 0, minCount: 0 };
-      const tot = sc.hadir + sc.terlambat;
-      const pct = effectiveDays > 0 ? Math.min(100, Math.round((tot / effectiveDays) * 100)) : 0;
-      const avgMin = sc.minCount > 0 ? Math.round(sc.minSum / sc.minCount) : null;
-      const avgCheckIn =
-        avgMin !== null
-          ? `${String(Math.floor(avgMin / 60)).padStart(2, '0')}:${String(avgMin % 60).padStart(2, '0')}`
-          : null;
-      return {
-        id: sid,
-        full_name: String(s.nama),
-        class_name: String(s.kelas || 'Belum Ada Kelas'),
-        gender: (s.jenis_kelamin === 'P' ? 'P' : 'L') as 'L' | 'P',
-        hadir: sc.hadir,
-        terlambat: sc.terlambat,
-        total_masuk: tot,
-        effective_days: effectiveDays,
-        percentage: pct,
-        avgMin: avgMin ?? 9999,
-        avg_check_in: avgCheckIn,
-      };
-    })
-    .sort((a, b) => b.hadir - a.hadir || b.total_masuk - a.total_masuk || a.avgMin - b.avgMin);
-
-  const myIndex = ranked.findIndex((r) => r.id === session.id);
-  const myEntry = myIndex >= 0 ? ranked[myIndex] : null;
-  const topTen: StudentLeaderboardItem[] = ranked.slice(0, 10).map((r, i) => ({
-    rank: i + 1,
-    full_name: r.full_name,
-    class_name: r.class_name,
-    gender: r.gender,
-    hadir: r.hadir,
-    terlambat: r.terlambat,
-    total_masuk: r.total_masuk,
-    effective_days: r.effective_days,
-    percentage: r.percentage,
-    avg_check_in: r.avg_check_in,
-    isCurrentStudent: r.id === session.id,
-  }));
 
   const hasCustomPw = Boolean(stu.password_hash);
   const pendingPw = Boolean(stu.pending_password_requested_at);
@@ -2862,38 +3731,49 @@ async function handleStudentDashboard(params: URLSearchParams): Promise<StudentD
     logs,
     pagination: buildPaginationMeta(1, Math.max(1, logs.length), logs.length),
     ranking: {
-      totalStudents: ranked.length,
+      ...rankingAvailability,
+      totalStudents: rankedCount,
       myRank: {
-        rank: myIndex >= 0 ? myIndex + 1 : ranked.length,
-        inTopTen: myIndex >= 0 && myIndex < 10,
-        hadir: myEntry?.hadir ?? hadir,
-        terlambat: myEntry?.terlambat ?? terlambat,
-        total_masuk: myEntry?.total_masuk ?? totalMasuk,
+        rank: myRankNumber,
+        inTopTen: myInTopTen,
+        hadir: myEntryHadir,
+        terlambat: myEntryTerlambat,
+        total_masuk: myEntryTotalMasuk,
         effective_days: effectiveDays,
-        percentage: myEntry?.percentage ?? percentage,
-        avg_check_in: myEntry?.avg_check_in ?? null,
+        percentage: myEntryPercentage,
+        avg_check_in: myEntryAvgCheckIn,
       },
       topTen,
     },
-    announcements: (annRes.data || []).map(mapPengumumanRow),
+    announcements: activeAnnouncements,
   };
 }
 
-async function handleStudentPasswordRequest(body: { currentPassword?: string; newPassword?: string }) {
+async function handleStudentPasswordRequest(body: {
+  currentPassword?: string;
+  newPassword?: string;
+  rfidUid?: string;
+  confirmRfid?: boolean;
+}) {
   const session = requireStudentSession();
+  checkClientRateLimit('student-password', String(session.id), 6, 5 * 60_000);
   const sb = requireSupabase();
   const currentPassword = String(body.currentPassword || '');
   const newPassword = String(body.newPassword || '');
 
-  if (newPassword.length < 6) {
-    throw createHttpError('Password baru minimal 6 karakter.', 400);
+  if (!isStrongStudentPassword(newPassword)) {
+    throw createHttpError(
+      'Password baru wajib minimal 8 karakter, mengandung huruf besar, angka, dan simbol.',
+      400
+    );
   }
 
-  const { data: rows } = await sb
+  const { data: rows, error: fetchErr } = await sb
     .from('siswa')
-    .select('id, nisn, password_hash')
+    .select('id, nisn, password_hash, pending_password_requested_at, rfid_uid')
     .eq('id', session.id)
     .limit(1);
+  if (fetchErr) throw createHttpError(`Gagal memuat data siswa: ${fetchErr.message}`, 500);
   const stu = rows?.[0];
   if (!stu) throw createHttpError('Data siswa tidak ditemukan.', 404);
 
@@ -2906,20 +3786,100 @@ async function handleStudentPasswordRequest(body: { currentPassword?: string; ne
     throw createHttpError('Password saat ini tidak cocok.', 400);
   }
 
+  const isFirstTimeSetup = !storedHash && !stu.pending_password_requested_at;
+  const existingRfid = stu.rfid_uid ? String(stu.rfid_uid).trim().toUpperCase() : '';
+  let finalRfid: string | null = existingRfid || null;
+  let rfidUpdated = false;
+
+  if (isFirstTimeSetup) {
+    const rawCandidate =
+      typeof body.rfidUid === 'string' && body.rfidUid.trim().length > 0
+        ? body.rfidUid
+        : existingRfid;
+    const normalizedRfid = rawCandidate.replace(/\s+/g, '').toUpperCase();
+
+    if (!normalizedRfid) {
+      throw createHttpError(
+        'Nomor kartu RFID masih kosong. Masukkan nomor kartu RFID Anda terlebih dahulu.',
+        400
+      );
+    }
+    if (normalizedRfid.length < 4 || normalizedRfid.length > 64 || !/^[A-Z0-9_-]+$/.test(normalizedRfid)) {
+      throw createHttpError(
+        'Nomor kartu RFID minimal 4 karakter dan hanya boleh berisi huruf, angka, atau tanda hubung.',
+        400
+      );
+    }
+    if (existingRfid && body.confirmRfid === false) {
+      throw createHttpError(
+        'Harap centang konfirmasi kesesuaian nomor kartu RFID Anda terlebih dahulu.',
+        400
+      );
+    }
+
+    if (normalizedRfid !== existingRfid) {
+      const { data: conflictRows, error: conflictErr } = await sb
+        .from('siswa')
+        .select('id')
+        .eq('rfid_uid', normalizedRfid)
+        .neq('id', session.id)
+        .limit(1);
+
+      if (conflictErr) {
+        throw createHttpError(`Gagal memeriksa nomor kartu RFID: ${conflictErr.message}`, 500);
+      }
+      if (conflictRows && conflictRows.length > 0) {
+        throw createHttpError(
+          'Nomor kartu RFID tersebut sudah terdaftar pada siswa lain. Periksa kembali nomor kartu Anda atau hubungi admin/operator.',
+          409
+        );
+      }
+      rfidUpdated = true;
+    }
+    finalRfid = normalizedRfid;
+  }
+
   const newHash = await hashPasswordBrowser(newPassword);
   const requestedAt = new Date().toISOString();
+  const updatePayload: Record<string, unknown> = {
+    pending_password_hash: newHash,
+    pending_password_requested_at: requestedAt,
+  };
+  if (isFirstTimeSetup && finalRfid) {
+    updatePayload.rfid_uid = finalRfid;
+  }
+
   const { error } = await sb
     .from('siswa')
-    .update({
-      pending_password_hash: newHash,
-      pending_password_requested_at: requestedAt,
-    })
+    .update(updatePayload)
     .eq('id', session.id);
 
-  if (error) throw createHttpError(`Gagal mengajukan ganti password: ${error.message}`, 500);
+  if (error) {
+    if (error.code === '23505') {
+      throw createHttpError(
+        'Nomor kartu RFID tersebut sudah terdaftar pada siswa lain. Periksa kembali nomor kartu Anda.',
+        409
+      );
+    }
+    throw createHttpError(`Gagal mengajukan ganti password: ${error.message}`, 500);
+  }
+
+  if (isFirstTimeSetup && finalRfid) {
+    if (currentSessionUser && currentSessionUser.id === session.id) {
+      currentSessionUser = { ...currentSessionUser, rfid_uid: finalRfid };
+    }
+    invalidateStudentsCache();
+  }
+
   return {
-    message: 'Permintaan perubahan password telah dikirim dan menunggu verifikasi Admin.',
+    pending: true,
+    requestedAt,
     requested_at: requestedAt,
+    rfid_uid: finalRfid,
+    rfid_updated: rfidUpdated,
+    message: isFirstTimeSetup
+      ? 'Nomor kartu RFID telah dikonfirmasi dan permintaan password baru sedang menunggu verifikasi Admin.'
+      : 'Permintaan perubahan password telah dikirim dan menunggu verifikasi Admin.',
   };
 }
 
@@ -3020,6 +3980,7 @@ async function handleResetSupabaseLogs(body: { scope?: 'all' | 'today'; resetAtt
     const { data, error } = await query;
     if (error) throw createHttpError(`Gagal menghapus log absensi di Supabase: ${error.message}`, 500);
     deletedAbsensi = (data || []).length;
+    invalidateAttendanceCaches();
   }
 
   let clearedTaps = 0;
@@ -3052,10 +4013,13 @@ async function handleResetSupabaseLogs(body: { scope?: 'all' | 'today'; resetAtt
 // ============================================================================
 function escapeCsvCell(val: unknown): string {
   const s = String(val ?? '');
-  if (/[",\r\n]/.test(s)) {
-    return `"${s.replace(/"/g, '""')}"`;
+  // Neutralize spreadsheet formula injection while keeping standalone '-' placeholders intact
+  const needsFormulaGuard = s.length > 1 && /^[=+\-@\t\r]/.test(s);
+  const safe = needsFormulaGuard || /^[=+\t\r@]/.test(s) ? `'${s}` : s;
+  if (needsFormulaGuard || /[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
   }
-  return s;
+  return safe;
 }
 
 export async function buildAttendanceCsvDirect(params: URLSearchParams): Promise<string> {
@@ -3195,7 +4159,7 @@ export async function dispatchSupabaseApi<T>(url: string, options: RequestInit =
     return (await processRfidTapDirect(String(body.rfid_uid || ''), { simulated: false })) as T;
   }
   if (pathname === '/api/rfid/simulate-tap' && method === 'POST') {
-    return (await processRfidTapDirect(String(body.rfid_uid || ''), { simulated: false })) as T;
+    return (await processRfidTapDirect(String(body.rfid_uid || ''), { simulated: true })) as T;
   }
 
   // Classes
@@ -3303,6 +4267,12 @@ export async function dispatchSupabaseApi<T>(url: string, options: RequestInit =
   if (pathname === '/api/attendance/manual' && method === 'POST') {
     return (await handleSaveManualAttendance(body as unknown as Parameters<typeof handleSaveManualAttendance>[0])) as T;
   }
+  if (pathname === '/api/attendance/manual/checkout' && method === 'POST') {
+    return (await handleManualCheckOut(body as { student_id: number; date?: string; check_out_time?: string })) as T;
+  }
+  if (pathname === '/api/attendance/manual/checkout-bulk' && method === 'POST') {
+    return (await handleBulkManualCheckOut(body as { date?: string; classId?: string | number })) as T;
+  }
   if (pathname === '/api/attendance/manual/unlock' && method === 'POST') {
     requireStaff(['admin']);
     manualUnlockedKeys.add(`${Number(body.student_id)}:${String(body.date || getJakartaNow().date)}`);
@@ -3354,8 +4324,15 @@ export async function dispatchSupabaseApi<T>(url: string, options: RequestInit =
   if (pathname === '/api/student/dashboard' && method === 'GET') {
     return (await handleStudentDashboard(params)) as T;
   }
-  if (pathname === '/api/student/password' && method === 'POST') {
-    return (await handleStudentPasswordRequest(body as { currentPassword?: string; newPassword?: string })) as T;
+  if (pathname === '/api/student/password' && (method === 'PUT' || method === 'POST')) {
+    return (await handleStudentPasswordRequest(
+      body as {
+        currentPassword?: string;
+        newPassword?: string;
+        rfidUid?: string;
+        confirmRfid?: boolean;
+      }
+    )) as T;
   }
 
   // Supabase Settings View

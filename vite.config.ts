@@ -63,6 +63,12 @@ export default defineConfig(() => {
             if (id.includes('node_modules/scrypt-js/')) {
               return 'crypto-vendor';
             }
+            if (
+              id.includes('node_modules/jspdf/') ||
+              id.includes('node_modules/jspdf-autotable/')
+            ) {
+              return 'pdf-vendor';
+            }
             return undefined;
           },
         },

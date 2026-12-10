@@ -1,5 +1,33 @@
+DirectoryIndex dist/index.html index.html
+Options -Indexes
+
+# Blokir akses langsung ke file sensitif (.env, .git, schema.sql, database lokal, server/)
+<FilesMatch "(^\.(?!well-known)|\.(env|sql|sqlite|db|db-wal|db-shm|log|bak)$)">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+
 <IfModule mod_rewrite.c>
   RewriteEngine On
-  RewriteRule ^$ dist/ [L]
-  RewriteRule (.*) dist/$1 [L]
+  RewriteRule ^(server|data|\.git|\.aistudio)(/|$) - [F,L]
+
+  # Arahkan akses root & rute SPA ke dist/ hanya jika hasil build dist/index.html tersedia
+  RewriteCond %{DOCUMENT_ROOT}/dist/index.html -f
+  RewriteCond %{REQUEST_URI} !^/dist/
+  RewriteRule ^$ dist/index.html [L]
+
+  RewriteCond %{DOCUMENT_ROOT}/dist/index.html -f
+  RewriteCond %{REQUEST_URI} !^/dist/
+  RewriteCond %{DOCUMENT_ROOT}/dist/$1 -f [OR]
+  RewriteCond %{DOCUMENT_ROOT}/dist/$1 -d
+  RewriteRule ^(.*)$ dist/$1 [L]
+
+  RewriteCond %{DOCUMENT_ROOT}/dist/index.html -f
+  RewriteCond %{REQUEST_URI} !^/dist/
+  RewriteRule ^(.*)$ dist/index.html [L]
 </IfModule>

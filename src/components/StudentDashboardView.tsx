@@ -231,12 +231,15 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
   const [activeSection, setActiveSection] = useState<string>('sec-beranda');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  // Change password modal state
+  // Change password modal state (paired with 1x first-login RFID confirmation)
   const [pwModalOpen, setPwModalOpen] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
+  const [rfidInput, setRfidInput] = useState('');
+  const [rfidEditMode, setRfidEditMode] = useState(false);
+  const [rfidConfirmed, setRfidConfirmed] = useState(false);
   const [pwSaving, setPwSaving] = useState(false);
   const [pwError, setPwError] = useState('');
 
@@ -441,13 +444,13 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
     void loadDashboard({ forceNetwork: true });
   }, [hasValidDeadline, deactivatedMessage, remainingMs, loadDashboard]);
 
-  // Show mandatory first-login password notification once per login (dismissible ONLY via Close button)
+  // Show mandatory first-login password + 1x RFID confirmation notice once per login (dismissible ONLY via Close button)
   useEffect(() => {
-    if (initialLoading || deactivatedMessage || !hasValidDeadline) return;
+    if (initialLoading || deactivatedMessage || !passwordChangeRequired) return;
     if (hasShownPasswordNoticeRef.current) return;
     hasShownPasswordNoticeRef.current = true;
     setPasswordNoticeOpen(true);
-  }, [initialLoading, deactivatedMessage, hasValidDeadline]);
+  }, [initialLoading, deactivatedMessage, passwordChangeRequired]);
 
   const announcements = data?.announcements ?? [];
   const latestAnnouncement = announcements[0] ?? null;
@@ -456,7 +459,7 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
   useEffect(() => {
     if (initialLoading || deactivatedMessage) return;
     if (passwordNoticeOpen) return;
-    if (hasValidDeadline && !hasShownPasswordNoticeRef.current) return;
+    if (passwordChangeRequired && !hasShownPasswordNoticeRef.current) return;
     if (hasTriggeredLoginToastRef.current) return;
     if (announcements.length === 0) return;
 
@@ -553,9 +556,69 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
     };
   }, [data?.logs, page, limit]);
 
+  const gender = sessionProfile?.gender || data?.student.gender || user.gender || 'L';
+  const isFemale = gender === 'P';
+  const heroImageSrc = isFemale ? heroFemaleImg : heroMaleImg;
+  const studentName = sessionProfile?.name || data?.student.full_name || user.name;
+  const className = sessionProfile?.class_name || data?.student.class_name || user.class_name || 'Belum Ada Kelas';
+  const nisn = sessionProfile?.nisn || data?.student.nisn || user.nisn || '-';
+  const studentRfidUid = data?.student.rfid_uid ?? sessionProfile?.rfid_uid ?? user.rfid_uid ?? null;
+  const schoolName = data?.schoolName || 'SMAN 1 Lumbung';
+
+  // 1x First-login RFID card confirmation state (only active during initial password setup)
+  const isFirstTimeRfidFlow = passwordChangeRequired;
+  const hasExistingRfid = Boolean(studentRfidUid && studentRfidUid.trim().length > 0);
+  const normalizedRfidInput = rfidInput.replace(/\s+/g, '').toUpperCase();
+  const effectiveRfidUid =
+    rfidEditMode || !hasExistingRfid
+      ? normalizedRfidInput
+      : (studentRfidUid || '').trim().toUpperCase();
+  const rfidFormatValid =
+    effectiveRfidUid.length >= 4 &&
+    effectiveRfidUid.length <= 64 &&
+    /^[A-Z0-9_-]+$/.test(effectiveRfidUid);
+  const rfidStepReady = !isFirstTimeRfidFlow
+    ? true
+    : !hasExistingRfid
+      ? rfidFormatValid
+      : rfidFormatValid && rfidConfirmed;
+  const passwordStepLocked = isFirstTimeRfidFlow && !hasExistingRfid && !rfidFormatValid;
+
+  const openPasswordModal = useCallback(() => {
+    const existingUid = (data?.student.rfid_uid ?? sessionProfile?.rfid_uid ?? user.rfid_uid ?? '')
+      .trim()
+      .toUpperCase();
+    setPwError('');
+    setCurrentPassword('');
+    setNewPassword('');
+    setConfirmPassword('');
+    setShowNewPassword(false);
+    setRfidInput(existingUid);
+    setRfidEditMode(!existingUid);
+    setRfidConfirmed(false);
+    setPwModalOpen(true);
+  }, [data?.student.rfid_uid, sessionProfile?.rfid_uid, user.rfid_uid]);
+
   async function handlePasswordUpdate(e: React.FormEvent) {
     e.preventDefault();
     setPwError('');
+
+    if (isFirstTimeRfidFlow) {
+      if (!effectiveRfidUid) {
+        setPwError('Nomor kartu RFID masih kosong. Masukkan nomor kartu RFID Anda terlebih dahulu.');
+        return;
+      }
+      if (!rfidFormatValid) {
+        setPwError(
+          'Nomor kartu RFID minimal 4 karakter dan hanya boleh berisi huruf, angka, atau tanda hubung.'
+        );
+        return;
+      }
+      if (hasExistingRfid && !rfidConfirmed) {
+        setPwError('Harap centang konfirmasi kesesuaian nomor kartu RFID Anda terlebih dahulu.');
+        return;
+      }
+    }
 
     if (!pwPolicyValid) {
       setPwError('Password baru wajib minimal 8 karakter, mengandung 1 huruf besar, angka, dan simbol.');
@@ -568,25 +631,51 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
 
     setPwSaving(true);
     try {
-      const res = await apiFetch<{ pending: boolean; requestedAt: string; message: string }>(
-        '/api/student/password',
-        {
-          method: 'PUT',
-          body: JSON.stringify({ currentPassword, newPassword }),
-        }
-      );
+      const payload: {
+        currentPassword: string;
+        newPassword: string;
+        rfidUid?: string;
+        confirmRfid?: boolean;
+      } = {
+        currentPassword,
+        newPassword,
+      };
+      if (isFirstTimeRfidFlow) {
+        payload.rfidUid = effectiveRfidUid;
+        payload.confirmRfid = !hasExistingRfid ? true : rfidConfirmed;
+      }
+
+      const res = await apiFetch<{
+        pending: boolean;
+        requestedAt: string;
+        rfid_uid?: string | null;
+        message: string;
+      }>('/api/student/password', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+
+      const savedRfidUid = isFirstTimeRfidFlow ? (res.rfid_uid ?? effectiveRfidUid) : undefined;
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
+      setRfidInput('');
+      setRfidEditMode(false);
+      setRfidConfirmed(false);
       setPwModalOpen(false);
       setPasswordNoticeOpen(false);
-      updateCachedStudentPendingPassword(user.id, res.requestedAt);
+
+      updateCachedStudentPendingPassword(user.id, res.requestedAt, savedRfidUid);
+      if (savedRfidUid !== undefined) {
+        setSessionProfile((prev) => (prev ? { ...prev, rfid_uid: savedRfidUid } : prev));
+      }
       setData((prev) =>
         prev
           ? {
               ...prev,
               student: {
                 ...prev.student,
+                ...(savedRfidUid !== undefined ? { rfid_uid: savedRfidUid } : {}),
                 pending_password_change: true,
                 pending_password_requested_at: res.requestedAt,
                 password_change_required: false,
@@ -595,8 +684,10 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
           : prev
       );
       showToast(
-        'Menunggu Verifikasi Admin',
-        'Password baru Anda akan diverifikasi oleh admin maksimal 1 hari kerja. Gunakan password lama sampai verifikasi selesai.'
+        isFirstTimeRfidFlow ? 'Kartu RFID Dikonfirmasi & Password Diajukan' : 'Menunggu Verifikasi Admin',
+        isFirstTimeRfidFlow
+          ? `Nomor kartu RFID (${savedRfidUid}) telah tersimpan. Password baru Anda akan diverifikasi oleh admin maksimal 1 hari kerja.`
+          : 'Password baru Anda akan diverifikasi oleh admin maksimal 1 hari kerja. Gunakan password lama sampai verifikasi selesai.'
       );
     } catch (err) {
       setPwError(err instanceof Error ? err.message : 'Gagal mengajukan ganti password.');
@@ -604,15 +695,6 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
       setPwSaving(false);
     }
   }
-
-  const gender = sessionProfile?.gender || data?.student.gender || user.gender || 'L';
-  const isFemale = gender === 'P';
-  const heroImageSrc = isFemale ? heroFemaleImg : heroMaleImg;
-  const studentName = sessionProfile?.name || data?.student.full_name || user.name;
-  const className = sessionProfile?.class_name || data?.student.class_name || user.class_name || 'Belum Ada Kelas';
-  const nisn = sessionProfile?.nisn || data?.student.nisn || user.nisn || '-';
-  const studentRfidUid = sessionProfile?.rfid_uid ?? data?.student.rfid_uid ?? user.rfid_uid ?? null;
-  const schoolName = data?.schoolName || 'SMAN 1 Lumbung';
 
   // Vibrant gender-harmonized light color system (strictly bright, colorful, high contrast)
   const theme = isFemale
@@ -648,6 +730,12 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
   const summary = data?.summary;
   const ranking = data?.ranking;
   const myRank = ranking?.myRank;
+  const isRankingAvailable = ranking?.available ?? true;
+  const rankingMinDays = ranking?.minDays ?? 7;
+  const rankingElapsedDays = Math.min(rankingMinDays, Math.max(0, ranking?.elapsedDays ?? 0));
+  const rankingRemainingDays = Math.max(0, ranking?.remainingDays ?? rankingMinDays);
+  const rankingUnlockDate = ranking?.unlockDate ?? null;
+  const rankingProgressPct = Math.min(100, Math.round((rankingElapsedDays / rankingMinDays) * 100));
   const todayStatus = data?.todayStatus;
   const todayLog = data?.todayLog;
 
@@ -671,14 +759,7 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
           <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
-              onClick={() => {
-                setPwError('');
-                setCurrentPassword('');
-                setNewPassword('');
-                setConfirmPassword('');
-                setShowNewPassword(false);
-                setPwModalOpen(true);
-              }}
+              onClick={openPasswordModal}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 transition-colors whitespace-nowrap shrink-0"
             >
               <KeyRound className="h-3.5 w-3.5 text-slate-500" />
@@ -786,7 +867,8 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                         </span>
                       </div>
                       <p className="text-xs text-slate-700 leading-relaxed">
-                        Anda masih menggunakan password awal (NISN). Segera buat password baru sebelum{' '}
+                        Anda masih menggunakan password awal (NISN). Segera konfirmasi nomor kartu RFID
+                        {!hasExistingRfid ? ' (saat ini masih kosong — wajib diisi terlebih dahulu)' : ''} dan buat password baru sebelum{' '}
                         <strong className="font-semibold text-slate-900">
                           {formatDeadlineWIB(deadlineIso)}
                         </strong>{' '}
@@ -825,14 +907,7 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
 
                     <button
                       type="button"
-                      onClick={() => {
-                        setPwError('');
-                        setCurrentPassword('');
-                        setNewPassword('');
-                        setConfirmPassword('');
-                        setShowNewPassword(false);
-                        setPwModalOpen(true);
-                      }}
+                      onClick={openPasswordModal}
                       className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2.5 text-xs font-semibold text-white shadow-xs transition-colors whitespace-nowrap shrink-0 ${
                         isDeadlineUrgent
                           ? 'bg-rose-600 hover:bg-rose-700'
@@ -840,7 +915,7 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                       }`}
                     >
                       <KeyRound className="h-3.5 w-3.5 shrink-0" />
-                      <span>Ganti Password Sekarang</span>
+                      <span>{hasExistingRfid ? 'Konfirmasi RFID & Ganti Password' : 'Isi RFID & Ganti Password'}</span>
                     </button>
                   </div>
                 </div>
@@ -1134,7 +1209,7 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                     )}
                   </div>
 
-                  {myRank && (
+                  {isRankingAvailable && myRank && (
                     <div className="rounded-2xl bg-white/92 backdrop-blur-xs border border-white/90 px-4 py-3 shadow-2xs min-w-[210px]">
                       <div className="text-[11px] font-semibold text-slate-500">
                         Peringkat Kamu ({data?.period.label})
@@ -1533,24 +1608,41 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-500">Peringkat Kehadiran Saya</span>
                   <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-100 text-violet-700">
-                    <Trophy className="h-4.5 w-4.5" />
+                    {isRankingAvailable ? <Trophy className="h-4.5 w-4.5" /> : <Clock className="h-4.5 w-4.5" />}
                   </div>
                 </div>
-                <div className="mt-2.5 flex items-baseline gap-2 tabular-nums">
-                  <span className="text-3xl font-extrabold text-violet-700">
-                    #{myRank?.rank ?? '-'}
-                  </span>
-                  <span className="text-xs font-medium text-slate-500">
-                    dari {ranking?.totalStudents ?? 0} siswa
-                  </span>
-                </div>
-                <div className="mt-2.5 text-xs font-medium text-violet-700">
-                  {myRank?.inTopTen
-                    ? myRank.rank <= 3
-                      ? 'Luar biasa! Kamu masuk 3 besar terbaik.'
-                      : 'Hebat! Kamu masuk daftar Top 10 sekolah.'
-                    : 'Ayo hadir tepat waktu agar masuk Top 10!'}
-                </div>
+                {isRankingAvailable ? (
+                  <>
+                    <div className="mt-2.5 flex items-baseline gap-2 tabular-nums">
+                      <span className="text-3xl font-extrabold text-violet-700">
+                        #{myRank?.rank ?? '-'}
+                      </span>
+                      <span className="text-xs font-medium text-slate-500">
+                        dari {ranking?.totalStudents ?? 0} siswa
+                      </span>
+                    </div>
+                    <div className="mt-2.5 text-xs font-medium text-violet-700">
+                      {myRank?.inTopTen
+                        ? myRank.rank <= 3
+                          ? 'Luar biasa! Kamu masuk 3 besar terbaik.'
+                          : 'Hebat! Kamu masuk daftar Top 10 sekolah.'
+                        : 'Ayo hadir tepat waktu agar masuk Top 10!'}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="mt-2.5 flex items-baseline gap-2 tabular-nums">
+                      <span className="text-lg font-extrabold text-slate-700">
+                        Setelah 1 Minggu
+                      </span>
+                    </div>
+                    <div className="mt-2 text-xs text-slate-500 leading-relaxed">
+                      {rankingUnlockDate
+                        ? `Tersedia dalam ${rankingRemainingDays} hari lagi (${formatDateID(rankingUnlockDate)}).`
+                        : 'Peringkat muncul otomatis setelah 1 minggu absensi berjalan.'}
+                    </div>
+                  </>
+                )}
               </div>
             </div>
             </section>
@@ -1756,6 +1848,49 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                     </div>
                   </div>
 
+                {!isRankingAvailable ? (
+                  <div className="p-6 text-center space-y-4">
+                    <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-100 text-amber-700">
+                      <Clock className="h-6 w-6" />
+                    </div>
+                    <div className="space-y-1.5">
+                      <h4 className="text-sm font-bold text-slate-900">
+                        Peringkat Absensi Tersedia Setelah 1 Minggu
+                      </h4>
+                      <p className="text-xs text-slate-600 leading-relaxed max-w-sm mx-auto">
+                        Leaderboard dan peringkat kehadiran siswa akan dimunculkan otomatis setelah 1 minggu ({rankingMinDays} hari) absensi berjalan agar penilaian lebih adil dan akurat.
+                      </p>
+                    </div>
+
+                    <div className="rounded-2xl border border-slate-200/90 bg-slate-50/75 p-4 text-left space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-slate-600 tabular-nums">
+                        <span>Progres Periode Awal</span>
+                        <span className="font-mono font-bold text-amber-700">
+                          {rankingElapsedDays} / {rankingMinDays} hari
+                        </span>
+                      </div>
+                      <div className="h-2 w-full rounded-full bg-amber-100 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${theme.progressBar}`}
+                          style={{ width: `${Math.max(4, rankingProgressPct)}%` }}
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 tabular-nums">
+                        {rankingUnlockDate ? (
+                          <>
+                            <span>Sisa {rankingRemainingDays} hari lagi</span>
+                            <span>
+                              Mulai muncul: <strong className="text-slate-700">{formatDateID(rankingUnlockDate)}</strong>
+                            </span>
+                          </>
+                        ) : (
+                          <span>Menunggu hari pertama absensi dimulai.</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <>
                 {/* Pinned Personal Ranking Card (ALWAYS visible for the logged-in student) */}
                 {myRank && (
                   <div className="p-4 border-b border-slate-100 bg-slate-50/50">
@@ -1921,6 +2056,8 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                     </>
                   )}
                 </div>
+                  </>
+                )}
                 </div>
               </aside>
             </div>
@@ -2117,15 +2254,21 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
         </div>
       )}
 
-      {/* Change Password Modal with Strong Policy & Admin Verification Flow */}
+      {/* Change Password Modal (+ 1x First-Login RFID Card Confirmation) */}
       {pwModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-[1px] p-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
             <div className="flex items-center justify-between mb-4">
               <div>
-                <h2 className="text-base font-bold text-slate-900">Ganti Password Siswa</h2>
+                <h2 className="text-base font-bold text-slate-900">
+                  {isFirstTimeRfidFlow
+                    ? 'Konfirmasi Kartu RFID & Ganti Password'
+                    : 'Ganti Password Siswa'}
+                </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Password awal default adalah NISN Anda ({nisn}).
+                  {isFirstTimeRfidFlow
+                    ? `Aktivasi 1x saat awal masuk · Password default adalah NISN Anda (${nisn}).`
+                    : `Password awal default adalah NISN Anda (${nisn}).`}
                 </p>
               </div>
               <button
@@ -2149,85 +2292,226 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
             )}
 
             <form onSubmit={handlePasswordUpdate} className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="stu-cur-pw">
-                  Password Lama / Saat Ini
-                </label>
-                <input
-                  id="stu-cur-pw"
-                  type="password"
-                  required
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  placeholder="Masukkan password saat ini atau NISN"
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-900 focus:border-sky-500 focus:outline-none"
-                />
-              </div>
+              {/* Step 1: 1x First-Login RFID Card Confirmation (only shown on first account setup) */}
+              {isFirstTimeRfidFlow && (
+                <div
+                  className={`rounded-2xl border p-4 space-y-3 ${
+                    !hasExistingRfid
+                      ? rfidFormatValid
+                        ? 'border-emerald-200 bg-emerald-50/50'
+                        : 'border-rose-200 bg-rose-50/60'
+                      : rfidConfirmed && rfidFormatValid
+                        ? 'border-emerald-200 bg-emerald-50/50'
+                        : 'border-sky-200 bg-sky-50/60'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <div
+                        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
+                          !hasExistingRfid
+                            ? rfidFormatValid
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : 'bg-rose-100 text-rose-700'
+                            : 'bg-sky-100 text-sky-700'
+                        }`}
+                      >
+                        <CreditCard className="h-4 w-4" />
+                      </div>
+                      <div>
+                        <div className="text-xs font-bold text-slate-900">
+                          1. Konfirmasi Nomor Kartu RFID (1x Awal Masuk)
+                        </div>
+                        <p className="text-[11px] text-slate-600">
+                          {!hasExistingRfid
+                            ? 'Nomor kartu RFID masih kosong. Wajib diisi terlebih dahulu.'
+                            : 'Pastikan nomor kartu RFID di bawah sesuai dengan kartu fisik Anda.'}
+                        </p>
+                      </div>
+                    </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="stu-new-pw">
-                  Password Baru
-                </label>
-                <div className="relative">
+                    {hasExistingRfid && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (rfidEditMode) {
+                            setRfidInput((studentRfidUid || '').trim().toUpperCase());
+                            setRfidEditMode(false);
+                          } else {
+                            setRfidInput((studentRfidUid || '').trim().toUpperCase());
+                            setRfidEditMode(true);
+                          }
+                        }}
+                        className="text-[11px] font-semibold text-sky-700 hover:text-sky-900 underline underline-offset-2 whitespace-nowrap shrink-0"
+                      >
+                        {rfidEditMode ? 'Batal Ubah' : 'Ubah Nomor'}
+                      </button>
+                    )}
+                  </div>
+
+                  {!hasExistingRfid || rfidEditMode ? (
+                    <div>
+                      <label
+                        className="block text-[11.5px] font-semibold text-slate-700 mb-1"
+                        htmlFor="stu-rfid-uid"
+                      >
+                        {!hasExistingRfid ? 'Masukkan Nomor Kartu RFID Anda *' : 'Nomor Kartu RFID Baru *'}
+                      </label>
+                      <input
+                        id="stu-rfid-uid"
+                        type="text"
+                        required
+                        autoFocus={!hasExistingRfid}
+                        value={rfidInput}
+                        onChange={(e) => setRfidInput(e.target.value.replace(/\s+/g, '').toUpperCase())}
+                        placeholder="Contoh: 0012345678 atau A1B2C3D4"
+                        className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 font-mono text-sm font-semibold tracking-wider text-slate-900 uppercase focus:border-sky-500 focus:outline-none"
+                      />
+                      {effectiveRfidUid.length > 0 && !rfidFormatValid ? (
+                        <p className="mt-1 text-[11px] font-medium text-rose-600">
+                          Minimal 4 karakter, hanya huruf (A–Z), angka (0–9), atau tanda hubung (-).
+                        </p>
+                      ) : !hasExistingRfid && !rfidFormatValid ? (
+                        <p className="mt-1 text-[11px] text-rose-700 font-medium">
+                          Isi nomor kartu RFID terlebih dahulu untuk membuka kolom password di bawah.
+                        </p>
+                      ) : (
+                        <p className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+                          <Check className="h-3.5 w-3.5 shrink-0" />
+                          <span>Nomor kartu RFID valid dan siap disimpan.</span>
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-slate-200/90 bg-white px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <span className="text-[11px] font-medium text-slate-500">Nomor Kartu Terdaftar</span>
+                      <span className="font-mono text-sm font-extrabold tracking-wider text-slate-900">
+                        {studentRfidUid}
+                      </span>
+                    </div>
+                  )}
+
+                  {hasExistingRfid && (
+                    <label
+                      htmlFor="stu-rfid-confirm"
+                      className="flex items-start gap-2.5 cursor-pointer select-none pt-0.5"
+                    >
+                      <input
+                        id="stu-rfid-confirm"
+                        type="checkbox"
+                        checked={rfidConfirmed}
+                        onChange={(e) => setRfidConfirmed(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                      />
+                      <span className="text-[11.5px] font-medium text-slate-700 leading-snug">
+                        Saya mengonfirmasi bahwa nomor kartu RFID{' '}
+                        <strong className="font-mono text-slate-900">{effectiveRfidUid || '-'}</strong>{' '}
+                        sudah sesuai dengan kartu RFID fisik saya.
+                      </span>
+                    </label>
+                  )}
+                </div>
+              )}
+
+              <div className={`space-y-4 transition-opacity ${passwordStepLocked ? 'opacity-55' : ''}`}>
+                {isFirstTimeRfidFlow && (
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <span className="text-xs font-bold text-slate-900">
+                      2. Buat Password Baru
+                    </span>
+                    {passwordStepLocked && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-600">
+                        <Lock className="h-3 w-3 shrink-0" />
+                        Isi nomor RFID dulu
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="stu-cur-pw">
+                    Password Lama / Saat Ini
+                  </label>
                   <input
-                    id="stu-new-pw"
+                    id="stu-cur-pw"
+                    type="password"
+                    required
+                    disabled={passwordStepLocked}
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder="Masukkan password saat ini atau NISN"
+                    className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-900 focus:border-sky-500 focus:outline-none disabled:bg-slate-100 disabled:cursor-not-allowed"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="stu-new-pw">
+                    Password Baru
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="stu-new-pw"
+                      type={showNewPassword ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      disabled={passwordStepLocked}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="Contoh: Siswa@2026"
+                      className="w-full rounded-xl border border-slate-200 pl-3.5 pr-10 py-2.5 text-sm text-slate-900 focus:border-sky-500 focus:outline-none disabled:bg-slate-100 disabled:cursor-not-allowed"
+                    />
+                    <button
+                      type="button"
+                      disabled={passwordStepLocked}
+                      onClick={() => setShowNewPassword((prev) => !prev)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:text-slate-700 disabled:opacity-40"
+                      aria-label={showNewPassword ? 'Sembunyikan password baru' : 'Lihat password baru'}
+                    >
+                      {showNewPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
+
+                  {/* Live 4-rule password complexity checklist */}
+                  <div className="mt-2.5 grid grid-cols-2 gap-1.5 text-[11.5px]">
+                    {[
+                      { ok: pwRules.minLength, label: 'Minimal 8 karakter' },
+                      { ok: pwRules.hasUpper, label: '1 huruf besar (A–Z)' },
+                      { ok: pwRules.hasDigit, label: 'Minimal 1 angka (0–9)' },
+                      { ok: pwRules.hasSymbol, label: 'Minimal 1 simbol (!@#)' },
+                    ].map((rule) => (
+                      <div
+                        key={rule.label}
+                        className={`flex items-center gap-1.5 font-medium ${
+                          rule.ok ? 'text-emerald-700' : 'text-slate-400'
+                        }`}
+                      >
+                        <Check className={`h-3.5 w-3.5 shrink-0 ${rule.ok ? 'text-emerald-600' : 'text-slate-300'}`} />
+                        <span>{rule.label}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="stu-confirm-pw">
+                    Konfirmasi Password Baru
+                  </label>
+                  <input
+                    id="stu-confirm-pw"
                     type={showNewPassword ? 'text' : 'password'}
                     required
-                    minLength={8}
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Contoh: Siswa@2026"
-                    className="w-full rounded-xl border border-slate-200 pl-3.5 pr-10 py-2.5 text-sm text-slate-900 focus:border-sky-500 focus:outline-none"
+                    disabled={passwordStepLocked}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Ulangi password baru"
+                    className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-900 focus:border-sky-500 focus:outline-none disabled:bg-slate-100 disabled:cursor-not-allowed"
                   />
-                  <button
-                    type="button"
-                    onClick={() => setShowNewPassword((prev) => !prev)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:text-slate-700"
-                    aria-label={showNewPassword ? 'Sembunyikan password baru' : 'Lihat password baru'}
-                  >
-                    {showNewPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </button>
+                  {confirmPassword.length > 0 && !pwMatches && (
+                    <p className="mt-1 text-[11px] font-medium text-rose-600">
+                      Konfirmasi password belum cocok.
+                    </p>
+                  )}
                 </div>
-
-                {/* Live 4-rule password complexity checklist */}
-                <div className="mt-2.5 grid grid-cols-2 gap-1.5 text-[11.5px]">
-                  {[
-                    { ok: pwRules.minLength, label: 'Minimal 8 karakter' },
-                    { ok: pwRules.hasUpper, label: '1 huruf besar (A–Z)' },
-                    { ok: pwRules.hasDigit, label: 'Minimal 1 angka (0–9)' },
-                    { ok: pwRules.hasSymbol, label: 'Minimal 1 simbol (!@#)' },
-                  ].map((rule) => (
-                    <div
-                      key={rule.label}
-                      className={`flex items-center gap-1.5 font-medium ${
-                        rule.ok ? 'text-emerald-700' : 'text-slate-400'
-                      }`}
-                    >
-                      <Check className={`h-3.5 w-3.5 shrink-0 ${rule.ok ? 'text-emerald-600' : 'text-slate-300'}`} />
-                      <span>{rule.label}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="stu-confirm-pw">
-                  Konfirmasi Password Baru
-                </label>
-                <input
-                  id="stu-confirm-pw"
-                  type={showNewPassword ? 'text' : 'password'}
-                  required
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="Ulangi password baru"
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-900 focus:border-sky-500 focus:outline-none"
-                />
-                {confirmPassword.length > 0 && !pwMatches && (
-                  <p className="mt-1 text-[11px] font-medium text-rose-600">
-                    Konfirmasi password belum cocok.
-                  </p>
-                )}
               </div>
 
               <div className="flex justify-end gap-2 pt-2">
@@ -2240,10 +2524,14 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                 </button>
                 <button
                   type="submit"
-                  disabled={pwSaving || !pwPolicyValid || !pwMatches || !currentPassword}
+                  disabled={pwSaving || !rfidStepReady || !pwPolicyValid || !pwMatches || !currentPassword}
                   className={`rounded-xl px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 ${theme.activeTab}`}
                 >
-                  {pwSaving ? 'Mengirim...' : 'Ajukan Ganti Password'}
+                  {pwSaving
+                    ? 'Mengirim...'
+                    : isFirstTimeRfidFlow
+                      ? 'Konfirmasi RFID & Ajukan Password'
+                      : 'Ajukan Ganti Password'}
                 </button>
               </div>
             </form>
@@ -2251,30 +2539,32 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
         </div>
       )}
 
-      {/* Mandatory First-Login Password Notification Modal (ONLY dismissible by clicking/tapping Close) */}
-      {passwordNoticeOpen && hasValidDeadline && !deactivatedMessage && (
+      {/* Mandatory First-Login Password + 1x RFID Confirmation Notice Modal (ONLY dismissible by clicking/tapping Close) */}
+      {passwordNoticeOpen && passwordChangeRequired && !deactivatedMessage && (
         <div
           role="dialog"
           aria-modal="true"
           aria-labelledby="first-login-pw-title"
           className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/55 backdrop-blur-[2px] p-4"
         >
-          <div className="w-full max-w-md rounded-3xl border border-amber-200 bg-white p-6 shadow-2xl space-y-4">
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-3xl border border-amber-200 bg-white p-6 shadow-2xl space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-start gap-3">
                 <div
                   className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl ${
-                    isDeadlineUrgent ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-700'
+                    isDeadlineUrgent || !hasExistingRfid
+                      ? 'bg-rose-100 text-rose-700'
+                      : 'bg-amber-100 text-amber-700'
                   }`}
                 >
                   <KeyRound className="h-5 w-5" />
                 </div>
                 <div>
                   <h2 id="first-login-pw-title" className="text-base font-bold text-slate-900 leading-snug">
-                    Segera Lakukan Perubahan Password
+                    Konfirmasi Kartu RFID &amp; Ganti Password
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Pemberitahuan Keamanan Akun Siswa (Login Pertama)
+                    Aktivasi Awal Akun Siswa (Hanya 1x saat Login Pertama)
                   </p>
                 </div>
               </div>
@@ -2283,10 +2573,38 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                 type="button"
                 onClick={() => setPasswordNoticeOpen(false)}
                 className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors shrink-0"
-                aria-label="Tutup notifikasi ganti password"
+                aria-label="Tutup notifikasi aktivasi awal"
               >
                 <X className="h-4 w-4" />
               </button>
+            </div>
+
+            {/* 1x RFID Status Box */}
+            <div
+              className={`rounded-2xl border p-4 space-y-1.5 text-xs leading-relaxed ${
+                hasExistingRfid
+                  ? 'border-sky-200/90 bg-sky-50/75 text-sky-950'
+                  : 'border-rose-200/90 bg-rose-50/80 text-rose-950'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-bold">
+                  <CreditCard className="h-4 w-4 shrink-0" />
+                  <span>Status Nomor Kartu RFID</span>
+                </span>
+                <span
+                  className={`font-mono text-xs font-extrabold ${
+                    hasExistingRfid ? 'text-sky-800' : 'text-rose-700'
+                  }`}
+                >
+                  {hasExistingRfid ? studentRfidUid : 'Belum Terdaftar'}
+                </span>
+              </div>
+              <p className="text-[11.5px]">
+                {hasExistingRfid
+                  ? 'Periksa kesesuaian nomor kartu RFID Anda di atas. Konfirmasi dilakukan 1x bersamaan dengan penggantian password awal.'
+                  : 'Nomor kartu RFID Anda masih kosong. Anda wajib memasukkan nomor kartu RFID terlebih dahulu bersamaan dengan penggantian password awal.'}
+              </p>
             </div>
 
             <div className="rounded-2xl border border-amber-200/80 bg-amber-50/75 p-4 space-y-2.5 text-xs text-amber-950 leading-relaxed">
@@ -2300,40 +2618,42 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
             </div>
 
             {/* Countdown & Progress Indicator inside Modal */}
-            <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11.5px] font-semibold text-slate-600">
-                  Countdown Batas Waktu (2x24 Jam)
-                </span>
-                <span
-                  className={`font-mono text-sm font-extrabold tabular-nums ${
-                    isDeadlineUrgent ? 'text-rose-700' : 'text-amber-700'
+            {hasValidDeadline && (
+              <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11.5px] font-semibold text-slate-600">
+                    Countdown Batas Waktu (2x24 Jam)
+                  </span>
+                  <span
+                    className={`font-mono text-sm font-extrabold tabular-nums ${
+                      isDeadlineUrgent ? 'text-rose-700' : 'text-amber-700'
+                    }`}
+                  >
+                    {countdown.compactText}
+                  </span>
+                </div>
+
+                <div
+                  className={`h-2.5 w-full rounded-full overflow-hidden ${
+                    isDeadlineUrgent ? 'bg-rose-100' : 'bg-amber-100'
                   }`}
                 >
-                  {countdown.compactText}
-                </span>
-              </div>
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ${
+                      isDeadlineUrgent
+                        ? 'bg-gradient-to-r from-rose-600 to-amber-500'
+                        : 'bg-gradient-to-r from-amber-500 to-emerald-500'
+                    }`}
+                    style={{ width: `${Math.max(2, remainingPercent)}%` }}
+                  />
+                </div>
 
-              <div
-                className={`h-2.5 w-full rounded-full overflow-hidden ${
-                  isDeadlineUrgent ? 'bg-rose-100' : 'bg-amber-100'
-                }`}
-              >
-                <div
-                  className={`h-full rounded-full transition-all duration-500 ${
-                    isDeadlineUrgent
-                      ? 'bg-gradient-to-r from-rose-600 to-amber-500'
-                      : 'bg-gradient-to-r from-amber-500 to-emerald-500'
-                  }`}
-                  style={{ width: `${Math.max(2, remainingPercent)}%` }}
-                />
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 tabular-nums">
+                  <span>Sisa waktu: {Math.round(remainingPercent)}%</span>
+                  <span>Batas akhir: {formatDeadlineWIB(deadlineIso)}</span>
+                </div>
               </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 tabular-nums">
-                <span>Sisa waktu: {Math.round(remainingPercent)}%</span>
-                <span>Batas akhir: {formatDeadlineWIB(deadlineIso)}</span>
-              </div>
-            </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
               <button
@@ -2347,17 +2667,12 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                 type="button"
                 onClick={() => {
                   setPasswordNoticeOpen(false);
-                  setPwError('');
-                  setCurrentPassword('');
-                  setNewPassword('');
-                  setConfirmPassword('');
-                  setShowNewPassword(false);
-                  setPwModalOpen(true);
+                  openPasswordModal();
                 }}
                 className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors whitespace-nowrap shrink-0 ${theme.activeTab}`}
               >
                 <KeyRound className="h-3.5 w-3.5 shrink-0" />
-                <span>Ganti Password Sekarang</span>
+                <span>{hasExistingRfid ? 'Konfirmasi RFID & Ganti Password' : 'Isi RFID & Ganti Password'}</span>
               </button>
             </div>
           </div>

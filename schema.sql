@@ -110,10 +110,15 @@ CREATE INDEX IF NOT EXISTS idx_users_email ON public.users (email);
 CREATE INDEX IF NOT EXISTS idx_users_role ON public.users (role);
 CREATE INDEX IF NOT EXISTS idx_kelas_nama ON public.kelas (nama_kelas);
 CREATE INDEX IF NOT EXISTS idx_siswa_rfid_uid ON public.siswa (rfid_uid);
+CREATE INDEX IF NOT EXISTS idx_siswa_rfid_upper ON public.siswa (UPPER(rfid_uid)) WHERE rfid_uid IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_siswa_nisn ON public.siswa (nisn);
 CREATE INDEX IF NOT EXISTS idx_siswa_kelas ON public.siswa (kelas);
+CREATE INDEX IF NOT EXISTS idx_siswa_aktif_kelas_nama ON public.siswa (aktif, kelas, nama);
+CREATE INDEX IF NOT EXISTS idx_siswa_pending_pw ON public.siswa (pending_password_requested_at DESC) WHERE pending_password_requested_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_absensi_siswa_tanggal ON public.absensi (siswa_id, tanggal DESC);
 CREATE INDEX IF NOT EXISTS idx_absensi_tanggal ON public.absensi (tanggal);
+CREATE INDEX IF NOT EXISTS idx_absensi_tanggal_id ON public.absensi (tanggal, id DESC);
+CREATE INDEX IF NOT EXISTS idx_absensi_tanggal_status ON public.absensi (tanggal, status);
 CREATE INDEX IF NOT EXISTS idx_pengumuman_aktif_id ON public.pengumuman (aktif, id DESC);
 CREATE INDEX IF NOT EXISTS idx_hari_libur_tanggal ON public.hari_libur (tanggal);
 

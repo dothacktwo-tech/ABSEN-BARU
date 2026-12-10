@@ -35,6 +35,27 @@ if (missingVars.length > 0) {
 export const isSupabaseConfigured = configError === null;
 export const supabaseConfigError = configError;
 
+// Warm up DNS + TLS connection to Supabase origin as early as possible
+if (isSupabaseConfigured && typeof document !== 'undefined') {
+  try {
+    const sbOrigin = new URL(rawUrl).origin;
+    if (!document.querySelector(`link[rel="preconnect"][href="${sbOrigin}"]`)) {
+      const preconnect = document.createElement('link');
+      preconnect.rel = 'preconnect';
+      preconnect.href = sbOrigin;
+      preconnect.crossOrigin = 'anonymous';
+      document.head.appendChild(preconnect);
+
+      const dnsPrefetch = document.createElement('link');
+      dnsPrefetch.rel = 'dns-prefetch';
+      dnsPrefetch.href = sbOrigin;
+      document.head.appendChild(dnsPrefetch);
+    }
+  } catch {
+    // Ignore invalid URL
+  }
+}
+
 export const supabase: SupabaseClient | null = isSupabaseConfigured
   ? createClient(rawUrl, rawAnonKey, {
       auth: {

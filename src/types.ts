@@ -46,6 +46,8 @@ export interface DashboardKpis {
   izinSakit: number;
   alpa: number;
   belumAbsen: number;
+  sudahPulang?: number;
+  belumPulang?: number;
 }
 
 export interface TapEvent {
@@ -313,6 +315,12 @@ export interface StudentDashboardResponse {
   logs: StudentLogItem[];
   pagination: PaginationMeta;
   ranking: {
+    available?: boolean;
+    minDays?: number;
+    elapsedDays?: number;
+    remainingDays?: number;
+    firstAttendanceDate?: string | null;
+    unlockDate?: string | null;
     totalStudents: number;
     myRank: {
       rank: number;

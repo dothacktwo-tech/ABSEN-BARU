@@ -3,14 +3,27 @@
 # Gabungan: SPA Routing + Kompresi Gzip/Brotli + Browser Caching + Keamanan
 # ============================================================================
 
-# 1. SPA Routing (React Router / URL internal tidak 404 saat refresh)
+DirectoryIndex index.html
+Options -Indexes
+
+# 1. Blokir akses ke file sensitif & dotfile (.env, .git, .sql, .db, backup)
+<FilesMatch "(^\.(?!well-known)|\.(env|sql|sqlite|db|db-wal|db-shm|log|bak|map)$)">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+
+# 2. SPA Routing (React Router / URL internal tidak 404 saat refresh)
 <IfModule mod_rewrite.c>
   RewriteEngine On
-  RewriteBase /
   RewriteRule ^index\.html$ - [L]
   RewriteCond %{REQUEST_FILENAME} !-f
   RewriteCond %{REQUEST_FILENAME} !-d
-  RewriteRule . /index.html [L]
+  RewriteRule . index.html [L]
 </IfModule>
 
 # 3. Kompresi Brotli (jika modul aktif di server Hostinger)
@@ -58,6 +71,8 @@
   Header always set X-Content-Type-Options "nosniff"
   Header always set Referrer-Policy "strict-origin-when-cross-origin"
   Header always set Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+  Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains" env=HTTPS
+  Header always set Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' https://*.supabase.co wss://*.supabase.co ws: wss:; object-src 'none'; base-uri 'self'; form-action 'self'"
 
   # Aset ber-hash dari Vite di folder /assets/ -> immutable 1 tahun
   <FilesMatch "\.(js|css|woff2|woff|webp|avif|png|jpg|jpeg|svg|ico)$">

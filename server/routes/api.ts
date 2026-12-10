@@ -996,19 +996,44 @@ apiRouter.get('/student/dashboard', requireStudent, async (req: AuthRequest, res
     });
   }
 
-  const topTen = rankedList.slice(0, 10).map((item, idx) => ({
-    rank: idx + 1,
-    full_name: item.full_name,
-    class_name: item.class_name,
-    gender: item.gender,
-    hadir: item.hadir,
-    terlambat: item.terlambat,
-    total_masuk: item.total_masuk,
-    effective_days: item.effective_days,
-    percentage: item.percentage,
-    avg_check_in: item.avg_check_in,
-    isCurrentStudent: item.student_id === currentStudent.id,
-  }));
+  const firstAttendanceRow = db
+    .prepare('SELECT MIN(date) AS first_date FROM attendance_logs')
+    .get() as { first_date: string | null } | undefined;
+  const firstAttendanceDate = firstAttendanceRow?.first_date ?? null;
+  const rankingMinDays = 7;
+  const elapsedRankingDays = firstAttendanceDate
+    ? Math.max(
+        0,
+        Math.floor(
+          (Date.parse(`${today}T00:00:00Z`) - Date.parse(`${firstAttendanceDate}T00:00:00Z`)) / 86_400_000
+        )
+      )
+    : 0;
+  const rankingAvailable = Boolean(firstAttendanceDate) && elapsedRankingDays >= rankingMinDays;
+  const rankingRemainingDays = firstAttendanceDate
+    ? Math.max(0, rankingMinDays - elapsedRankingDays)
+    : rankingMinDays;
+  const rankingUnlockDate = firstAttendanceDate
+    ? new Date(Date.parse(`${firstAttendanceDate}T00:00:00Z`) + rankingMinDays * 86_400_000)
+        .toISOString()
+        .slice(0, 10)
+    : null;
+
+  const topTen = rankingAvailable
+    ? rankedList.slice(0, 10).map((item, idx) => ({
+        rank: idx + 1,
+        full_name: item.full_name,
+        class_name: item.class_name,
+        gender: item.gender,
+        hadir: item.hadir,
+        terlambat: item.terlambat,
+        total_masuk: item.total_masuk,
+        effective_days: item.effective_days,
+        percentage: item.percentage,
+        avg_check_in: item.avg_check_in,
+        isCurrentStudent: item.student_id === currentStudent.id,
+      }))
+    : [];
 
   const myRankIndex = rankedList.findIndex((item) => item.student_id === currentStudent.id);
   const myRankedItem = myRankIndex >= 0 ? rankedList[myRankIndex] : null;
@@ -1063,10 +1088,16 @@ apiRouter.get('/student/dashboard', requireStudent, async (req: AuthRequest, res
     logs: responseLogs,
     pagination: buildPaginationMeta(page, returnAllLogs ? Math.max(1, totalMyLogs) : limit, totalMyLogs),
     ranking: {
+      available: rankingAvailable,
+      minDays: rankingMinDays,
+      elapsedDays: elapsedRankingDays,
+      remainingDays: rankingRemainingDays,
+      firstAttendanceDate,
+      unlockDate: rankingUnlockDate,
       totalStudents: rankedList.length,
       myRank: {
-        rank: myRankNumber,
-        inTopTen: myRankNumber <= 10,
+        rank: rankingAvailable ? myRankNumber : 0,
+        inTopTen: rankingAvailable && myRankNumber <= 10,
         hadir: myRankedItem?.hadir ?? myHadir,
         terlambat: myRankedItem?.terlambat ?? myTerlambat,
         total_masuk: myRankedItem?.total_masuk ?? myTotalMasuk,

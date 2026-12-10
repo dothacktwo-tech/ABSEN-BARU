@@ -1,20 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CalendarOff,
-  Check,
   CheckCircle2,
-  Copy,
   CreditCard,
   LogOut,
-  MessageCircle,
   Moon,
   Radio,
   RotateCcw,
-  Search,
   ShieldCheck,
-  UserCheck,
-  UserX,
   Volume2,
   VolumeX,
   X,
@@ -32,18 +26,12 @@ import {
   subscribeAttendanceRealtime,
   subscribeLiveTaps,
 } from '../lib/supabaseService';
-import { useSearchDebounce } from '../lib/useDebounce';
 import type {
   AuthUser,
-  ClassOption,
   DayScheduleStatus,
-  KioskAbsentStudent,
-  KioskHomeroomAbsentGroup,
-  PaginationMeta,
   TapEvent,
 } from '../types';
-import { Pagination } from './Pagination';
-import { KioskSkeleton, TableSkeletonRows } from './Skeleton';
+import { KioskSkeleton } from './Skeleton';
 import { StatusTag } from './StatusTag';
 
 interface KioskStatusResponse {
@@ -52,6 +40,7 @@ interface KioskStatusResponse {
   serverTime: string;
   checkInLimit: string;
   checkOutStart: string;
+  checkedOutCount?: number;
   dayStatus: DayScheduleStatus;
   summary: {
     totalStudents: number;
@@ -61,15 +50,6 @@ interface KioskStatusResponse {
     belumAbsen: number;
   };
   recentTaps: TapEvent[];
-}
-
-interface KioskAbsentResponse {
-  date: string;
-  students: KioskAbsentStudent[];
-  pagination: PaginationMeta;
-  totalAbsentAll: number;
-  homeroomGroups: KioskHomeroomAbsentGroup[];
-  classes: ClassOption[];
 }
 
 interface KioskViewProps {
@@ -115,50 +95,6 @@ function getInitials(name: string): string {
   return (parts[0][0] + parts[1][0]).toUpperCase();
 }
 
-function normalizeWhatsAppDigits(rawPhone: string): string {
-  const digits = rawPhone.replace(/\D/g, '');
-  if (digits.length < 8) return '';
-  if (digits.startsWith('0')) return `62${digits.slice(1)}`;
-  if (digits.startsWith('8')) return `62${digits}`;
-  return digits;
-}
-
-function buildHomeroomWhatsAppMessage(
-  group: KioskHomeroomAbsentGroup,
-  schoolName: string,
-  dateLabel: string
-): string {
-  const teacherGreeting = group.homeroom_teacher_name
-    ? `Bapak/Ibu ${group.homeroom_teacher_name} (Wali Kelas ${group.class_name})`
-    : `Bapak/Ibu Wali Kelas ${group.class_name}`;
-
-  const studentLines = group.students
-    .map((s, idx) => `${idx + 1}. ${s.full_name} (NIS: ${s.nisn})`)
-    .join('\n');
-
-  return [
-    `Assalamu'alaikum / Selamat pagi ${teacherGreeting},`,
-    '',
-    `Berikut daftar siswa binaan kelas ${group.class_name} (${schoolName}) yang belum melakukan absensi hari ini (${dateLabel}):`,
-    '',
-    studentLines,
-    '',
-    `Total: ${group.absent_count} siswa belum absen.`,
-    'Mohon bantuannya untuk konfirmasi kehadiran siswa tersebut. Terima kasih.',
-  ].join('\n');
-}
-
-function buildHomeroomWhatsAppUrl(
-  group: KioskHomeroomAbsentGroup,
-  schoolName: string,
-  dateLabel: string
-): string {
-  const message = buildHomeroomWhatsAppMessage(group, schoolName, dateLabel);
-  const waPhone = normalizeWhatsAppDigits(group.homeroom_teacher_phone || '');
-  const encoded = encodeURIComponent(message);
-  return waPhone ? `https://wa.me/${waPhone}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
-}
-
 export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewProps) {
   const [statusData, setStatusData] = useState<KioskStatusResponse | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
@@ -176,23 +112,6 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
     late_detail?: string | null;
   } | null>(null);
 
-  // Paginated absent students state
-  const [absentStudents, setAbsentStudents] = useState<KioskAbsentStudent[]>([]);
-  const [absentPagination, setAbsentPagination] = useState<PaginationMeta>({
-    page: 1,
-    limit: 10,
-    total: 0,
-    totalPages: 1,
-  });
-  const [homeroomGroups, setHomeroomGroups] = useState<KioskHomeroomAbsentGroup[]>([]);
-  const [absentClasses, setAbsentClasses] = useState<ClassOption[]>([]);
-  const [absentPage, setAbsentPage] = useState(1);
-  const [absentLimit, setAbsentLimit] = useState(10);
-  const [absentClassFilter, setAbsentClassFilter] = useState('');
-  const [absentSearch, setAbsentSearch] = useState('');
-  const debouncedAbsentSearch = useSearchDebounce(absentSearch, 450, 3);
-  const [absentLoading, setAbsentLoading] = useState(true);
-  const [copiedGroupKey, setCopiedGroupKey] = useState<string | null>(null);
   const [isStandby, setIsStandby] = useState(false);
 
   const clearFeedbackTimerRef = useRef<number | undefined>(undefined);
@@ -260,10 +179,6 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
     }
   }, [soundEnabled]);
 
-  useEffect(() => {
-    setAbsentPage(1);
-  }, [debouncedAbsentSearch, absentClassFilter]);
-
   const loadKioskStatus = useCallback(async () => {
     try {
       const json = await apiFetch<KioskStatusResponse>('/api/kiosk/status');
@@ -275,28 +190,6 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
     }
   }, []);
 
-  const loadAbsentStudents = useCallback(async () => {
-    setAbsentLoading(true);
-    try {
-      const params = new URLSearchParams({
-        page: String(absentPage),
-        limit: String(absentLimit),
-      });
-      if (absentClassFilter) params.set('class_id', absentClassFilter);
-      if (debouncedAbsentSearch.trim()) params.set('search', debouncedAbsentSearch.trim());
-
-      const json = await apiFetch<KioskAbsentResponse>(`/api/kiosk/absent?${params.toString()}`);
-      setAbsentStudents(json.students);
-      setAbsentPagination(json.pagination);
-      setHomeroomGroups(json.homeroomGroups);
-      setAbsentClasses(json.classes);
-    } catch (err) {
-      console.error('Failed to load absent students:', err);
-    } finally {
-      setAbsentLoading(false);
-    }
-  }, [absentPage, absentLimit, absentClassFilter, debouncedAbsentSearch]);
-
   useEffect(() => {
     void loadKioskStatus();
     const timer = window.setInterval(() => {
@@ -304,10 +197,6 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
     }, 1000);
     return () => window.clearInterval(timer);
   }, [loadKioskStatus]);
-
-  useEffect(() => {
-    void loadAbsentStudents();
-  }, [loadAbsentStudents]);
 
   useEffect(() => {
     return () => {
@@ -399,14 +288,19 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
         if (!prev) return prev;
         const deduped = [tap, ...prev.recentTaps.filter((item) => item.id !== tap.id)].slice(0, 15);
         const isNewCheckIn = tap.action === 'check_in' && tap.status === 'success';
+        const isNewCheckOut = tap.action === 'check_out' && tap.status === 'success';
         const nextCheckedIn = isNewCheckIn
           ? Math.min(prev.summary.totalStudents, prev.summary.checkedInCount + 1)
           : prev.summary.checkedInCount;
         const nextBelumAbsen = isNewCheckIn
           ? Math.max(0, prev.summary.belumAbsen - 1)
           : prev.summary.belumAbsen;
+        const nextCheckedOut = isNewCheckOut
+          ? (prev.checkedOutCount ?? 0) + 1
+          : prev.checkedOutCount;
         return {
           ...prev,
+          checkedOutCount: nextCheckedOut,
           recentTaps: deduped,
           summary: {
             ...prev.summary,
@@ -415,11 +309,6 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
           },
         };
       });
-
-      if (tap.action === 'check_in' && tap.status === 'success' && tap.student_id) {
-        // Optimistically remove tapped student from absent list without re-fetching all students
-        setAbsentStudents((prev) => prev.filter((s) => s.id !== tap.student_id));
-      }
     });
 
     const unsubRealtime = subscribeAttendanceRealtime(() => {
@@ -427,7 +316,6 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
       if (realtimeTimer) window.clearTimeout(realtimeTimer);
       realtimeTimer = window.setTimeout(() => {
         void loadKioskStatus();
-        void loadAbsentStudents();
       }, 800);
     });
 
@@ -437,7 +325,7 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
       unsubTap();
       unsubRealtime();
     };
-  }, [loadKioskStatus, loadAbsentStudents, scheduleStandby]);
+  }, [loadKioskStatus, scheduleStandby]);
 
   const schoolName = statusData?.schoolName || 'SMAN 1 Lumbung';
   const dayStatus = statusData?.dayStatus;
@@ -445,34 +333,6 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
   const summary = statusData?.summary ?? { totalStudents: 0, checkedInCount: 0, belumAbsen: 0 };
   const attendancePct =
     summary.totalStudents > 0 ? Math.round((summary.checkedInCount / summary.totalStudents) * 100) : 0;
-
-  const homeroomGroupMap = useMemo(() => {
-    const map = new Map<string, KioskHomeroomAbsentGroup>();
-    for (const group of homeroomGroups) {
-      const key = group.class_id !== null ? String(group.class_id) : 'unassigned';
-      map.set(key, group);
-    }
-    return map;
-  }, [homeroomGroups]);
-
-  const visibleHomeroomGroups = useMemo(() => {
-    if (!absentClassFilter) return homeroomGroups;
-    return homeroomGroups.filter((g) => String(g.class_id ?? '') === absentClassFilter);
-  }, [homeroomGroups, absentClassFilter]);
-
-  async function handleCopyWaMessage(group: KioskHomeroomAbsentGroup) {
-    const key = group.class_id !== null ? String(group.class_id) : 'unassigned';
-    const message = buildHomeroomWhatsAppMessage(group, schoolName, clock.dateLabel);
-    try {
-      await navigator.clipboard.writeText(message);
-      setCopiedGroupKey(key);
-      window.setTimeout(() => {
-        setCopiedGroupKey((prev) => (prev === key ? null : prev));
-      }, 2200);
-    } catch {
-      // ignore clipboard restrictions
-    }
-  }
 
   return (
     <div className="min-h-screen bg-[#F4F7FB] text-slate-900 flex flex-col">
@@ -577,7 +437,41 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
                   </div>
 
                   <div className="flex flex-col items-end gap-2.5">
-                    <div className="flex items-center gap-2 text-xs font-medium text-slate-600">
+                    <div className="flex flex-wrap items-center justify-end gap-2 text-xs font-medium text-slate-600">
+                      {(() => {
+                        const checkOutStart = statusData?.checkOutStart || '14:00';
+                        const currentHHMM = clock.timeLabel.replace(/\./g, ':').slice(0, 5);
+                        const isCheckOutPhase = !isHoliday && currentHHMM >= checkOutStart;
+                        return (
+                          <span
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold ${
+                              isHoliday
+                                ? 'border-amber-200 bg-amber-50 text-amber-800'
+                                : isCheckOutPhase
+                                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                  : 'border-sky-200 bg-sky-50 text-sky-800'
+                            }`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                isHoliday
+                                  ? 'bg-amber-500'
+                                  : isCheckOutPhase
+                                    ? 'bg-emerald-500'
+                                    : 'bg-sky-500'
+                              }`}
+                              aria-hidden="true"
+                            />
+                            <span>
+                              {isHoliday
+                                ? 'Hari Libur'
+                                : isCheckOutPhase
+                                  ? 'Sesi Absen Pulang Dibuka'
+                                  : 'Sesi Absen Masuk'}
+                            </span>
+                          </span>
+                        );
+                      })()}
                       <span
                         className={`h-2 w-2 rounded-full ${wsConnected ? 'bg-emerald-500' : 'bg-amber-500'}`}
                         aria-hidden="true"
@@ -585,10 +479,18 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
                       <span>{wsConnected ? 'Reader Terhubung' : 'Menyambungkan...'}</span>
                     </div>
 
-                    <div className="flex items-center gap-3 text-xs text-slate-500 tabular-nums">
+                    <div className="flex flex-wrap items-center justify-end gap-3 text-xs text-slate-500 tabular-nums">
                       <span>Masuk ≤ {statusData?.checkInLimit || '07:15'}</span>
                       <span aria-hidden="true">·</span>
                       <span>Pulang ≥ {statusData?.checkOutStart || '14:00'}</span>
+                      {typeof statusData?.checkedOutCount === 'number' && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-semibold text-emerald-700">
+                            Pulang: {statusData.checkedOutCount}
+                          </span>
+                        </>
+                      )}
                       <button
                         type="button"
                         onClick={() => setSoundEnabled((prev) => !prev)}
@@ -657,16 +559,29 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
                         </svg>
                       </div>
 
-                      <div className="text-center sm:text-left">
-                        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
-                          {isHoliday ? 'Sekolah Sedang Libur' : 'Tempelkan Kartu Pelajar Anda'}
-                        </h1>
-                        <p className="mt-2.5 text-sm text-slate-600 leading-relaxed max-w-lg">
-                          {isHoliday
-                            ? `Sesuai jadwal Dapodik (${dayStatus?.reason}), tidak perlu melakukan absensi hari ini.`
-                            : 'Dekatkan kartu RFID ke mesin pembaca gerbang atau USB reader. Kehadiran masuk dan pulang tercatat otomatis.'}
-                        </p>
-                      </div>
+                      {(() => {
+                        const checkOutStart = statusData?.checkOutStart || '14:00';
+                        const currentHHMM = clock.timeLabel.replace(/\./g, ':').slice(0, 5);
+                        const isCheckOutPhase = !isHoliday && currentHHMM >= checkOutStart;
+                        return (
+                          <div className="text-center sm:text-left">
+                            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
+                              {isHoliday
+                                ? 'Sekolah Sedang Libur'
+                                : isCheckOutPhase
+                                  ? 'Silakan Tap Kartu untuk Absen Pulang'
+                                  : 'Tempelkan Kartu Pelajar Anda'}
+                            </h1>
+                            <p className="mt-2.5 text-sm text-slate-600 leading-relaxed max-w-lg">
+                              {isHoliday
+                                ? `Sesuai jadwal Dapodik (${dayStatus?.reason}), tidak perlu melakukan absensi hari ini.`
+                                : isCheckOutPhase
+                                  ? `Waktu absensi pulang sudah dibuka (mulai pukul ${checkOutStart} WIB). Tempelkan kartu RFID Anda sebelum meninggalkan sekolah.`
+                                  : `Dekatkan kartu RFID ke pembaca gerbang untuk absen masuk. Absen pulang otomatis dibuka mulai pukul ${checkOutStart} WIB.`}
+                            </p>
+                          </div>
+                        );
+                      })()}
                     </div>
                   ) : (
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-5 w-full">
@@ -852,235 +767,6 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
                 </div>
               </aside>
             </div>
-
-            {/* Bottom Full-Width Section: Daftar Siswa Belum Absen Hari Ini (Paginated + WA Wali Kelas) */}
-            <section className="rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-xs">
-              {/* Section Header & Filters */}
-              <div className="flex flex-wrap items-center justify-between gap-4 px-5 sm:px-6 py-4 border-b border-slate-100">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-50 text-rose-600 border border-rose-100">
-                    <UserX className="h-4 w-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <h2 className="text-sm sm:text-base font-bold text-slate-900">
-                      Daftar Siswa Belum Melakukan Absensi
-                    </h2>
-                    <p className="text-xs text-slate-500 tabular-nums mt-0.5">
-                      {summary.belumAbsen} dari {summary.totalStudents} siswa aktif belum tercatat hadir hari ini
-                      {statusData?.serverDate ? ` · ${statusData.serverDate}` : ''}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <div className="relative">
-                    <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={absentSearch}
-                      onChange={(e) => setAbsentSearch(e.target.value)}
-                      placeholder="Cari nama / NIS..."
-                      className="w-48 sm:w-56 rounded-lg border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none"
-                    />
-                  </div>
-
-                  <select
-                    value={absentClassFilter}
-                    onChange={(e) => setAbsentClassFilter(e.target.value)}
-                    aria-label="Filter kelas belum absen"
-                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none"
-                  >
-                    <option value="">Semua Kelas</option>
-                    {absentClasses.map((cls) => (
-                      <option key={cls.id} value={cls.id}>
-                        {cls.class_name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {/* Per-Class Homeroom Teacher WhatsApp Bar */}
-              {!isHoliday && visibleHomeroomGroups.length > 0 && (
-                <div className="px-5 sm:px-6 py-4 border-b border-slate-100 bg-emerald-50/40">
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                    <div className="text-xs font-semibold text-emerald-900">
-                      Konfirmasi Cepat ke Wali Kelas via WhatsApp
-                    </div>
-                    <div className="text-[11px] text-slate-500">
-                      Pesan otomatis memuat seluruh daftar siswa binaan di kelas yang belum absen hari ini
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-                    {visibleHomeroomGroups.map((group) => {
-                      const groupKey = group.class_id !== null ? String(group.class_id) : 'unassigned';
-                      const waUrl = buildHomeroomWhatsAppUrl(group, schoolName, clock.dateLabel);
-                      const hasPhone = Boolean(normalizeWhatsAppDigits(group.homeroom_teacher_phone || ''));
-                      const isCopied = copiedGroupKey === groupKey;
-
-                      return (
-                        <div
-                          key={groupKey}
-                          className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200/80 bg-white px-3.5 py-2.5"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
-                              <span>{group.class_name}</span>
-                              <span aria-hidden="true" className="text-slate-300">
-                                ·
-                              </span>
-                              <span className="text-rose-600 tabular-nums">{group.absent_count} siswa</span>
-                            </div>
-                            <div className="text-[11px] text-slate-600 truncate mt-0.5">
-                              {group.homeroom_teacher_name || 'Wali kelas belum ditetapkan'}
-                            </div>
-                            <div className="text-[11px] font-mono text-slate-400 tabular-nums">
-                              {hasPhone ? group.homeroom_teacher_phone : 'No. WA belum diatur'}
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyWaMessage(group)}
-                              title="Salin isi pesan WhatsApp"
-                              className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 p-2 text-slate-600 transition-colors"
-                            >
-                              {isCopied ? (
-                                <Check className="h-3.5 w-3.5 text-emerald-600" />
-                              ) : (
-                                <Copy className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                            <a
-                              href={waUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
-                            >
-                              <MessageCircle className="h-3.5 w-3.5" />
-                              Hubungi WA
-                            </a>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* Paginated Table of Absent Students */}
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-100 bg-slate-50/70 text-[11.5px] font-semibold text-slate-500">
-                      <th className="py-3 px-3 w-12 text-center">No</th>
-                      <th className="py-3 px-4">NIS / NISN</th>
-                      <th className="py-3 px-4">Nama Siswa</th>
-                      <th className="py-3 px-4">Kelas</th>
-                      <th className="py-3 px-4">Wali Kelas</th>
-                      <th className="py-3 px-5 text-right">Hubungi Wali Kelas</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-[13px]">
-                    {absentLoading ? (
-                      <TableSkeletonRows rows={5} columns={6} />
-                    ) : isHoliday ? (
-                      <tr>
-                        <td colSpan={6} className="py-10 text-center">
-                          <CalendarOff className="h-7 w-7 text-amber-400 mx-auto mb-2" />
-                          <p className="text-sm font-semibold text-slate-700">
-                            Hari Libur ({dayStatus?.reason})
-                          </p>
-                          <p className="text-xs text-slate-500 mt-0.5">
-                            Daftar siswa belum absen tidak diberlakukan pada hari libur.
-                          </p>
-                        </td>
-                      </tr>
-                    ) : absentStudents.length === 0 ? (
-                      <tr>
-                        <td colSpan={6} className="py-10 text-center">
-                          <UserCheck className="h-7 w-7 text-emerald-500 mx-auto mb-2" />
-                          <p className="text-sm font-semibold text-slate-800">
-                            {absentSearch || absentClassFilter
-                              ? 'Tidak ada siswa belum absen yang cocok dengan filter'
-                              : 'Semua siswa aktif sudah melakukan absensi hari ini!'}
-                          </p>
-                          <p className="text-xs text-slate-500 mt-0.5">
-                            {absentSearch || absentClassFilter
-                              ? 'Ubah kata kunci pencarian atau pilih semua kelas.'
-                              : `Kehadiran tercatat ${summary.checkedInCount} dari ${summary.totalStudents} siswa aktif.`}
-                          </p>
-                        </td>
-                      </tr>
-                    ) : (
-                      absentStudents.map((student, idx) => {
-                        const groupKey = student.class_id !== null ? String(student.class_id) : 'unassigned';
-                        const group = homeroomGroupMap.get(groupKey) ?? {
-                          class_id: student.class_id,
-                          class_name: student.class_name,
-                          homeroom_teacher_id: student.homeroom_teacher_id,
-                          homeroom_teacher_name: student.homeroom_teacher_name,
-                          homeroom_teacher_phone: student.homeroom_teacher_phone,
-                          absent_count: 1,
-                          students: [{ id: student.id, nisn: student.nisn, full_name: student.full_name }],
-                        };
-                        const waUrl = buildHomeroomWhatsAppUrl(group, schoolName, clock.dateLabel);
-
-                        return (
-                          <tr key={student.id} className="hover:bg-slate-50/80 transition-colors">
-                            <td className="py-3 px-3 text-center font-mono text-xs font-semibold text-slate-400 tabular-nums whitespace-nowrap">
-                              {(absentPagination.page - 1) * absentPagination.limit + idx + 1}
-                            </td>
-                            <td className="py-3 px-4 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
-                              {student.nisn}
-                            </td>
-                            <td className="py-3 px-4 font-semibold text-slate-900">{student.full_name}</td>
-                            <td className="py-3 px-4 text-xs font-medium text-slate-700">{student.class_name}</td>
-                            <td className="py-3 px-4">
-                              <div className="text-xs font-medium text-slate-800">
-                                {student.homeroom_teacher_name || (
-                                  <span className="text-slate-400">Belum ditetapkan</span>
-                                )}
-                              </div>
-                              {student.homeroom_teacher_phone && (
-                                <div className="text-[11px] font-mono text-slate-400 tabular-nums">
-                                  {student.homeroom_teacher_phone}
-                                </div>
-                              )}
-                            </td>
-                            <td className="py-3 px-5 text-right">
-                              <a
-                                href={waUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                title={`Kirim WA ke ${group.homeroom_teacher_name || 'Wali Kelas'} berisi daftar ${group.absent_count} siswa kelas ${group.class_name} yang belum absen`}
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-3 py-1.5 text-xs font-semibold text-emerald-800 transition-colors whitespace-nowrap"
-                              >
-                                <MessageCircle className="h-3.5 w-3.5 text-emerald-600" />
-                                Hubungi WA ({group.absent_count})
-                              </a>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-
-              <Pagination
-                meta={absentPagination}
-                loading={absentLoading}
-                onPageChange={setAbsentPage}
-                onLimitChange={(nextLimit) => {
-                  setAbsentLimit(nextLimit);
-                  setAbsentPage(1);
-                }}
-                limitOptions={[5, 10, 20, 50]}
-              />
-            </section>
           </>
         )}
       </main>

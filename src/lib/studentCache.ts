@@ -122,7 +122,17 @@ export function touchStudentDashboardCache(
   writeStudentDashboardCache(studentId, period, etag || existing.etag, existing.data);
 }
 
-export function updateCachedStudentPendingPassword(studentId: number, requestedAt: string): void {
+export function updateCachedStudentPendingPassword(
+  studentId: number,
+  requestedAt: string,
+  rfidUid?: string | null
+): void {
+  if (inMemoryStudentProfile && inMemoryStudentProfile.id === studentId && rfidUid !== undefined) {
+    inMemoryStudentProfile = {
+      ...inMemoryStudentProfile,
+      rfid_uid: rfidUid,
+    };
+  }
   const periods: StudentPeriodType[] = ['daily', 'weekly', 'monthly'];
   for (const period of periods) {
     const existing = readStudentDashboardCache(studentId, period);
@@ -131,6 +141,7 @@ export function updateCachedStudentPendingPassword(studentId: number, requestedA
       ...existing.data,
       student: {
         ...existing.data.student,
+        ...(rfidUid !== undefined ? { rfid_uid: rfidUid } : {}),
         pending_password_change: true,
         pending_password_requested_at: requestedAt,
         password_change_required: false,

@@ -4,9 +4,11 @@ import {
   CalendarCheck,
   CalendarOff,
   Check,
+  Clock,
   CreditCard,
   Info,
   Lock,
+  LogOut,
   Search,
   Unlock,
 } from 'lucide-react';
@@ -78,6 +80,8 @@ type RosterStatusFilter =
   | ''
   | 'belum'
   | 'sudah'
+  | 'belum_pulang'
+  | 'sudah_pulang'
   | 'hadir'
   | 'terlambat'
   | 'sakit'
@@ -90,6 +94,8 @@ interface ManualSummary {
   izinSakitCount: number;
   belumCount: number;
   sudahCount: number;
+  sudahPulangCount: number;
+  belumPulangCount: number;
   byStatus: {
     hadir: number;
     terlambat: number;
@@ -112,12 +118,16 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
   const [classes, setClasses] = useState<ClassOption[]>([]);
   const [roster, setRoster] = useState<ManualRosterItem[]>([]);
   const [dayStatus, setDayStatus] = useState<DayScheduleStatus | null>(null);
+  const [checkOutStart, setCheckOutStart] = useState('14:00');
+  const [isCheckOutOpen, setIsCheckOutOpen] = useState(false);
   const [summary, setSummary] = useState<ManualSummary>({
     total: 0,
     hadirCount: 0,
     izinSakitCount: 0,
     belumCount: 0,
     sudahCount: 0,
+    sudahPulangCount: 0,
+    belumPulangCount: 0,
     byStatus: { hadir: 0, terlambat: 0, sakit: 0, izin: 0, alpa: 0 },
   });
   const [pagination, setPagination] = useState<PaginationMeta>({
@@ -129,6 +139,9 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
   const [notesDraft, setNotesDraft] = useState<Record<number, string>>({});
   const [cardReasonDraft, setCardReasonDraft] = useState<Record<number, CardIssueReason>>({});
   const [savingId, setSavingId] = useState<number | null>(null);
+  const [checkingOutId, setCheckingOutId] = useState<number | null>(null);
+  const [bulkCheckOutLoading, setBulkCheckOutLoading] = useState(false);
+  const [confirmBulkCheckOut, setConfirmBulkCheckOut] = useState(false);
   const [togglingLockId, setTogglingLockId] = useState<number | null>(null);
   const [feedback, setFeedback] = useState<{
     tone: 'success' | 'warning' | 'danger';
@@ -160,6 +173,9 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
 
       const rosterRes = await apiFetch<{
         date: string;
+        serverTime?: string;
+        checkOutStart?: string;
+        isCheckOutOpen?: boolean;
         dayStatus?: DayScheduleStatus;
         summary: ManualSummary;
         roster: ManualRosterItem[];
@@ -168,12 +184,17 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
 
       setRoster(rosterRes.roster);
       setDayStatus(rosterRes.dayStatus ?? null);
+      if (rosterRes.checkOutStart) setCheckOutStart(rosterRes.checkOutStart);
+      setIsCheckOutOpen(Boolean(rosterRes.isCheckOutOpen));
+      setConfirmBulkCheckOut(false);
       setSummary({
         total: rosterRes.summary?.total ?? 0,
         hadirCount: rosterRes.summary?.hadirCount ?? 0,
         izinSakitCount: rosterRes.summary?.izinSakitCount ?? 0,
         belumCount: rosterRes.summary?.belumCount ?? 0,
         sudahCount: rosterRes.summary?.sudahCount ?? 0,
+        sudahPulangCount: rosterRes.summary?.sudahPulangCount ?? 0,
+        belumPulangCount: rosterRes.summary?.belumPulangCount ?? 0,
         byStatus: rosterRes.summary?.byStatus ?? {
           hadir: 0,
           terlambat: 0,
@@ -286,12 +307,28 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
           if (student.status) nextBy[student.status] = Math.max(0, nextBy[student.status] - 1);
           nextBy[res.status] = (nextBy[res.status] || 0) + 1;
           const nextSudah = student.status ? prev.sudahCount : prev.sudahCount + 1;
+          const wasPresent = student.status === 'hadir' || student.status === 'terlambat';
+          const isNowPresent = res.status === 'hadir' || res.status === 'terlambat';
+          const hadCheckOut = Boolean(student.check_out_time);
+          const hasCheckOutNow = Boolean(res.check_out_time);
+          let nextSudahPulang = prev.sudahPulangCount;
+          let nextBelumPulang = prev.belumPulangCount;
+          if (wasPresent) {
+            if (hadCheckOut) nextSudahPulang = Math.max(0, nextSudahPulang - 1);
+            else nextBelumPulang = Math.max(0, nextBelumPulang - 1);
+          }
+          if (isNowPresent) {
+            if (hasCheckOutNow) nextSudahPulang += 1;
+            else nextBelumPulang += 1;
+          }
           return {
             ...prev,
             sudahCount: nextSudah,
             belumCount: Math.max(0, prev.total - nextSudah),
             hadirCount: nextBy.hadir + nextBy.terlambat,
             izinSakitCount: nextBy.izin + nextBy.sakit,
+            sudahPulangCount: nextSudahPulang,
+            belumPulangCount: nextBelumPulang,
             byStatus: nextBy,
           };
         });
@@ -336,15 +373,109 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
     }
   }
 
+  async function recordCheckOut(student: ManualRosterItem) {
+    if (!isCheckOutOpen) {
+      setFeedback({
+        tone: 'warning',
+        message: `Absen pulang baru dibuka mulai pukul ${checkOutStart} WIB.`,
+      });
+      return;
+    }
+
+    setCheckingOutId(student.student_id);
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{
+        saved: boolean;
+        student_id: number;
+        date: string;
+        check_out_time: string;
+      }>('/api/attendance/manual/checkout', {
+        method: 'POST',
+        body: JSON.stringify({
+          student_id: student.student_id,
+          date,
+        }),
+      });
+
+      setRoster((prev) =>
+        prev.map((row) =>
+          row.student_id === student.student_id
+            ? { ...row, check_out_time: res.check_out_time }
+            : row
+        )
+      );
+      setSummary((prev) => ({
+        ...prev,
+        sudahPulangCount: prev.sudahPulangCount + 1,
+        belumPulangCount: Math.max(0, prev.belumPulangCount - 1),
+      }));
+      setFeedback({
+        tone: 'success',
+        message: `Absen pulang ${student.full_name} berhasil dicatat pada pukul ${res.check_out_time} WIB.`,
+      });
+    } catch (err) {
+      setFeedback({
+        tone: 'danger',
+        message: err instanceof Error ? err.message : 'Gagal mencatat absen pulang.',
+      });
+    } finally {
+      setCheckingOutId(null);
+    }
+  }
+
+  async function handleBulkCheckOut() {
+    if (!isCheckOutOpen) {
+      setFeedback({
+        tone: 'warning',
+        message: `Absen pulang massal baru dibuka mulai pukul ${checkOutStart} WIB.`,
+      });
+      return;
+    }
+
+    setBulkCheckOutLoading(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{
+        updated: number;
+        check_out_time: string;
+        message: string;
+      }>('/api/attendance/manual/checkout-bulk', {
+        method: 'POST',
+        body: JSON.stringify({
+          date,
+          classId: classId || undefined,
+        }),
+      });
+      setConfirmBulkCheckOut(false);
+      setFeedback({
+        tone: res.updated > 0 ? 'success' : 'warning',
+        message: res.message,
+      });
+      if (res.updated > 0) {
+        await loadRoster();
+      }
+    } catch (err) {
+      setFeedback({
+        tone: 'danger',
+        message: err instanceof Error ? err.message : 'Gagal mencatat absen pulang massal.',
+      });
+    } finally {
+      setBulkCheckOutLoading(false);
+    }
+  }
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-slate-900">Absensi Manual</h1>
+          <h1 className="text-xl font-bold text-slate-900">Absensi Manual (Masuk & Pulang)</h1>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
             <span>Hadir/Terlambat: {summary.hadirCount}</span>
             <span aria-hidden="true">·</span>
-            <span>Izin/Sakit: {summary.izinSakitCount}</span>
+            <span>Sudah Pulang: {summary.sudahPulangCount}</span>
+            <span aria-hidden="true">·</span>
+            <span>Belum Pulang: {summary.belumPulangCount}</span>
             <span aria-hidden="true">·</span>
             <span>Belum Absen: {summary.belumCount}</span>
           </div>
@@ -382,14 +513,94 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
         </div>
       </div>
 
+      {/* Check-Out Window Banner based on mulai_jam_pulang */}
+      <div
+        className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${
+          isCheckOutOpen
+            ? 'border-emerald-200 bg-emerald-50/75 text-emerald-950'
+            : 'border-slate-200 bg-white text-slate-700'
+        }`}
+      >
+        <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+          <div
+            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
+              isCheckOutOpen ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'
+            }`}
+          >
+            <Clock className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="font-bold flex flex-wrap items-center gap-2">
+              <span>
+                {isCheckOutOpen
+                  ? `Sesi Absen Pulang Dibuka (Mulai ${checkOutStart} WIB)`
+                  : `Absen Pulang Belum Dibuka (Mulai ${checkOutStart} WIB)`}
+              </span>
+              <span className="font-mono text-[11px] font-semibold text-slate-500 tabular-nums">
+                · Sudah Pulang {summary.sudahPulangCount}/{summary.hadirCount}
+              </span>
+            </div>
+            <p className="mt-0.5 text-[11.5px] opacity-85 leading-relaxed">
+              {isCheckOutOpen
+                ? 'Siswa yang sudah absen masuk (Hadir/Terlambat) dapat melakukan tap kartu RFID atau dicatat pulang secara manual.'
+                : `Pencatatan absen pulang (RFID maupun manual) baru diizinkan mulai pukul ${checkOutStart} WIB sesuai pengaturan sekolah.`}
+            </p>
+          </div>
+        </div>
+
+        {summary.belumPulangCount > 0 && (
+          <div className="flex items-center gap-2 shrink-0">
+            {confirmBulkCheckOut ? (
+              <>
+                <span className="text-[11.5px] font-semibold text-emerald-900">
+                  Catat pulang {summary.belumPulangCount} siswa?
+                </span>
+                <button
+                  type="button"
+                  disabled={bulkCheckOutLoading}
+                  onClick={() => void handleBulkCheckOut()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-3 py-1.5 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>{bulkCheckOutLoading ? 'Memproses...' : 'Ya, Catat Pulang'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkCheckOutLoading}
+                  onClick={() => setConfirmBulkCheckOut(false)}
+                  className="rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-600"
+                >
+                  Batal
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={!isCheckOutOpen || bulkCheckOutLoading}
+                onClick={() => setConfirmBulkCheckOut(true)}
+                title={
+                  isCheckOutOpen
+                    ? 'Catat absen pulang untuk seluruh siswa hadir yang belum pulang'
+                    : `Baru dibuka mulai pukul ${checkOutStart} WIB`
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed px-3 py-1.5 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Pulang Massal ({summary.belumPulangCount})</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Policy Notice for Locked Attendance & Missing/Forgotten RFID Cards */}
       <div className="flex items-start gap-3 rounded-xl border border-sky-200 bg-sky-50/70 px-4 py-3 text-xs text-slate-700">
         <Info className="h-4 w-4 text-sky-600 shrink-0 mt-0.5" />
         <p className="leading-relaxed">
-          Siswa yang sudah memiliki catatan absensi otomatis <span className="font-semibold text-slate-900">dikunci (Lock)</span> agar tidak terjadi kesalahan perubahan data.
+          Siswa yang sudah memiliki catatan absensi masuk otomatis <span className="font-semibold text-slate-900">dikunci (Lock)</span> agar status masuk tidak berubah secara tidak sengaja, namun <span className="font-semibold text-slate-900">Absen Pulang</span> tetap dapat dicatat mulai pukul <span className="font-mono font-semibold text-slate-900">{checkOutStart} WIB</span>.
           {isAdmin
-            ? ' Sebagai Administrator, klik tombol Unlock pada baris siswa bila terjadi kekeliruan data untuk mengedit kembali.'
-            : ' Hubungi Administrator untuk membuka kunci (Unlock) apabila terjadi kekeliruan data.'}{' '}
+            ? ' Sebagai Administrator, klik tombol Unlock pada baris siswa bila perlu mengoreksi status masuk.'
+            : ' Hubungi Administrator untuk membuka kunci (Unlock) apabila perlu koreksi status masuk.'}{' '}
           Untuk siswa tanpa kartu RFID, pilih keterangan{' '}
           <span className="font-semibold text-slate-900">Kartu ketinggalan</span> atau{' '}
           <span className="font-semibold text-slate-900">Kartu hilang</span> (3x ketinggalan menonaktifkan akun otomatis).
@@ -424,13 +635,15 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
         </div>
       )}
 
-      {/* Status Filter Bar — Belum Absen Prioritized */}
+      {/* Status Filter Bar — Belum Absen & Absen Pulang Filters */}
       <div className="rounded-xl border border-slate-200/90 bg-white px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter status absensi siswa">
           {(
             [
               { id: '', label: 'Semua', count: summary.total, active: 'bg-slate-900 text-white border-slate-900' },
               { id: 'belum', label: 'Belum Absen', count: summary.belumCount, active: 'bg-amber-600 text-white border-amber-600' },
+              { id: 'belum_pulang', label: 'Belum Pulang', count: summary.belumPulangCount, active: 'bg-teal-600 text-white border-teal-600' },
+              { id: 'sudah_pulang', label: 'Sudah Pulang', count: summary.sudahPulangCount, active: 'bg-emerald-700 text-white border-emerald-700' },
               { id: 'sudah', label: 'Sudah Absen', count: summary.sudahCount, active: 'bg-sky-600 text-white border-sky-600' },
               { id: 'hadir', label: 'Hadir', count: summary.byStatus.hadir, active: 'bg-emerald-600 text-white border-emerald-600' },
               { id: 'terlambat', label: 'Terlambat', count: summary.byStatus.terlambat, active: 'bg-orange-600 text-white border-orange-600' },
@@ -457,8 +670,8 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
             );
           })}
         </div>
-        <span className="text-[11.5px] text-slate-500 whitespace-nowrap">
-          Prioritas tampil: <strong className="font-semibold text-slate-700">Belum Absen</strong> di urutan teratas
+        <span className="text-[11.5px] text-slate-500 whitespace-nowrap tabular-nums">
+          Jam pulang mulai: <strong className="font-mono font-semibold text-slate-700">{checkOutStart} WIB</strong>
         </span>
       </div>
 
@@ -492,7 +705,12 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
                   const isAutoDeactivated = !item.is_active && item.deactivated_reason === 'auto_missed_card';
                   const hasExistingAttendance = item.log_id !== null;
                   const isLocked = hasExistingAttendance && item.is_locked;
-                  const isRowBusy = savingId === item.student_id || togglingLockId === item.student_id;
+                  const isPresent = item.status === 'hadir' || item.status === 'terlambat';
+                  const canRecordCheckOut = isPresent && !item.check_out_time;
+                  const isRowBusy =
+                    savingId === item.student_id ||
+                    togglingLockId === item.student_id ||
+                    checkingOutId === item.student_id;
                   const hasPendingMetaEdit =
                     !isLocked &&
                     Boolean(item.status) &&
@@ -531,6 +749,14 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
                               <span className="font-mono text-slate-500">Masuk {item.check_in_time}</span>
                             </>
                           )}
+                          {item.check_out_time && (
+                            <>
+                              <span aria-hidden="true" className="text-slate-300">·</span>
+                              <span className="font-mono font-semibold text-emerald-700">
+                                Pulang {item.check_out_time}
+                              </span>
+                            </>
+                          )}
                           {!item.is_active ? (
                             <>
                               <span aria-hidden="true" className="text-slate-300">·</span>
@@ -557,6 +783,20 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
                             <StatusTag status={item.status} lateDetail={item.late_detail} />
                           ) : (
                             <span className="text-xs font-medium text-slate-400">Belum Absen</span>
+                          )}
+                          {isPresent && (
+                            <div
+                              className={`text-[11px] font-medium flex items-center gap-1 tabular-nums ${
+                                item.check_out_time ? 'text-emerald-700' : 'text-slate-500'
+                              }`}
+                            >
+                              <LogOut className="h-3 w-3 shrink-0" />
+                              <span>
+                                {item.check_out_time
+                                  ? `Pulang ${item.check_out_time}`
+                                  : `Belum pulang (≥ ${checkOutStart})`}
+                              </span>
+                            </div>
                           )}
                           {item.card_issue_reason && (
                             <div
@@ -645,6 +885,28 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
                               </button>
                             );
                           })}
+                          {canRecordCheckOut && (
+                            <button
+                              type="button"
+                              disabled={!isCheckOutOpen || isRowBusy}
+                              onClick={() => void recordCheckOut(item)}
+                              title={
+                                isCheckOutOpen
+                                  ? `Catat absen pulang untuk ${item.full_name}`
+                                  : `Absen pulang baru dibuka mulai pukul ${checkOutStart} WIB`
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-teal-300 bg-teal-50 hover:bg-teal-100 disabled:border-slate-200 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed px-2.5 py-1 text-[11.5px] font-semibold text-teal-800 transition-colors whitespace-nowrap shrink-0"
+                            >
+                              <LogOut className="h-3 w-3 shrink-0" />
+                              <span>
+                                {checkingOutId === item.student_id
+                                  ? '...'
+                                  : isCheckOutOpen
+                                    ? 'Absen Pulang'
+                                    : `Pulang ≥ ${checkOutStart}`}
+                              </span>
+                            </button>
+                          )}
                           {hasPendingMetaEdit && item.status && (
                             <button
                               type="button"
