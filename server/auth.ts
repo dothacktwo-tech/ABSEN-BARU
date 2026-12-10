@@ -11,26 +11,6 @@ function resolveSessionSecret(): string {
     return fromEnv;
   }
 
-  // In serverless environments (such as Vercel), derive a consistent HMAC secret
-  // from project-level environment variables if SESSION_SECRET is not explicitly set,
-  // so tokens remain valid across warm/cold serverless function instances.
-  const projectSeed =
-    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
-    process.env.DATABASE_URL?.trim() ||
-    process.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
-    process.env.VITE_SUPABASE_ANON_KEY?.trim() ||
-    process.env.SUPABASE_PUBLISHABLE_KEY?.trim() ||
-    process.env.SUPABASE_ANON_KEY?.trim() ||
-    process.env.VITE_SUPABASE_URL?.trim() ||
-    process.env.SUPABASE_URL?.trim() ||
-    '';
-  if (projectSeed.length >= 12) {
-    return crypto
-      .createHmac('sha256', projectSeed)
-      .update('siabsen-rfid-session-secret-v1')
-      .digest('hex');
-  }
-
   const secretFile = path.join(DATA_DIR, '.session_secret');
   try {
     if (fs.existsSync(secretFile)) {

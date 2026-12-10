@@ -216,14 +216,16 @@ apiRouter.post('/auth/login', async (req, res) => {
         ? req.body.email.trim()
         : '';
   const loginId = rawLoginId.toLowerCase();
+  const loginLocalPart = (loginId.includes('@') ? loginId.slice(0, loginId.indexOf('@')) : loginId).trim();
+  const loginCompact = loginLocalPart.replace(/\s+/g, '');
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
   if (!loginId || !password) {
-    res.status(400).json({ error: 'Username / email dan password wajib diisi.' });
+    res.status(400).json({ error: 'Username dan password wajib diisi.' });
     return;
   }
 
-  const rlKey = `${getClientIp(req)}:${loginId}`;
+  const rlKey = `${getClientIp(req)}:${loginCompact || loginId}`;
   const verdict = checkRateLimit('staff-login', rlKey, 15, 10 * 60 * 1000);
   if (!verdict.allowed) {
     res.setHeader('Retry-After', String(verdict.retryAfterSec));
@@ -235,91 +237,86 @@ apiRouter.post('/auth/login', async (req, res) => {
 
   await syncFromSupabaseToLocal({ throttleMs: 5_000 }).catch(() => {});
 
-  let row = db
-    .prepare('SELECT id, name, email, password_hash, role FROM users WHERE LOWER(email) = ?')
-    .get(loginId) as (AuthUser & { password_hash: string }) | undefined;
+  const extractLocalUsername = (val: string): string => {
+    const clean = val.trim().toLowerCase();
+    const atIdx = clean.indexOf('@');
+    return (atIdx > 0 ? clean.slice(0, atIdx) : clean).trim();
+  };
 
-  // Allow signing in without @domain when a unique account matches the local-part prefix
-  if (!row && !loginId.includes('@')) {
-    const prefixMatches = db
-      .prepare(
-        `SELECT id, name, email, password_hash, role
-         FROM users
-         WHERE LOWER(substr(email, 1, CASE WHEN instr(email, '@') > 0 THEN instr(email, '@') - 1 ELSE length(email) END)) = ?`
-      )
-      .all(loginId) as unknown as Array<AuthUser & { password_hash: string }>;
-    if (prefixMatches.length === 1) {
-      row = prefixMatches[0];
-    }
-  }
+  const matchesStaffIdentifier = (candidateEmail: string, candidateName: string): boolean => {
+    const emailClean = candidateEmail.trim().toLowerCase();
+    const emailLocal = extractLocalUsername(emailClean);
+    const emailLocalCompact = emailLocal.replace(/\s+/g, '');
+    const nameClean = candidateName.trim().toLowerCase();
+    const nameCompact = nameClean.replace(/\s+/g, '');
+    return (
+      emailClean === loginId ||
+      emailLocal === loginLocalPart ||
+      (loginCompact.length > 0 && emailLocalCompact === loginCompact) ||
+      nameClean === loginId ||
+      (loginCompact.length > 0 && nameCompact === loginCompact)
+    );
+  };
+
+  const allLocalUsers = db
+    .prepare('SELECT id, name, email, password_hash, role FROM users ORDER BY id ASC')
+    .all() as unknown as Array<AuthUser & { password_hash: string }>;
+
+  const localCandidates = allLocalUsers.filter((u) =>
+    matchesStaffIdentifier(String(u.email || ''), String(u.name || ''))
+  );
+  let row =
+    localCandidates.find((u) => verifyPassword(password, u.password_hash)) ??
+    localCandidates[0];
 
   // Keep user role/credentials aligned with Supabase `users` if edited directly in Supabase
   if (serverSupabase) {
     try {
-      let sbUser: {
-        name: string;
-        email: string;
-        password_hash: string;
-        role: string;
-        phone: string | null;
-      } | null = null;
+      const { data: allSbUsers } = await serverSupabase
+        .from('users')
+        .select('name, email, password_hash, role, phone')
+        .limit(500);
 
-      if (row) {
-        const { data } = await serverSupabase
-          .from('users')
-          .select('name, email, password_hash, role, phone')
-          .eq('email', row.email.toLowerCase())
-          .maybeSingle();
-        sbUser = data ?? null;
-      } else {
-        const { data: allSbUsers } = await serverSupabase
-          .from('users')
-          .select('name, email, password_hash, role, phone')
-          .limit(500);
-        if (Array.isArray(allSbUsers)) {
-          const exactSb = allSbUsers.find(
-            (u) => String(u.email || '').trim().toLowerCase() === loginId
-          );
-          if (exactSb) {
-            sbUser = exactSb;
-          } else if (!loginId.includes('@')) {
-            const prefixSb = allSbUsers.filter((u) => {
-              const e = String(u.email || '').trim().toLowerCase();
-              const atIdx = e.indexOf('@');
-              const localPart = atIdx > 0 ? e.slice(0, atIdx) : e;
-              return localPart === loginId;
-            });
-            if (prefixSb.length === 1) {
-              sbUser = prefixSb[0];
-            }
-          }
-        }
-      }
+      if (Array.isArray(allSbUsers)) {
+        const sbCandidates = allSbUsers.filter((u) =>
+          matchesStaffIdentifier(String(u.email || ''), String(u.name || ''))
+        );
+        const sbUser =
+          sbCandidates.find(
+            (u) => typeof u.password_hash === 'string' && verifyPassword(password, u.password_hash)
+          ) ?? sbCandidates[0] ?? null;
 
-      if (sbUser && typeof sbUser.password_hash === 'string') {
-        const sbRole: StaffRole =
-          sbUser.role === 'admin' || sbUser.role === 'piket' ? sbUser.role : 'teacher';
-        const sbEmailClean = String(sbUser.email || loginId).trim().toLowerCase();
-        if (!row) {
-          const inserted = db
-            .prepare('INSERT INTO users (name, email, password_hash, role, phone, synced_to_supabase) VALUES (?, ?, ?, ?, ?, 1)')
-            .run(
-              String(sbUser.name || sbEmailClean),
-              sbEmailClean,
-              sbUser.password_hash,
+        if (sbUser && typeof sbUser.password_hash === 'string') {
+          const sbRole: StaffRole =
+            sbUser.role === 'admin' || sbUser.role === 'piket' ? sbUser.role : 'teacher';
+          const sbEmailClean = String(sbUser.email || loginLocalPart || loginId).trim().toLowerCase();
+          if (!row) {
+            const inserted = db
+              .prepare(
+                'INSERT INTO users (name, email, password_hash, role, phone, synced_to_supabase) VALUES (?, ?, ?, ?, ?, 1)'
+              )
+              .run(
+                String(sbUser.name || sbEmailClean),
+                sbEmailClean,
+                sbUser.password_hash,
+                sbRole,
+                String(sbUser.phone || '')
+              );
+            row = {
+              id: Number(inserted.lastInsertRowid),
+              name: String(sbUser.name || sbEmailClean),
+              email: sbEmailClean,
+              password_hash: sbUser.password_hash,
+              role: sbRole,
+            };
+          } else if (row.role !== sbRole || row.password_hash !== sbUser.password_hash) {
+            db.prepare('UPDATE users SET role = ?, password_hash = ?, synced_to_supabase = 1 WHERE id = ?').run(
               sbRole,
-              String(sbUser.phone || '')
+              sbUser.password_hash,
+              row.id
             );
-          row = {
-            id: Number(inserted.lastInsertRowid),
-            name: String(sbUser.name || sbEmailClean),
-            email: sbEmailClean,
-            password_hash: sbUser.password_hash,
-            role: sbRole,
-          };
-        } else if (row.role !== sbRole) {
-          db.prepare('UPDATE users SET role = ?, synced_to_supabase = 1 WHERE id = ?').run(sbRole, row.id);
-          row = { ...row, role: sbRole };
+            row = { ...row, role: sbRole, password_hash: sbUser.password_hash };
+          }
         }
       }
     } catch {
@@ -328,7 +325,7 @@ apiRouter.post('/auth/login', async (req, res) => {
   }
 
   if (!row || !verifyPassword(password, row.password_hash)) {
-    res.status(401).json({ error: 'Username / email atau password salah.' });
+    res.status(401).json({ error: 'Username atau password salah.' });
     return;
   }
 
@@ -408,6 +405,9 @@ apiRouter.post('/auth/student-login', async (req, res) => {
       : typeof req.body?.nisn === 'string'
         ? req.body.nisn.trim()
         : '';
+  const studentLocalId = (
+    rawLoginId.includes('@') ? rawLoginId.slice(0, rawLoginId.indexOf('@')) : rawLoginId
+  ).trim();
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
   if (!rawLoginId || !password) {
@@ -415,7 +415,7 @@ apiRouter.post('/auth/student-login', async (req, res) => {
     return;
   }
 
-  const rlKey = `${getClientIp(req)}:${rawLoginId.toLowerCase()}`;
+  const rlKey = `${getClientIp(req)}:${studentLocalId.toLowerCase()}`;
   const verdict = checkRateLimit('student-login', rlKey, 15, 10 * 60 * 1000);
   if (!verdict.allowed) {
     res.setHeader('Retry-After', String(verdict.retryAfterSec));
@@ -436,10 +436,18 @@ apiRouter.post('/auth/student-login', async (req, res) => {
               COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name
        FROM students s
        LEFT JOIN classes c ON c.id = s.class_id
-       WHERE LOWER(COALESCE(NULLIF(s.username, ''), s.nisn)) = LOWER(?) OR s.nisn = ?
+       WHERE LOWER(COALESCE(NULLIF(s.username, ''), s.nisn)) = LOWER(?)
+          OR LOWER(
+               CASE
+                 WHEN instr(COALESCE(NULLIF(s.username, ''), s.nisn), '@') > 0
+                 THEN substr(COALESCE(NULLIF(s.username, ''), s.nisn), 1, instr(COALESCE(NULLIF(s.username, ''), s.nisn), '@') - 1)
+                 ELSE COALESCE(NULLIF(s.username, ''), s.nisn)
+               END
+             ) = LOWER(?)
+          OR s.nisn = ?
        LIMIT 1`
     )
-    .get(rawLoginId, rawLoginId) as
+    .get(rawLoginId, studentLocalId, studentLocalId) as
     | {
         id: number;
         nisn: string;

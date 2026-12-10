@@ -55,10 +55,12 @@ export function LoginView({
     setLoading(true);
 
     try {
+      const loginId = email.trim();
       const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({
-          email: email.trim(),
+          username: loginId,
+          email: loginId,
           password,
         }),
       });
@@ -168,7 +170,7 @@ export function LoginView({
             <p className="mt-3 text-[13.5px] leading-relaxed text-white/85">
               {isStudentMode
                 ? 'Masuk menggunakan Username atau NISN serta kata sandi Anda untuk mengakses layanan siswa.'
-                : 'Silakan masuk menggunakan username atau email sekolah yang telah terdaftar.'}
+                : 'Silakan masuk cukup menggunakan username akun yang terdaftar tanpa perlu memakai domain email.'}
             </p>
           </div>
 
@@ -268,7 +270,7 @@ export function LoginView({
               <p className="mt-1.5 text-[13px] text-slate-500 leading-relaxed">
                 {isStudentMode
                   ? 'Masukkan Username atau NISN dan password Anda untuk melanjutkan.'
-                  : 'Silakan masuk menggunakan akun sekolah Anda untuk melanjutkan.'}
+                  : 'Masukkan username akun Anda (tanpa perlu domain email) dan password untuk melanjutkan.'}
               </p>
             </div>
 
@@ -337,7 +339,7 @@ export function LoginView({
               <form onSubmit={handleStaffSubmit} className="space-y-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="auth-email">
-                    Username / Email
+                    Username
                   </label>
                   <div className="relative">
                     <User className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -350,7 +352,7 @@ export function LoginView({
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       className="w-full rounded-xl border border-slate-200 bg-white pl-10 pr-3.5 py-2.5 text-sm text-slate-900 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
-                      placeholder="Contoh: admin atau guru@sekolah.sch.id"
+                      placeholder="Contoh: admin, virga, atau gurupiket"
                     />
                   </div>
                 </div>

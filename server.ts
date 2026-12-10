@@ -4,21 +4,20 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { WebSocketServer } from 'ws';
-import { verifySessionToken } from './server/auth.js';
+import { verifySessionToken } from './server/auth.ts';
 import {
-  ensureDatabaseEngineReady,
   findAndDeactivateExpiredPasswordStudents,
   runMigrationsAndSeed,
-} from './server/db.js';
-import { apiRouter } from './server/routes/api.js';
-import { rfidRouter } from './server/routes/rfid.js';
-import { securityHeadersMiddleware } from './server/security.js';
+} from './server/db.ts';
+import { apiRouter } from './server/routes/api.ts';
+import { rfidRouter } from './server/routes/rfid.ts';
+import { securityHeadersMiddleware } from './server/security.ts';
 import {
   pushPendingLocalChangesToSupabase,
   syncFromSupabaseToLocal,
   syncStudentToSupabase,
-} from './server/supabase.js';
-import { registerWebSocketServer } from './server/ws.js';
+} from './server/supabase.ts';
+import { registerWebSocketServer } from './server/ws.ts';
 
 // Lightweight built-in gzip compression middleware to save server & API bandwidth
 function gzipApiMiddleware(req: Request, res: Response, next: NextFunction): void {
@@ -47,7 +46,6 @@ function gzipApiMiddleware(req: Request, res: Response, next: NextFunction): voi
 }
 
 async function startServer(): Promise<void> {
-  await ensureDatabaseEngineReady();
   runMigrationsAndSeed();
 
   await Promise.race([
