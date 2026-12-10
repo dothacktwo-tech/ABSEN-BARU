@@ -4,12 +4,21 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { WebSocketServer } from 'ws';
-import { verifySessionToken } from './server/auth.ts';
-import { runMigrationsAndSeed } from './server/db.ts';
-import { apiRouter } from './server/routes/api.ts';
-import { rfidRouter } from './server/routes/rfid.ts';
-import { securityHeadersMiddleware } from './server/security.ts';
-import { registerWebSocketServer } from './server/ws.ts';
+import { verifySessionToken } from './server/auth.js';
+import {
+  ensureDatabaseEngineReady,
+  findAndDeactivateExpiredPasswordStudents,
+  runMigrationsAndSeed,
+} from './server/db.js';
+import { apiRouter } from './server/routes/api.js';
+import { rfidRouter } from './server/routes/rfid.js';
+import { securityHeadersMiddleware } from './server/security.js';
+import {
+  pushPendingLocalChangesToSupabase,
+  syncFromSupabaseToLocal,
+  syncStudentToSupabase,
+} from './server/supabase.js';
+import { registerWebSocketServer } from './server/ws.js';
 
 // Lightweight built-in gzip compression middleware to save server & API bandwidth
 function gzipApiMiddleware(req: Request, res: Response, next: NextFunction): void {
@@ -38,7 +47,15 @@ function gzipApiMiddleware(req: Request, res: Response, next: NextFunction): voi
 }
 
 async function startServer(): Promise<void> {
+  await ensureDatabaseEngineReady();
   runMigrationsAndSeed();
+
+  await Promise.race([
+    syncFromSupabaseToLocal({ force: true }),
+    new Promise((resolve) => setTimeout(resolve, 6000)),
+  ]).catch((err) => {
+    console.error('Initial Supabase hydration warning:', err);
+  });
 
   const app = express();
   const port = Number(process.env.PORT || 3000);
@@ -215,6 +232,27 @@ export class ErrorOverlay {}
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  const sweepExpiredPasswords = () => {
+    try {
+      const deactivated = findAndDeactivateExpiredPasswordStudents({ force: true });
+      for (const id of deactivated) {
+        void syncStudentToSupabase(id);
+      }
+    } catch (err) {
+      console.error('Password expiry sweep error:', err);
+    }
+  };
+  sweepExpiredPasswords();
+  const expiryTimer = setInterval(sweepExpiredPasswords, 60_000);
+  expiryTimer.unref();
+
+  const supabaseBgSyncTimer = setInterval(() => {
+    void pushPendingLocalChangesToSupabase()
+      .then(() => syncFromSupabaseToLocal({ throttleMs: 55_000 }))
+      .catch(() => {});
+  }, 60_000);
+  supabaseBgSyncTimer.unref();
 
   server.listen(port, '0.0.0.0', () => {
     console.log(

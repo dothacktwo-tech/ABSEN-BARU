@@ -9,6 +9,7 @@ import {
   Pencil,
   Plus,
   Power,
+  Printer,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -37,9 +38,10 @@ import { TableSkeletonRows } from './Skeleton';
 interface StudentsViewProps {
   currentUser: AuthUser;
   openRegisterSignal?: number;
+  onOpenStudentReport?: () => void;
 }
 
-export function StudentsView({ currentUser, openRegisterSignal = 0 }: StudentsViewProps) {
+export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStudentReport }: StudentsViewProps) {
   const isAdmin = currentUser.role === 'admin';
   const canEditStudent = currentUser.role === 'admin' || currentUser.role === 'piket';
   const [students, setStudents] = useState<StudentItem[]>([]);
@@ -62,6 +64,21 @@ export function StudentsView({ currentUser, openRegisterSignal = 0 }: StudentsVi
   const [togglingId, setTogglingId] = useState<number | null>(null);
   const [verifyingId, setVerifyingId] = useState<number | null>(null);
   const [passwordRequests, setPasswordRequests] = useState<StudentPasswordRequest[]>([]);
+  const [totalPendingRequests, setTotalPendingRequests] = useState(0);
+  const [reqPage, setReqPage] = useState(1);
+  const [reqLimit, setReqLimit] = useState(5);
+  const [reqSearch, setReqSearch] = useState('');
+  const debouncedReqSearch = useDebounce(reqSearch, 300);
+  const [reqPagination, setReqPagination] = useState<PaginationMeta>({
+    page: 1,
+    limit: 5,
+    total: 0,
+    totalPages: 1,
+  });
+  const [reqLoading, setReqLoading] = useState(false);
+  const [selectedPendingIds, setSelectedPendingIds] = useState<Set<number>>(new Set());
+  const [bulkVerifying, setBulkVerifying] = useState(false);
+  const [verifyAllConfirmOpen, setVerifyAllConfirmOpen] = useState(false);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
   const [bulkModalOpen, setBulkModalOpen] = useState(false);
@@ -141,15 +158,45 @@ export function StudentsView({ currentUser, openRegisterSignal = 0 }: StudentsVi
     }
   }, [page, limit, debouncedSearch, filterClassId, filterStatus]);
 
+  // Reset pending verification page & selection when search/pagination changes
+  useEffect(() => {
+    setReqPage(1);
+  }, [debouncedReqSearch]);
+
+  useEffect(() => {
+    setSelectedPendingIds(new Set());
+  }, [reqPage, reqLimit, debouncedReqSearch]);
+
   const loadPasswordRequests = useCallback(async () => {
     if (!isAdmin) return;
+    setReqLoading(true);
     try {
-      const res = await apiFetch<{ requests: StudentPasswordRequest[] }>('/api/students/password-requests');
+      const params = new URLSearchParams({
+        page: String(reqPage),
+        limit: String(reqLimit),
+      });
+      if (debouncedReqSearch.trim()) {
+        params.set('search', debouncedReqSearch.trim());
+      }
+      const res = await apiFetch<{
+        requests: StudentPasswordRequest[];
+        totalPending: number;
+        pagination: PaginationMeta;
+      }>(`/api/students/password-requests?${params.toString()}`);
       setPasswordRequests(res.requests);
+      setTotalPendingRequests(res.totalPending ?? res.pagination?.total ?? res.requests.length);
+      if (res.pagination) {
+        setReqPagination(res.pagination);
+        if (res.pagination.page !== reqPage) {
+          setReqPage(res.pagination.page);
+        }
+      }
     } catch {
       // ignore if non-admin
+    } finally {
+      setReqLoading(false);
     }
-  }, [isAdmin]);
+  }, [isAdmin, reqPage, reqLimit, debouncedReqSearch]);
 
   useEffect(() => {
     void loadData();
@@ -217,6 +264,7 @@ export function StudentsView({ currentUser, openRegisterSignal = 0 }: StudentsVi
     setFeedback('');
     const nextActive = !student.is_active;
     const wasAutoMissed = student.deactivated_reason === 'auto_missed_card';
+    const wasAutoPasswordExpired = student.deactivated_reason === 'auto_password_expired';
     try {
       const updated = await apiFetch<{
         id: number;
@@ -244,7 +292,9 @@ export function StudentsView({ currentUser, openRegisterSignal = 0 }: StudentsVi
         nextActive
           ? wasAutoMissed || (student.missed_card_count ?? 0) > 0
             ? `Siswa ${student.full_name} berhasil diaktifkan kembali dan hitungan kartu ketinggalan direset ke 0/3.`
-            : `Siswa ${student.full_name} berhasil diaktifkan kembali.`
+            : wasAutoPasswordExpired
+              ? `Siswa ${student.full_name} berhasil diaktifkan kembali dengan masa tenggang 2x24 jam baru.`
+              : `Siswa ${student.full_name} berhasil diaktifkan kembali.`
           : `Siswa ${student.full_name} berhasil dinonaktifkan.`
       );
     } catch (err) {
@@ -267,12 +317,100 @@ export function StudentsView({ currentUser, openRegisterSignal = 0 }: StudentsVi
           body: JSON.stringify({ action }),
         }
       );
+      setSelectedPendingIds((prev) => {
+        if (!prev.has(studentId)) return prev;
+        const next = new Set(prev);
+        next.delete(studentId);
+        return next;
+      });
       setFeedback(res.message);
       await Promise.all([loadPasswordRequests(), loadData()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memproses verifikasi password siswa.');
     } finally {
       setVerifyingId(null);
+    }
+  }
+
+  function toggleSelectPending(id: number) {
+    setSelectedPendingIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }
+
+  const allPendingOnPageSelected =
+    passwordRequests.length > 0 && passwordRequests.every((r) => selectedPendingIds.has(r.id));
+
+  function toggleSelectAllPendingOnPage() {
+    setSelectedPendingIds((prev) => {
+      const next = new Set(prev);
+      if (allPendingOnPageSelected) {
+        passwordRequests.forEach((r) => next.delete(r.id));
+      } else {
+        passwordRequests.forEach((r) => next.add(r.id));
+      }
+      return next;
+    });
+  }
+
+  async function handleBulkVerifySelected(action: 'approve' | 'reject') {
+    if (!isAdmin) return;
+    const ids = Array.from(selectedPendingIds);
+    if (ids.length === 0) return;
+    setBulkVerifying(true);
+    setError('');
+    setFeedback('');
+    try {
+      const res = await apiFetch<{ processedCount: number; message: string }>(
+        '/api/students/password-verify-bulk',
+        {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'selected', ids, action }),
+        }
+      );
+      setSelectedPendingIds(new Set());
+      setFeedback(res.message);
+      await Promise.all([loadPasswordRequests(), loadData()]);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Gagal memproses verifikasi password terpilih.'
+      );
+    } finally {
+      setBulkVerifying(false);
+    }
+  }
+
+  async function handleVerifyAllPending() {
+    if (!isAdmin) return;
+    setBulkVerifying(true);
+    setError('');
+    setFeedback('');
+    try {
+      const res = await apiFetch<{ processed: number; message: string }>(
+        '/api/students/password-verify-bulk',
+        {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'all', action: 'approve' }),
+        }
+      );
+      setVerifyAllConfirmOpen(false);
+      setSelectedPendingIds(new Set());
+      setReqSearch('');
+      setReqPage(1);
+      setFeedback(res.message);
+      await Promise.all([loadPasswordRequests(), loadData()]);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Gagal memverifikasi seluruh permintaan password.'
+      );
+    } finally {
+      setBulkVerifying(false);
     }
   }
 
@@ -451,11 +589,21 @@ export function StudentsView({ currentUser, openRegisterSignal = 0 }: StudentsVi
         </div>
         {canEditStudent && (
           <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+            {isAdmin && onOpenStudentReport && (
+              <button
+                type="button"
+                onClick={onOpenStudentReport}
+                className="inline-flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-lg border border-sky-200 bg-sky-50/70 hover:bg-sky-100/80 px-3.5 py-2 text-xs font-semibold text-sky-700 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Printer className="h-4 w-4 shrink-0" />
+                <span>Cetak Laporan &amp; Akun</span>
+              </button>
+            )}
             {isAdmin && (
               <button
                 type="button"
                 onClick={() => setBulkModalOpen(true)}
-                className="inline-flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100/80 px-3.5 py-2 text-xs font-semibold text-emerald-700 transition-colors whitespace-nowrap"
+                className="inline-flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100/80 px-3.5 py-2 text-xs font-semibold text-emerald-700 transition-colors whitespace-nowrap shrink-0"
               >
                 <Upload className="h-4 w-4 shrink-0" />
                 <span>Upload Masal (CSV/Excel)</span>
@@ -490,72 +638,176 @@ export function StudentsView({ currentUser, openRegisterSignal = 0 }: StudentsVi
         </div>
       )}
 
-      {/* Admin-only Pending Student Password Change Verification Queue */}
-      {isAdmin && passwordRequests.length > 0 && (
+      {/* Admin-only Pending Student Password Change Verification Queue (Paginated + Bulk + Verify All) */}
+      {isAdmin && (totalPendingRequests > 0 || reqSearch.trim().length > 0) && (
         <section className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-100 text-amber-700">
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-100 text-amber-700 shrink-0">
                 <KeyRound className="h-4 w-4" />
               </div>
               <div>
-                <h2 className="text-sm font-bold text-amber-950">
-                  Verifikasi Ganti Password Siswa ({passwordRequests.length} menunggu)
+                <h2 className="text-sm font-bold text-amber-950 tabular-nums">
+                  Verifikasi Ganti Password Siswa ({totalPendingRequests} menunggu)
                 </h2>
                 <p className="text-xs text-amber-800">
                   Siswa baru dapat menggunakan password barunya setelah Anda klik Verifikasi.
                 </p>
               </div>
             </div>
-          </div>
 
-          <div className="divide-y divide-amber-200/70 rounded-xl border border-amber-200/80 bg-white overflow-hidden">
-            {passwordRequests.map((reqItem, reqIdx) => (
-              <div
-                key={reqItem.id}
-                className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-amber-50/30 transition-colors"
-              >
-                <div className="flex items-start gap-2.5 min-w-0">
-                  <span className="mt-0.5 font-mono text-xs font-semibold text-amber-700 tabular-nums shrink-0">
-                    {reqIdx + 1}.
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-slate-900">{reqItem.full_name}</div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-slate-500 tabular-nums">
-                      <span className="font-mono">NISN {reqItem.nisn}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{reqItem.class_name}</span>
-                      {reqItem.pending_password_requested_at && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>Diajukan {reqItem.pending_password_requested_at} WIB</span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedPendingIds.size > 0 && (
+                <>
                   <button
                     type="button"
-                    disabled={verifyingId === reqItem.id}
-                    onClick={() => void handleVerifyPassword(reqItem.id, 'reject')}
-                    className="rounded-lg border border-rose-200 bg-white hover:bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+                    disabled={bulkVerifying}
+                    onClick={() => void handleBulkVerifySelected('reject')}
+                    className="rounded-lg border border-rose-200 bg-white hover:bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                   >
-                    Tolak
+                    Tolak Terpilih ({selectedPendingIds.size})
                   </button>
                   <button
                     type="button"
-                    disabled={verifyingId === reqItem.id}
-                    onClick={() => void handleVerifyPassword(reqItem.id, 'approve')}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50 transition-colors whitespace-nowrap"
+                    disabled={bulkVerifying}
+                    onClick={() => void handleBulkVerifySelected('approve')}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                   >
                     <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-                    <span>{verifyingId === reqItem.id ? 'Memproses...' : 'Verifikasi Password'}</span>
+                    <span>
+                      {bulkVerifying
+                        ? 'Memproses...'
+                        : `Verifikasi Terpilih (${selectedPendingIds.size})`}
+                    </span>
                   </button>
-                </div>
+                </>
+              )}
+
+              {totalPendingRequests > 0 && (
+                <button
+                  type="button"
+                  disabled={bulkVerifying}
+                  onClick={() => setVerifyAllConfirmOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                  <span>Verifikasi Semua ({totalPendingRequests})</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-amber-200/80 bg-white overflow-hidden">
+            {/* Sub-header: select all on current page + search pending */}
+            <div className="px-4 py-2.5 border-b border-amber-100 bg-amber-50/35 flex flex-wrap items-center justify-between gap-3">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={allPendingOnPageSelected}
+                  onChange={toggleSelectAllPendingOnPage}
+                  disabled={reqLoading || passwordRequests.length === 0}
+                  aria-label="Pilih semua permintaan ganti password di halaman ini"
+                  className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
+                />
+                <span>Pilih semua di halaman ini ({passwordRequests.length})</span>
+              </label>
+
+              <div className="relative w-full sm:w-64">
+                <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={reqSearch}
+                  onChange={(e) => setReqSearch(e.target.value)}
+                  placeholder="Cari nama, NISN, atau kelas..."
+                  className="w-full rounded-lg border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 focus:border-amber-500 focus:outline-none"
+                />
               </div>
-            ))}
+            </div>
+
+            {reqLoading ? (
+              <div className="px-4 py-6 text-center text-xs text-slate-500">
+                Memuat daftar verifikasi password...
+              </div>
+            ) : passwordRequests.length === 0 ? (
+              <div className="px-4 py-6 text-center text-xs text-slate-500">
+                Tidak ada permintaan verifikasi password yang cocok dengan pencarian Anda.
+              </div>
+            ) : (
+              <div className="divide-y divide-amber-200/60">
+                {passwordRequests.map((reqItem, reqIdx) => {
+                  const queueNum = (reqPagination.page - 1) * reqPagination.limit + reqIdx + 1;
+                  const isChecked = selectedPendingIds.has(reqItem.id);
+                  return (
+                    <div
+                      key={reqItem.id}
+                      className={`px-4 py-3 flex flex-wrap items-center justify-between gap-3 transition-colors ${
+                        isChecked ? 'bg-emerald-50/45' : 'hover:bg-amber-50/30'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => toggleSelectPending(reqItem.id)}
+                          aria-label={`Pilih verifikasi password ${reqItem.full_name}`}
+                          className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer shrink-0"
+                        />
+                        <span className="mt-0.5 font-mono text-xs font-semibold text-amber-700 tabular-nums shrink-0">
+                          {queueNum}.
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-slate-900">{reqItem.full_name}</div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-slate-500 tabular-nums">
+                            <span className="font-mono">NISN {reqItem.nisn}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{reqItem.class_name}</span>
+                            {reqItem.pending_password_requested_at && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Diajukan {reqItem.pending_password_requested_at} WIB</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={verifyingId === reqItem.id || bulkVerifying}
+                          onClick={() => void handleVerifyPassword(reqItem.id, 'reject')}
+                          className="rounded-lg border border-rose-200 bg-white hover:bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          Tolak
+                        </button>
+                        <button
+                          type="button"
+                          disabled={verifyingId === reqItem.id || bulkVerifying}
+                          onClick={() => void handleVerifyPassword(reqItem.id, 'approve')}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            {verifyingId === reqItem.id ? 'Memproses...' : 'Verifikasi Password'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <Pagination
+              meta={reqPagination}
+              loading={reqLoading}
+              limitOptions={[5, 10, 25, 50]}
+              onPageChange={setReqPage}
+              onLimitChange={(nextLimit) => {
+                setReqLimit(nextLimit);
+                setReqPage(1);
+              }}
+            />
           </div>
         </section>
       )}
@@ -754,13 +1006,19 @@ export function StudentsView({ currentUser, openRegisterSignal = 0 }: StudentsVi
                           >
                             {active
                               ? 'Aktif'
-                              : stu.deactivated_reason === 'auto_missed_card'
+                              : stu.deactivated_reason === 'auto_missed_card' ||
+                                  stu.deactivated_reason === 'auto_password_expired'
                                 ? 'Nonaktif (Otomatis)'
                                 : 'Nonaktif'}
                           </span>
                           {!active && stu.deactivated_reason === 'auto_missed_card' && (
                             <div className="text-[11px] font-medium text-rose-600">
                               3/3 kartu ketinggalan
+                            </div>
+                          )}
+                          {!active && stu.deactivated_reason === 'auto_password_expired' && (
+                            <div className="text-[11px] font-medium text-rose-600">
+                              Lewat batas 2x24 jam ganti password
                             </div>
                           )}
                           {active && (stu.missed_card_count ?? 0) > 0 && (
@@ -1113,7 +1371,9 @@ export function StudentsView({ currentUser, openRegisterSignal = 0 }: StudentsVi
                     <div className="text-[11px] text-slate-500 mt-0.5">
                       {editingStudent.deactivated_reason === 'auto_missed_card'
                         ? 'Siswa dinonaktifkan otomatis karena 3x kartu ketinggalan. Mengaktifkan kembali akan mereset hitungan ke 0/3.'
-                        : 'Siswa nonaktif tidak dapat tap kartu RFID maupun login ke portal siswa.'}
+                        : editingStudent.deactivated_reason === 'auto_password_expired'
+                          ? 'Siswa dinonaktifkan otomatis karena melewati batas 2x24 jam penggantian password. Mengaktifkan kembali akan membuka ulang masa tenggang 2x24 jam jika masih memakai password default.'
+                          : 'Siswa nonaktif tidak dapat tap kartu RFID maupun login ke portal siswa.'}
                     </div>
                   </div>
                   <input
@@ -1167,6 +1427,18 @@ export function StudentsView({ currentUser, openRegisterSignal = 0 }: StudentsVi
         loading={bulkDeleting}
         onCancel={() => setBulkDeleteConfirmOpen(false)}
         onConfirm={() => void confirmBulkDelete()}
+      />
+
+      <ConfirmModal
+        open={verifyAllConfirmOpen}
+        tone="warning"
+        title={`Verifikasi Semua (${totalPendingRequests}) Password Siswa?`}
+        description={`Sebanyak ${totalPendingRequests} pengajuan perubahan password siswa yang masih menunggu akan langsung disetujui secara otomatis dan siswa dapat segera login menggunakan password barunya.`}
+        confirmLabel={`Verifikasi Semua (${totalPendingRequests})`}
+        loadingLabel="Memverifikasi..."
+        loading={bulkVerifying}
+        onCancel={() => setVerifyAllConfirmOpen(false)}
+        onConfirm={() => void handleVerifyAllPending()}
       />
 
       <BulkImportStudentsModal

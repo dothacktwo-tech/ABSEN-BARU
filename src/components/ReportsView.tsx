@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, downloadCsvExport, fetchClassOptions } from '../lib/api';
+import { formatAttendanceNotesWithLate, formatLateStatusText } from '../lib/attendanceFormat';
 import { generateAndDownloadReportPdf } from '../lib/reportPdf';
 import { useDebounce } from '../lib/useDebounce';
 import type {
@@ -97,15 +98,6 @@ function escapeHtml(raw: unknown): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-}
-
-function statusDisplayLabel(status: string): string {
-  if (status === 'hadir') return 'Hadir';
-  if (status === 'terlambat') return 'Terlambat';
-  if (status === 'izin') return 'Izin';
-  if (status === 'sakit') return 'Sakit';
-  if (status === 'alpa') return 'Alpa';
-  return status || '-';
 }
 
 interface SummaryApiResponse {
@@ -282,8 +274,8 @@ function buildPrintableReportHtml(
             <td class="nowrap">${escapeHtml(r.class_name)}</td>
             <td class="mono center">${escapeHtml(r.check_in_time || '-')}</td>
             <td class="mono center">${escapeHtml(r.check_out_time || '-')}</td>
-            <td class="center bold">${escapeHtml(statusDisplayLabel(r.status))}</td>
-            <td>${escapeHtml(r.notes || '-')}</td>
+            <td class="center bold">${escapeHtml(formatLateStatusText(r.status, r.late_detail))}</td>
+            <td>${escapeHtml(formatAttendanceNotesWithLate(r.notes, r.status, r.late_detail))}</td>
           </tr>`
             )
             .join('');
@@ -641,7 +633,7 @@ export function ReportsView({ schoolName = 'SMAN 1 Lumbung' }: ReportsViewProps)
       const classLabel = classId
         ? classes.find((c) => String(c.id) === classId)?.class_name || 'Kelas Terpilih'
         : 'Semua Kelas';
-      const statusLabel = status ? statusDisplayLabel(status) : 'Semua Status';
+      const statusLabel = status ? formatLateStatusText(status) : 'Semua Status';
       const printedAt = formatPrintTimestampJakarta();
       const todayLong = formatTodayLongJakarta();
 
@@ -1177,10 +1169,12 @@ export function ReportsView({ schoolName = 'SMAN 1 Lumbung' }: ReportsViewProps)
                       <td className="py-2.5 px-4 font-mono text-xs text-slate-700 tabular-nums">
                         {r.check_out_time || '-'}
                       </td>
-                      <td className="py-2.5 px-4">
-                        <StatusTag status={r.status} />
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        <StatusTag status={r.status} lateDetail={r.late_detail} />
                       </td>
-                      <td className="py-2.5 px-4 text-xs text-slate-500">{r.notes || '-'}</td>
+                      <td className="py-2.5 px-4 text-xs text-slate-500">
+                        {formatAttendanceNotesWithLate(r.notes, r.status, r.late_detail)}
+                      </td>
                     </tr>
                   ))
                 )}

@@ -5,6 +5,8 @@ interface ConfirmModalProps {
   title: string;
   description: string;
   confirmLabel?: string;
+  loadingLabel?: string;
+  tone?: 'danger' | 'warning';
   loading?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
@@ -15,11 +17,15 @@ export function ConfirmModal({
   title,
   description,
   confirmLabel = 'Ya, Hapus',
+  loadingLabel = 'Memproses...',
+  tone = 'danger',
   loading = false,
   onConfirm,
   onCancel,
 }: ConfirmModalProps) {
   if (!open) return null;
+
+  const isWarning = tone === 'warning';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-4">
@@ -30,7 +36,13 @@ export function ConfirmModal({
       >
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-50 text-rose-600 border border-rose-200/70">
+            <div
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
+                isWarning
+                  ? 'bg-amber-50 text-amber-600 border-amber-200/70'
+                  : 'bg-rose-50 text-rose-600 border-rose-200/70'
+              }`}
+            >
               <AlertTriangle className="h-5 w-5" />
             </div>
             <div>
@@ -61,9 +73,11 @@ export function ConfirmModal({
             type="button"
             disabled={loading}
             onClick={onConfirm}
-            className="rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white transition-colors"
+            className={`rounded-lg disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white transition-colors ${
+              isWarning ? 'bg-amber-600 hover:bg-amber-700' : 'bg-rose-600 hover:bg-rose-700'
+            }`}
           >
-            {loading ? 'Menghapus...' : confirmLabel}
+            {loading ? loadingLabel : confirmLabel}
           </button>
         </div>
       </div>

@@ -12,6 +12,7 @@ import { ReportsView } from './components/ReportsView';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { StudentDashboardView } from './components/StudentDashboardView';
+import { StudentReportView } from './components/StudentReportView';
 import { StudentsView } from './components/StudentsView';
 import { SupabaseSettingsView } from './components/SupabaseSettingsView';
 import { UsersView } from './components/UsersView';
@@ -32,15 +33,20 @@ const FALLBACK_MENU: MenuItemConfig[] = [
   { id: 'users', label: 'Data User', icon: 'UserCog', visible: true, order: 5, roles: ['admin'] },
   { id: 'announcements', label: 'Pengumuman', icon: 'Megaphone', visible: true, order: 6, roles: ['admin'] },
   { id: 'reports', label: 'Rekap Absensi', icon: 'ClipboardList', visible: true, order: 7, roles: ['admin', 'piket', 'teacher'] },
-  { id: 'analytics', label: 'Analitik & Grafik', icon: 'BarChart3', visible: true, order: 8, roles: ['admin', 'piket', 'teacher'] },
-  { id: 'settings', label: 'Pengaturan Absensi', icon: 'Clock', visible: true, order: 9, roles: ['admin'] },
-  { id: 'supabase', label: 'Pengaturan Supabase', icon: 'Database', visible: true, order: 10, roles: ['admin'] },
-  { id: 'menu-manager', label: 'Kelola Menu', icon: 'SlidersHorizontal', visible: true, order: 11, roles: ['admin'] },
+  { id: 'student-reports', label: 'Laporan Data Siswa', icon: 'FileText', visible: true, order: 8, roles: ['admin'] },
+  { id: 'analytics', label: 'Analitik & Grafik', icon: 'BarChart3', visible: true, order: 9, roles: ['admin', 'piket', 'teacher'] },
+  { id: 'settings', label: 'Pengaturan Absensi', icon: 'Clock', visible: true, order: 10, roles: ['admin'] },
+  { id: 'supabase', label: 'Pengaturan Supabase', icon: 'Database', visible: true, order: 11, roles: ['admin'] },
+  { id: 'menu-manager', label: 'Kelola Menu', icon: 'SlidersHorizontal', visible: true, order: 12, roles: ['admin'] },
 ];
 
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [schoolName, setSchoolName] = useState('SMAN 1 Lumbung');
+  const [schoolAddress, setSchoolAddress] = useState(
+    'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258'
+  );
+  const [createdBy, setCreatedBy] = useState('Tim IT Sekolah');
   const [user, setUser] = useState<AuthUser | null>(null);
   const [kioskActive, setKioskActive] = useState(false);
   const [menuItems, setMenuItems] = useState<MenuItemConfig[]>(FALLBACK_MENU);
@@ -48,12 +54,26 @@ export default function App() {
   const [registerSignal, setRegisterSignal] = useState(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  useEffect(() => {
+    if (schoolName) {
+      document.title = `SiAbsen RFID — ${schoolName}`;
+    }
+  }, [schoolName]);
+
   const fetchAuthStatus = useCallback(async () => {
     try {
       const status = await apiFetch<{
         schoolName: string;
+        schoolAddress?: string;
+        createdBy?: string;
       }>('/api/auth/status');
       setSchoolName(status.schoolName || 'SMAN 1 Lumbung');
+      if (typeof status.schoolAddress === 'string') {
+        setSchoolAddress(status.schoolAddress);
+      }
+      if (typeof status.createdBy === 'string') {
+        setCreatedBy(status.createdBy);
+      }
     } catch (err) {
       console.error('Failed to check auth status:', err);
     } finally {
@@ -105,11 +125,17 @@ export default function App() {
     try {
       const [menuRes, settingsRes] = await Promise.all([
         apiFetch<{ items: MenuItemConfig[] }>('/api/menu'),
-        apiFetch<{ school_name: string }>('/api/settings'),
+        apiFetch<{ school_name: string; school_address?: string; created_by?: string }>('/api/settings'),
       ]);
       setMenuItems(menuRes.items);
       if (settingsRes.school_name) {
         setSchoolName(settingsRes.school_name);
+      }
+      if (typeof settingsRes.school_address === 'string') {
+        setSchoolAddress(settingsRes.school_address);
+      }
+      if (typeof settingsRes.created_by === 'string') {
+        setCreatedBy(settingsRes.created_by);
       }
     } catch (err) {
       console.error('Failed to load workspace metadata:', err);
@@ -152,6 +178,8 @@ export default function App() {
       <LoginView
         initialMode="staff"
         schoolName={schoolName}
+        schoolAddress={schoolAddress}
+        createdBy={createdBy}
         onAuthenticated={handleAuthenticated}
       />
     );
@@ -255,15 +283,28 @@ export default function App() {
           )}
           {activePage === 'classes' && <ClassesView currentUser={user} />}
           {activePage === 'students' && (
-            <StudentsView currentUser={user} openRegisterSignal={registerSignal} />
+            <StudentsView
+              currentUser={user}
+              openRegisterSignal={registerSignal}
+              onOpenStudentReport={() => setActivePage('student-reports')}
+            />
           )}
-          {activePage === 'manual' && canOperateKiosk && <ManualAttendanceView />}
+          {activePage === 'manual' && canOperateKiosk && <ManualAttendanceView currentUser={user} />}
           {activePage === 'users' && user.role === 'admin' && <UsersView currentUser={user} />}
           {activePage === 'announcements' && user.role === 'admin' && <AnnouncementsView />}
           {activePage === 'reports' && <ReportsView schoolName={schoolName} />}
+          {activePage === 'student-reports' && user.role === 'admin' && (
+            <StudentReportView schoolName={schoolName} />
+          )}
           {activePage === 'analytics' && <AnalyticsView />}
           {activePage === 'settings' && user.role === 'admin' && (
-            <SettingsView onSettingsUpdated={setSchoolName} />
+            <SettingsView
+              onSettingsUpdated={(meta) => {
+                setSchoolName(meta.school_name);
+                if (meta.school_address !== undefined) setSchoolAddress(meta.school_address);
+                if (meta.created_by !== undefined) setCreatedBy(meta.created_by);
+              }}
+            />
           )}
           {activePage === 'supabase' && user.role === 'admin' && <SupabaseSettingsView />}
           {activePage === 'menu-manager' && user.role === 'admin' && (

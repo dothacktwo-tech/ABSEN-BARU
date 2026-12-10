@@ -1,9 +1,16 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { requireAuth, requireRoles, type AuthRequest } from '../auth.ts';
-import { db, getDayStatus, getJakartaDateTime } from '../db.ts';
+import {
+  buildAttendanceNotesWithLate,
+  computeLateDetail,
+  db,
+  findAndDeactivateExpiredPasswordStudents,
+  getDayStatus,
+  getJakartaDateTime,
+} from '../db.ts';
 import { checkRateLimit, getClientIp, resetRateLimit } from '../security.ts';
-import { mirrorAbsensiToSupabase } from '../supabase.ts';
+import { mirrorAbsensiToSupabase, syncStudentToSupabase } from '../supabase.ts';
 import { broadcastEvent } from '../ws.ts';
 
 export const rfidRouter = Router();
@@ -26,6 +33,7 @@ interface AttendanceLogRow {
   check_in_time: string | null;
   check_out_time: string | null;
   status: string;
+  notes: string;
 }
 
 function timeToSeconds(hhmmss: string): number {
@@ -47,7 +55,15 @@ export function getActiveDeviceToken(): { token: string; fromEnv: boolean } {
   return { token: settings?.device_token || '', fromEnv: false };
 }
 
-export function processRfidTap(rawUid: string): { httpStatus: number; body: Record<string, unknown> } {
+export function processRfidTap(
+  rawUid: string,
+  options?: { simulate?: boolean }
+): {
+  httpStatus: number;
+  body: Record<string, unknown>;
+  pendingSync?: Promise<unknown>;
+} {
+  const isSimulation = Boolean(options?.simulate);
   const rfidUid = rawUid.trim().toUpperCase();
   const { date, time, hhmm } = getJakartaDateTime();
 
@@ -58,6 +74,7 @@ export function processRfidTap(rawUid: string): { httpStatus: number; body: Reco
         status: 'error',
         message: 'rfid_uid wajib diisi',
         time,
+        simulated: isSimulation,
       },
     };
   }
@@ -79,37 +96,39 @@ export function processRfidTap(rawUid: string): { httpStatus: number; body: Reco
   const dayStatus = getDayStatus(date);
   if (dayStatus.isHoliday) {
     const holidayMsg = `Hari Libur (${dayStatus.reason}) — Tidak perlu absensi`;
-    const inserted = db
-      .prepare(
-        `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
-         VALUES (?, ?, ?, ?, 'holiday', 'rejected', 'libur', ?, ?, ?)`
-      )
-      .run(
-        rfidUid,
-        student?.id ?? null,
-        student?.full_name || 'Sistem Jadwal Dapodik',
-        student?.class_name || '-',
-        holidayMsg,
-        time,
-        date
-      );
+    if (!isSimulation) {
+      const inserted = db
+        .prepare(
+          `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
+           VALUES (?, ?, ?, ?, 'holiday', 'rejected', 'libur', ?, ?, ?)`
+        )
+        .run(
+          rfidUid,
+          student?.id ?? null,
+          student?.full_name || 'Sistem Jadwal Dapodik',
+          student?.class_name || '-',
+          holidayMsg,
+          time,
+          date
+        );
 
-    broadcastEvent({
-      type: 'rfid:tap',
-      payload: {
-        id: Number(inserted.lastInsertRowid),
-        rfid_uid: rfidUid,
-        student_id: student?.id ?? null,
-        student_name: student?.full_name || 'Sistem Jadwal Dapodik',
-        class_name: student?.class_name || '-',
-        action: 'holiday',
-        status: 'rejected',
-        attendance_status: 'libur',
-        message: holidayMsg,
-        tap_time: time,
-        tap_date: date,
-      },
-    });
+      broadcastEvent({
+        type: 'rfid:tap',
+        payload: {
+          id: Number(inserted.lastInsertRowid),
+          rfid_uid: rfidUid,
+          student_id: student?.id ?? null,
+          student_name: student?.full_name || 'Sistem Jadwal Dapodik',
+          class_name: student?.class_name || '-',
+          action: 'holiday',
+          status: 'rejected',
+          attendance_status: 'libur',
+          message: holidayMsg,
+          tap_time: time,
+          tap_date: date,
+        },
+      });
+    }
 
     return {
       httpStatus: 200,
@@ -121,31 +140,34 @@ export function processRfidTap(rawUid: string): { httpStatus: number; body: Reco
         class_name: student?.class_name || '-',
         time,
         attendance_status: 'libur',
+        simulated: isSimulation,
       },
     };
   }
 
   if (!student) {
-    const inserted = db
-      .prepare(
-        `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
-         VALUES (?, NULL, ?, ?, 'unknown_card', 'error', 'unknown', 'Kartu tidak terdaftar', ?, ?)`
-      )
-      .run(rfidUid, 'Kartu Tidak Dikenal', '-', time, date);
+    if (!isSimulation) {
+      const inserted = db
+        .prepare(
+          `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
+           VALUES (?, NULL, ?, ?, 'unknown_card', 'error', 'unknown', 'Kartu tidak terdaftar', ?, ?)`
+        )
+        .run(rfidUid, 'Kartu Tidak Dikenal', '-', time, date);
 
-    const eventPayload = {
-      id: Number(inserted.lastInsertRowid),
-      rfid_uid: rfidUid,
-      student_name: 'Kartu Tidak Dikenal',
-      class_name: '-',
-      action: 'unknown_card',
-      status: 'error',
-      attendance_status: 'unknown',
-      message: 'Kartu tidak terdaftar',
-      tap_time: time,
-      tap_date: date,
-    };
-    broadcastEvent({ type: 'rfid:tap', payload: eventPayload });
+      const eventPayload = {
+        id: Number(inserted.lastInsertRowid),
+        rfid_uid: rfidUid,
+        student_name: 'Kartu Tidak Dikenal',
+        class_name: '-',
+        action: 'unknown_card',
+        status: 'error',
+        attendance_status: 'unknown',
+        message: 'Kartu tidak terdaftar',
+        tap_time: time,
+        tap_date: date,
+      };
+      broadcastEvent({ type: 'rfid:tap', payload: eventPayload });
+    }
 
     return {
       httpStatus: 404,
@@ -155,38 +177,53 @@ export function processRfidTap(rawUid: string): { httpStatus: number; body: Reco
         message: 'Kartu tidak terdaftar',
         rfid_uid: rfidUid,
         time,
+        simulated: isSimulation,
       },
     };
+  }
+
+  let expirySyncPromise: Promise<unknown> | undefined;
+  if (student && !isSimulation) {
+    const expiredIds = findAndDeactivateExpiredPasswordStudents({ studentId: student.id, force: true });
+    if (expiredIds.length > 0) {
+      student.is_active = 0;
+      student.deactivated_reason = 'auto_password_expired';
+      expirySyncPromise = syncStudentToSupabase(student.id);
+    }
   }
 
   if (student.is_active === 0) {
     const inactiveMsg =
       student.deactivated_reason === 'auto_missed_card'
         ? 'Siswa dinonaktifkan otomatis (3x kartu ketinggalan). Hubungi admin untuk aktivasi kembali.'
-        : 'Kartu siswa dinonaktifkan oleh admin. Hubungi admin untuk aktivasi kembali.';
-    const inserted = db
-      .prepare(
-        `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
-         VALUES (?, ?, ?, ?, 'inactive_student', 'rejected', 'unknown', ?, ?, ?)`
-      )
-      .run(rfidUid, student.id, student.full_name, student.class_name, inactiveMsg, time, date);
+        : student.deactivated_reason === 'auto_password_expired'
+          ? 'Akun siswa dinonaktifkan otomatis (melewati batas 2x24 jam ganti password awal). Hubungi admin untuk aktivasi kembali.'
+          : 'Kartu siswa dinonaktifkan oleh admin. Hubungi admin untuk aktivasi kembali.';
+    if (!isSimulation) {
+      const inserted = db
+        .prepare(
+          `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
+           VALUES (?, ?, ?, ?, 'inactive_student', 'rejected', 'unknown', ?, ?, ?)`
+        )
+        .run(rfidUid, student.id, student.full_name, student.class_name, inactiveMsg, time, date);
 
-    broadcastEvent({
-      type: 'rfid:tap',
-      payload: {
-        id: Number(inserted.lastInsertRowid),
-        rfid_uid: rfidUid,
-        student_id: student.id,
-        student_name: student.full_name,
-        class_name: student.class_name,
-        action: 'inactive_student',
-        status: 'rejected',
-        attendance_status: 'unknown',
-        message: inactiveMsg,
-        tap_time: time,
-        tap_date: date,
-      },
-    });
+      broadcastEvent({
+        type: 'rfid:tap',
+        payload: {
+          id: Number(inserted.lastInsertRowid),
+          rfid_uid: rfidUid,
+          student_id: student.id,
+          student_name: student.full_name,
+          class_name: student.class_name,
+          action: 'inactive_student',
+          status: 'rejected',
+          attendance_status: 'unknown',
+          message: inactiveMsg,
+          tap_time: time,
+          tap_date: date,
+        },
+      });
+    }
 
     return {
       httpStatus: 403,
@@ -198,55 +235,74 @@ export function processRfidTap(rawUid: string): { httpStatus: number; body: Reco
         class_name: student.class_name,
         rfid_uid: rfidUid,
         time,
+        simulated: isSimulation,
       },
+      pendingSync: expirySyncPromise,
     };
   }
 
   const existingLog = db
-    .prepare('SELECT id, check_in_time, check_out_time, status FROM attendance_logs WHERE student_id = ? AND date = ?')
+    .prepare(
+      "SELECT id, check_in_time, check_out_time, status, COALESCE(notes, '') AS notes FROM attendance_logs WHERE student_id = ? AND date = ?"
+    )
     .get(student.id, date) as AttendanceLogRow | undefined;
 
   if (!existingLog) {
     const attendanceStatus = hhmm <= settings.check_in_limit ? 'hadir' : 'terlambat';
-    const message = attendanceStatus === 'hadir' ? 'Absen masuk tepat waktu' : 'Absen masuk terlambat';
+    const lateInfo =
+      attendanceStatus === 'terlambat' ? computeLateDetail(time, settings.check_in_limit) : null;
+    const lateDetail = lateInfo?.lateDetail ?? null;
+    const lateMinutes = lateInfo?.lateMinutes ?? null;
+    const message =
+      attendanceStatus === 'hadir'
+        ? 'Absen masuk tepat waktu'
+        : lateDetail
+          ? `Absen masuk terlambat (${lateDetail})`
+          : 'Absen masuk terlambat';
+    const checkInNotes = buildAttendanceNotesWithLate('Absensi RFID', attendanceStatus, lateDetail);
 
-    db.prepare(
-      `INSERT INTO attendance_logs (student_id, date, check_in_time, check_out_time, status, notes)
-       VALUES (?, ?, ?, NULL, ?, 'Tap RFID Reader')`
-    ).run(student.id, date, time, attendanceStatus);
+    let mirrorPromise: Promise<unknown> | undefined;
+    if (!isSimulation) {
+      db.prepare(
+        `INSERT INTO attendance_logs (student_id, date, check_in_time, check_out_time, status, notes, synced_to_supabase)
+         VALUES (?, ?, ?, NULL, ?, ?, 0)`
+      ).run(student.id, date, time, attendanceStatus, checkInNotes);
 
-    void mirrorAbsensiToSupabase({
-      siswa_id: student.id,
-      tanggal: date,
-      jam_masuk: time,
-      jam_pulang: null,
-      status: attendanceStatus,
-      keterangan: 'Tap RFID Reader',
-    });
+      mirrorPromise = mirrorAbsensiToSupabase({
+        siswa_id: student.id,
+        tanggal: date,
+        jam_masuk: time,
+        jam_pulang: null,
+        status: attendanceStatus,
+        keterangan: checkInNotes,
+      });
 
-    const inserted = db
-      .prepare(
-        `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
-         VALUES (?, ?, ?, ?, 'check_in', 'success', ?, ?, ?, ?)`
-      )
-      .run(rfidUid, student.id, student.full_name, student.class_name, attendanceStatus, message, time, date);
+      const inserted = db
+        .prepare(
+          `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
+           VALUES (?, ?, ?, ?, 'check_in', 'success', ?, ?, ?, ?)`
+        )
+        .run(rfidUid, student.id, student.full_name, student.class_name, attendanceStatus, message, time, date);
 
-    broadcastEvent({
-      type: 'rfid:tap',
-      payload: {
-        id: Number(inserted.lastInsertRowid),
-        rfid_uid: rfidUid,
-        student_id: student.id,
-        student_name: student.full_name,
-        class_name: student.class_name,
-        action: 'check_in',
-        status: 'success',
-        attendance_status: attendanceStatus,
-        message,
-        tap_time: time,
-        tap_date: date,
-      },
-    });
+      broadcastEvent({
+        type: 'rfid:tap',
+        payload: {
+          id: Number(inserted.lastInsertRowid),
+          rfid_uid: rfidUid,
+          student_id: student.id,
+          student_name: student.full_name,
+          class_name: student.class_name,
+          action: 'check_in',
+          status: 'success',
+          attendance_status: attendanceStatus,
+          message,
+          tap_time: time,
+          tap_date: date,
+          late_minutes: lateMinutes,
+          late_detail: lateDetail,
+        },
+      });
+    }
 
     return {
       httpStatus: 200,
@@ -258,7 +314,11 @@ export function processRfidTap(rawUid: string): { httpStatus: number; body: Reco
         class_name: student.class_name,
         time,
         attendance_status: attendanceStatus,
+        late_minutes: lateMinutes,
+        late_detail: lateDetail,
+        simulated: isSimulation,
       },
+      pendingSync: mirrorPromise,
     };
   }
 
@@ -267,29 +327,31 @@ export function processRfidTap(rawUid: string): { httpStatus: number; body: Reco
   if (lastTapTime) {
     const diffSeconds = Math.abs(timeToSeconds(time) - timeToSeconds(lastTapTime));
     if (diffSeconds < 300) {
-      const inserted = db
-        .prepare(
-          `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
-           VALUES (?, ?, ?, ?, 'cooldown', 'rejected', ?, 'Sudah absen', ?, ?)`
-        )
-        .run(rfidUid, student.id, student.full_name, student.class_name, existingLog.status, time, date);
+      if (!isSimulation) {
+        const inserted = db
+          .prepare(
+            `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
+             VALUES (?, ?, ?, ?, 'cooldown', 'rejected', ?, 'Sudah absen', ?, ?)`
+          )
+          .run(rfidUid, student.id, student.full_name, student.class_name, existingLog.status, time, date);
 
-      broadcastEvent({
-        type: 'rfid:tap',
-        payload: {
-          id: Number(inserted.lastInsertRowid),
-          rfid_uid: rfidUid,
-          student_id: student.id,
-          student_name: student.full_name,
-          class_name: student.class_name,
-          action: 'cooldown',
-          status: 'rejected',
-          attendance_status: existingLog.status,
-          message: 'Sudah absen',
-          tap_time: time,
-          tap_date: date,
-        },
-      });
+        broadcastEvent({
+          type: 'rfid:tap',
+          payload: {
+            id: Number(inserted.lastInsertRowid),
+            rfid_uid: rfidUid,
+            student_id: student.id,
+            student_name: student.full_name,
+            class_name: student.class_name,
+            action: 'cooldown',
+            status: 'rejected',
+            attendance_status: existingLog.status,
+            message: 'Sudah absen',
+            tap_time: time,
+            tap_date: date,
+          },
+        });
+      }
 
       return {
         httpStatus: 429,
@@ -301,6 +363,7 @@ export function processRfidTap(rawUid: string): { httpStatus: number; body: Reco
           class_name: student.class_name,
           time,
           attendance_status: existingLog.status,
+          simulated: isSimulation,
         },
       };
     }
@@ -308,29 +371,31 @@ export function processRfidTap(rawUid: string): { httpStatus: number; body: Reco
 
   if (existingLog.check_out_time) {
     const msg = 'Sudah absen pulang hari ini';
-    const inserted = db
-      .prepare(
-        `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
-         VALUES (?, ?, ?, ?, 'already_out', 'rejected', ?, ?, ?, ?)`
-      )
-      .run(rfidUid, student.id, student.full_name, student.class_name, existingLog.status, msg, time, date);
+    if (!isSimulation) {
+      const inserted = db
+        .prepare(
+          `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
+           VALUES (?, ?, ?, ?, 'already_out', 'rejected', ?, ?, ?, ?)`
+        )
+        .run(rfidUid, student.id, student.full_name, student.class_name, existingLog.status, msg, time, date);
 
-    broadcastEvent({
-      type: 'rfid:tap',
-      payload: {
-        id: Number(inserted.lastInsertRowid),
-        rfid_uid: rfidUid,
-        student_id: student.id,
-        student_name: student.full_name,
-        class_name: student.class_name,
-        action: 'already_out',
-        status: 'rejected',
-        attendance_status: existingLog.status,
-        message: msg,
-        tap_time: time,
-        tap_date: date,
-      },
-    });
+      broadcastEvent({
+        type: 'rfid:tap',
+        payload: {
+          id: Number(inserted.lastInsertRowid),
+          rfid_uid: rfidUid,
+          student_id: student.id,
+          student_name: student.full_name,
+          class_name: student.class_name,
+          action: 'already_out',
+          status: 'rejected',
+          attendance_status: existingLog.status,
+          message: msg,
+          tap_time: time,
+          tap_date: date,
+        },
+      });
+    }
 
     return {
       httpStatus: 409,
@@ -342,48 +407,71 @@ export function processRfidTap(rawUid: string): { httpStatus: number; body: Reco
         class_name: student.class_name,
         time,
         attendance_status: existingLog.status,
+        simulated: isSimulation,
       },
     };
   }
 
   if (hhmm >= settings.check_out_start) {
     const msg = 'Absen pulang berhasil';
-    db.prepare(
-      "UPDATE attendance_logs SET check_out_time = ?, updated_at = datetime('now') WHERE id = ?"
-    ).run(time, existingLog.id);
+    const checkInLate =
+      existingLog.status === 'terlambat'
+        ? computeLateDetail(existingLog.check_in_time, settings.check_in_limit)
+        : null;
+    const basePreserved =
+      existingLog.notes && existingLog.notes.trim() !== '' && existingLog.notes !== 'Tap RFID Reader'
+        ? existingLog.notes.trim()
+        : 'Absensi RFID';
+    const preservedNotes = buildAttendanceNotesWithLate(
+      basePreserved,
+      existingLog.status,
+      checkInLate?.lateDetail ?? null
+    );
 
-    void mirrorAbsensiToSupabase({
-      siswa_id: student.id,
-      tanggal: date,
-      jam_masuk: existingLog.check_in_time,
-      jam_pulang: time,
-      status: existingLog.status,
-      keterangan: 'Tap RFID Reader',
-    });
+    let mirrorPromise: Promise<unknown> | undefined;
+    if (!isSimulation) {
+      db.prepare(
+        `UPDATE attendance_logs
+         SET check_out_time = ?,
+             notes = ?,
+             synced_to_supabase = 0,
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(time, preservedNotes, existingLog.id);
 
-    const inserted = db
-      .prepare(
-        `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
-         VALUES (?, ?, ?, ?, 'check_out', 'success', ?, ?, ?, ?)`
-      )
-      .run(rfidUid, student.id, student.full_name, student.class_name, existingLog.status, msg, time, date);
+      mirrorPromise = mirrorAbsensiToSupabase({
+        siswa_id: student.id,
+        tanggal: date,
+        jam_masuk: existingLog.check_in_time,
+        jam_pulang: time,
+        status: existingLog.status,
+        keterangan: preservedNotes,
+      });
 
-    broadcastEvent({
-      type: 'rfid:tap',
-      payload: {
-        id: Number(inserted.lastInsertRowid),
-        rfid_uid: rfidUid,
-        student_id: student.id,
-        student_name: student.full_name,
-        class_name: student.class_name,
-        action: 'check_out',
-        status: 'success',
-        attendance_status: existingLog.status,
-        message: msg,
-        tap_time: time,
-        tap_date: date,
-      },
-    });
+      const inserted = db
+        .prepare(
+          `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
+           VALUES (?, ?, ?, ?, 'check_out', 'success', ?, ?, ?, ?)`
+        )
+        .run(rfidUid, student.id, student.full_name, student.class_name, existingLog.status, msg, time, date);
+
+      broadcastEvent({
+        type: 'rfid:tap',
+        payload: {
+          id: Number(inserted.lastInsertRowid),
+          rfid_uid: rfidUid,
+          student_id: student.id,
+          student_name: student.full_name,
+          class_name: student.class_name,
+          action: 'check_out',
+          status: 'success',
+          attendance_status: existingLog.status,
+          message: msg,
+          tap_time: time,
+          tap_date: date,
+        },
+      });
+    }
 
     return {
       httpStatus: 200,
@@ -395,35 +483,39 @@ export function processRfidTap(rawUid: string): { httpStatus: number; body: Reco
         class_name: student.class_name,
         time,
         attendance_status: existingLog.status,
+        simulated: isSimulation,
       },
+      pendingSync: mirrorPromise,
     };
   }
 
   // Checked in > 5 mins ago, but not yet check_out_start
   const waitMsg = `Sudah absen masuk. Jam pulang mulai ${settings.check_out_start}`;
-  const inserted = db
-    .prepare(
-      `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
-       VALUES (?, ?, ?, ?, 'before_checkout', 'rejected', ?, ?, ?, ?)`
-    )
-    .run(rfidUid, student.id, student.full_name, student.class_name, existingLog.status, waitMsg, time, date);
+  if (!isSimulation) {
+    const inserted = db
+      .prepare(
+        `INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date)
+         VALUES (?, ?, ?, ?, 'before_checkout', 'rejected', ?, ?, ?, ?)`
+      )
+      .run(rfidUid, student.id, student.full_name, student.class_name, existingLog.status, waitMsg, time, date);
 
-  broadcastEvent({
-    type: 'rfid:tap',
-    payload: {
-      id: Number(inserted.lastInsertRowid),
-      rfid_uid: rfidUid,
-      student_id: student.id,
-      student_name: student.full_name,
-      class_name: student.class_name,
-      action: 'before_checkout',
-      status: 'rejected',
-      attendance_status: existingLog.status,
-      message: waitMsg,
-      tap_time: time,
-      tap_date: date,
-    },
-  });
+    broadcastEvent({
+      type: 'rfid:tap',
+      payload: {
+        id: Number(inserted.lastInsertRowid),
+        rfid_uid: rfidUid,
+        student_id: student.id,
+        student_name: student.full_name,
+        class_name: student.class_name,
+        action: 'before_checkout',
+        status: 'rejected',
+        attendance_status: existingLog.status,
+        message: waitMsg,
+        tap_time: time,
+        tap_date: date,
+      },
+    });
+  }
 
   return {
     httpStatus: 409,
@@ -435,12 +527,13 @@ export function processRfidTap(rawUid: string): { httpStatus: number; body: Reco
       class_name: student.class_name,
       time,
       attendance_status: existingLog.status,
+      simulated: isSimulation,
     },
   };
 }
 
 // Hardware endpoint for ESP32 / NodeMCU / Raspberry Pi RFID Reader
-rfidRouter.post('/tap', (req, res) => {
+rfidRouter.post('/tap', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const { rfid_uid, device_token } = req.body ?? {};
   const { token: expectedToken } = getActiveDeviceToken();
@@ -464,20 +557,27 @@ rfidRouter.post('/tap', (req, res) => {
   }
 
   resetRateLimit('rfid-invalid-token', ip);
-  const result = processRfidTap(typeof rfid_uid === 'string' ? rfid_uid : '');
+  const result = processRfidTap(typeof rfid_uid === 'string' ? rfid_uid : '', { simulate: false });
+  if (result.pendingSync) {
+    await Promise.race([result.pendingSync, new Promise((r) => setTimeout(r, 2500))]).catch(() => {});
+  }
   res.status(result.httpStatus).json(result.body);
 });
 
 // Authenticated dashboard simulator endpoint (Administrator & Guru Piket only)
-rfidRouter.post('/simulate-tap', requireAuth, requireRoles('admin', 'piket'), (req: AuthRequest, res) => {
+// Simulation runs dry-run without inserting into production attendance_logs or tap_events.
+rfidRouter.post('/simulate-tap', requireAuth, requireRoles('admin', 'piket'), async (req: AuthRequest, res) => {
   const { rfid_uid } = req.body ?? {};
-  const result = processRfidTap(typeof rfid_uid === 'string' ? rfid_uid : '');
+  const result = processRfidTap(typeof rfid_uid === 'string' ? rfid_uid : '', { simulate: true });
   res.status(result.httpStatus).json(result.body);
 });
 
 // Authenticated Kiosk Attendance Terminal endpoint (Administrator & Guru Piket only)
-rfidRouter.post('/kiosk-tap', requireAuth, requireRoles('admin', 'piket'), (req: AuthRequest, res) => {
+rfidRouter.post('/kiosk-tap', requireAuth, requireRoles('admin', 'piket'), async (req: AuthRequest, res) => {
   const { rfid_uid } = req.body ?? {};
   const result = processRfidTap(typeof rfid_uid === 'string' ? rfid_uid : '');
+  if (result.pendingSync) {
+    await Promise.race([result.pendingSync, new Promise((r) => setTimeout(r, 2500))]).catch(() => {});
+  }
   res.status(result.httpStatus).json(result.body);
 });

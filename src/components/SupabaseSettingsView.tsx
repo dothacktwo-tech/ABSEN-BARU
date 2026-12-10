@@ -13,11 +13,14 @@ import {
   FileCode2,
   Loader2,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Table2,
+  Trash2,
   UploadCloud,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { ConfirmModal } from './ConfirmModal';
 
 interface SupabaseTableStatus {
   name: string;
@@ -52,7 +55,7 @@ interface SyncActivityLog {
   id: string;
   timestamp: string;
   table: string;
-  action: 'upsert' | 'delete' | 'schema' | 'migrate';
+  action: 'upsert' | 'delete' | 'schema' | 'migrate' | 'pull';
   ok: boolean;
   detail: string;
 }
@@ -79,6 +82,8 @@ interface SupabaseStatusResponse {
     students: number;
     announcements: number;
     attendanceLast31Days: number;
+    attendanceAll?: number;
+    tapEvents?: number;
     holidays: number;
     settings: number;
   };
@@ -88,6 +93,20 @@ interface SupabaseStatusResponse {
     email: string;
     role: string;
   }>;
+}
+
+interface ResetLogsResult {
+  ok: boolean;
+  message: string;
+  scope: 'all' | 'today';
+  deleted: {
+    localAttendanceLogs: number;
+    supabaseAbsensi: number;
+    localTapEvents: number;
+    syncActivityLogs: number;
+  };
+  warnings: string[];
+  status?: SupabaseStatusResponse;
 }
 
 interface MigrationResult {
@@ -156,6 +175,20 @@ export function SupabaseSettingsView() {
 
   // Schema copy state
   const [copiedSql, setCopiedSql] = useState(false);
+
+  // Reset logs & history state
+  const [resetAttendanceLogs, setResetAttendanceLogs] = useState(true);
+  const [resetTapEvents, setResetTapEvents] = useState(true);
+  const [resetSyncLogs, setResetSyncLogs] = useState(true);
+  const [resetScope, setResetScope] = useState<'all' | 'today'>('all');
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [resettingLogs, setResettingLogs] = useState(false);
+  const [resetResult, setResetResult] = useState<{
+    type: 'success' | 'warning' | 'error';
+    message: string;
+    deleted?: ResetLogsResult['deleted'];
+    warnings?: string[];
+  } | null>(null);
 
   const loadAll = useCallback(async (isRefresh = false) => {
     if (isRefresh) {
@@ -311,6 +344,78 @@ export function SupabaseSettingsView() {
     }
   }
 
+  function handleOpenResetModal() {
+    setResetResult(null);
+    if (!resetAttendanceLogs && !resetTapEvents && !resetSyncLogs) {
+      setResetResult({
+        type: 'error',
+        message: 'Pilih minimal satu jenis data log atau riwayat yang akan direset.',
+      });
+      return;
+    }
+    setResetModalOpen(true);
+  }
+
+  async function handleConfirmResetLogs() {
+    setResettingLogs(true);
+    setResetResult(null);
+    try {
+      const res = await apiFetch<ResetLogsResult>('/api/supabase/reset-logs', {
+        method: 'POST',
+        body: JSON.stringify({
+          reset_attendance_logs: resetAttendanceLogs,
+          reset_tap_events: resetTapEvents,
+          reset_sync_logs: resetSyncLogs,
+          scope: resetScope,
+        }),
+      });
+      setResetModalOpen(false);
+      if (res.status) {
+        setStatus(res.status);
+      } else {
+        await loadAll(true);
+      }
+      setResetResult({
+        type: res.warnings && res.warnings.length > 0 ? 'warning' : 'success',
+        message: res.message,
+        deleted: res.deleted,
+        warnings: res.warnings,
+      });
+    } catch (err) {
+      setResetModalOpen(false);
+      setResetResult({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Gagal mereset data log dan riwayat.',
+      });
+    } finally {
+      setResettingLogs(false);
+    }
+  }
+
+  async function handleQuickClearSyncLogs() {
+    setResettingLogs(true);
+    try {
+      const res = await apiFetch<ResetLogsResult>('/api/supabase/reset-logs', {
+        method: 'POST',
+        body: JSON.stringify({
+          reset_attendance_logs: false,
+          reset_tap_events: false,
+          reset_sync_logs: true,
+          scope: 'all',
+        }),
+      });
+      if (res.status) {
+        setStatus(res.status);
+      } else {
+        await loadAll(true);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setResettingLogs(false);
+    }
+  }
+
   async function handleCopySql() {
     if (!schemaSql) return;
     try {
@@ -400,10 +505,10 @@ export function SupabaseSettingsView() {
             </div>
             <div className="min-w-0">
               <h2 className="text-base font-bold text-slate-900">
-                Daftar Updatean yang Muncul (Skema &amp; Data)
+                Sinkronisasi Dua Arah Otomatis (Aplikasi ↔ Supabase)
               </h2>
               <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
-                Perubahan struktur tabel/kolom dan data baru aplikasi yang belum terupdate di Supabase terdeteksi secara otomatis.
+                Aplikasi menarik data tersimpan di Supabase secara otomatis saat server aktif &amp; login, serta mengirim setiap perubahan secara langsung.
               </p>
             </div>
           </div>
@@ -422,7 +527,7 @@ export function SupabaseSettingsView() {
             ) : (
               <>
                 <UploadCloud className="h-4 w-4" />
-                <span>Update &amp; Sinkronkan Semua Data</span>
+                <span>Sinkronkan Dua Arah Sekarang</span>
               </>
             )}
           </button>
@@ -507,10 +612,10 @@ export function SupabaseSettingsView() {
           <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600">
-                B. Updatean Data Aplikasi → Supabase ({status?.totalPendingDataRows ?? 0} baris tertunda)
+                B. Perbandingan Data Aplikasi ↔ Supabase ({status?.totalPendingDataRows ?? 0} selisih)
               </h3>
               <span className="text-[11.5px] text-slate-500">
-                Setiap tambah/edit/hapus di aplikasi kini otomatis sinkron real-time ke Supabase.
+                Data ditarik otomatis dari Supabase saat start/login &amp; dikirim langsung setiap ada perubahan.
               </span>
             </div>
 
@@ -1024,23 +1129,36 @@ export function SupabaseSettingsView() {
 
       {/* Section 5: Real-Time Auto-Sync Log */}
       <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-        <div className="border-b border-slate-100 px-5 py-3.5 flex items-center gap-2.5">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sky-50 text-sky-600">
-            <Activity className="h-4 w-4" />
+        <div className="border-b border-slate-100 px-5 py-3.5 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sky-50 text-sky-600">
+              <Activity className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-slate-900">
+                Riwayat Sinkronisasi Otomatis Terbaru
+              </h2>
+              <p className="text-xs text-slate-500">
+                Catatan sinkronisasi real-time setiap kali data siswa, kelas, user, pengumuman, atau absensi dibuat/diubah di aplikasi.
+              </p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <h2 className="text-sm font-bold text-slate-900">
-              Riwayat Sinkronisasi Otomatis Terbaru
-            </h2>
-            <p className="text-xs text-slate-500">
-              Catatan sinkronisasi real-time setiap kali data siswa, kelas, user, pengumuman, atau absensi dibuat/diubah di aplikasi.
-            </p>
-          </div>
+          {(status?.recentSyncLogs || []).length > 0 && (
+            <button
+              type="button"
+              disabled={resettingLogs}
+              onClick={() => void handleQuickClearSyncLogs()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-60 px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors shrink-0"
+            >
+              <RotateCcw className="h-3.5 w-3.5 text-slate-500" />
+              <span>Bersihkan Log Sinkronisasi</span>
+            </button>
+          )}
         </div>
         <div className="p-4">
           {(status?.recentSyncLogs || []).length === 0 ? (
             <div className="text-xs text-slate-500 py-3 text-center">
-              Belum ada aktivitas sinkronisasi pada sesi server ini. Coba tambah/edit data atau klik &ldquo;Update &amp; Sinkronkan Semua Data&rdquo;.
+              Belum ada aktivitas sinkronisasi pada sesi server ini. Coba tambah/edit data atau klik &ldquo;Sinkronkan Dua Arah Sekarang&rdquo;.
             </div>
           ) : (
             <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
@@ -1056,7 +1174,13 @@ export function SupabaseSettingsView() {
                   <div className="flex items-center gap-2 min-w-0">
                     <span
                       className={`font-mono text-[10.5px] font-bold uppercase px-1.5 py-0.5 rounded shrink-0 ${
-                        log.ok ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-200 text-rose-900'
+                        !log.ok
+                          ? 'bg-rose-200 text-rose-900'
+                          : log.action === 'pull'
+                            ? 'bg-sky-100 text-sky-800'
+                            : log.action === 'delete'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-emerald-100 text-emerald-800'
                       }`}
                     >
                       {log.table}
@@ -1070,6 +1194,195 @@ export function SupabaseSettingsView() {
               ))}
             </div>
           )}
+        </div>
+      </section>
+
+      {/* Section 5B: Reset Data Log & Riwayat (Absensi, Tap Kartu RFID, & Log Sinkronisasi) */}
+      <section className="rounded-xl border border-rose-200/90 bg-white overflow-hidden">
+        <div className="border-b border-rose-100 bg-rose-50/40 px-5 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-rose-100 text-rose-700">
+              <Trash2 className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-bold text-slate-900">
+                Reset Data Log &amp; Riwayat
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-600 leading-relaxed">
+                Bersihkan riwayat log absensi (di aplikasi lokal &amp; tabel <span className="font-mono">public.absensi</span> Supabase), riwayat live monitoring tap kartu RFID, serta log aktivitas sinkronisasi tanpa menghapus data master siswa, kelas, maupun user.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="p-5 space-y-4">
+          {/* Scope Selector */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-3">
+            <div>
+              <div className="text-xs font-bold text-slate-800">Rentang Waktu Reset Log &amp; Riwayat</div>
+              <div className="text-[11.5px] text-slate-500 mt-0.5">
+                Pilih apakah ingin mereset seluruh riwayat atau hanya catatan log hari ini.
+              </div>
+            </div>
+            <div className="inline-flex items-center gap-1 rounded-lg bg-white border border-slate-200 p-1 shrink-0 self-start sm:self-auto">
+              <button
+                type="button"
+                onClick={() => setResetScope('all')}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  resetScope === 'all'
+                    ? 'bg-rose-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Semua Riwayat
+              </button>
+              <button
+                type="button"
+                onClick={() => setResetScope('today')}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  resetScope === 'today'
+                    ? 'bg-rose-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Hanya Hari Ini
+              </button>
+            </div>
+          </div>
+
+          {/* Checkboxes for Log Categories */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <label className="flex items-start justify-between gap-3 rounded-lg border border-slate-200 p-3.5 cursor-pointer hover:bg-slate-50 transition-colors">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <input
+                  type="checkbox"
+                  checked={resetAttendanceLogs}
+                  onChange={(e) => setResetAttendanceLogs(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-900">
+                    Riwayat &amp; Log Absensi
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-500 leading-snug">
+                    Tabel <span className="font-mono">attendance_logs</span> lokal &amp; <span className="font-mono">public.absensi</span> di Supabase.
+                  </p>
+                </div>
+              </div>
+              <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-bold tabular-nums text-slate-700 shrink-0">
+                {(status?.localCounts.attendanceAll ?? status?.localCounts.attendanceLast31Days ?? 0).toLocaleString('id-ID')} baris
+              </span>
+            </label>
+
+            <label className="flex items-start justify-between gap-3 rounded-lg border border-slate-200 p-3.5 cursor-pointer hover:bg-slate-50 transition-colors">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <input
+                  type="checkbox"
+                  checked={resetTapEvents}
+                  onChange={(e) => setResetTapEvents(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-900">
+                    Log Tap Kartu RFID
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-500 leading-snug">
+                    Riwayat live monitoring tap kartu (<span className="font-mono">tap_events</span>) di Dashboard &amp; Kiosk.
+                  </p>
+                </div>
+              </div>
+              <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-bold tabular-nums text-slate-700 shrink-0">
+                {(status?.localCounts.tapEvents ?? 0).toLocaleString('id-ID')} tap
+              </span>
+            </label>
+
+            <label className="flex items-start justify-between gap-3 rounded-lg border border-slate-200 p-3.5 cursor-pointer hover:bg-slate-50 transition-colors">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <input
+                  type="checkbox"
+                  checked={resetSyncLogs}
+                  onChange={(e) => setResetSyncLogs(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-900">
+                    Log Aktivitas Sinkronisasi
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-500 leading-snug">
+                    Daftar riwayat sinkronisasi otomatis terbaru pada halaman ini.
+                  </p>
+                </div>
+              </div>
+              <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-bold tabular-nums text-slate-700 shrink-0">
+                {(status?.recentSyncLogs.length ?? 0).toLocaleString('id-ID')} log
+              </span>
+            </label>
+          </div>
+
+          {resetResult && (
+            <div
+              className={`rounded-lg border px-4 py-3 text-xs leading-relaxed ${
+                resetResult.type === 'success'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                  : resetResult.type === 'warning'
+                    ? 'border-amber-200 bg-amber-50 text-amber-900'
+                    : 'border-rose-200 bg-rose-50 text-rose-800'
+              }`}
+            >
+              <div className="font-semibold">{resetResult.message}</div>
+              {resetResult.deleted && (
+                <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] tabular-nums">
+                  <span>
+                    Absensi Aplikasi: <strong>{resetResult.deleted.localAttendanceLogs}</strong>
+                  </span>
+                  <span>
+                    Absensi Supabase: <strong>{resetResult.deleted.supabaseAbsensi}</strong>
+                  </span>
+                  <span>
+                    Log Tap RFID: <strong>{resetResult.deleted.localTapEvents}</strong>
+                  </span>
+                  <span>
+                    Log Sinkronisasi: <strong>{resetResult.deleted.syncActivityLogs}</strong>
+                  </span>
+                </div>
+              )}
+              {resetResult.warnings && resetResult.warnings.length > 0 && (
+                <ul className="mt-1.5 list-disc list-inside space-y-0.5 text-[11px]">
+                  {resetResult.warnings.map((w, idx) => (
+                    <li key={idx}>{w}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+            <p className="text-[11.5px] text-slate-500">
+              Data siswa, kelas, akun user, pengumuman, hari libur, dan pengaturan jam absensi <strong>tidak akan terhapus</strong>.
+            </p>
+            <button
+              type="button"
+              disabled={resettingLogs}
+              onClick={handleOpenResetModal}
+              className="inline-flex items-center justify-center gap-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-60 px-4 py-2.5 text-xs font-semibold text-white transition-colors shrink-0"
+            >
+              {resettingLogs ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Mereset Data Log...</span>
+                </>
+              ) : (
+                <>
+                  <Trash2 className="h-4 w-4" />
+                  <span>
+                    {resetScope === 'today'
+                      ? 'Reset Data Log & Riwayat Hari Ini'
+                      : 'Reset Data Log & Riwayat Sekarang'}
+                  </span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </section>
 
@@ -1129,6 +1442,28 @@ export function SupabaseSettingsView() {
           </pre>
         </div>
       </section>
+
+      <ConfirmModal
+        open={resetModalOpen}
+        title={
+          resetScope === 'today'
+            ? 'Reset Data Log & Riwayat Hari Ini?'
+            : 'Reset Seluruh Data Log & Riwayat?'
+        }
+        description={`Tindakan ini akan menghapus permanen data log yang dipilih (${[
+          resetAttendanceLogs ? 'Riwayat Absensi di Aplikasi & Supabase' : null,
+          resetTapEvents ? 'Log Tap Kartu RFID' : null,
+          resetSyncLogs ? 'Log Aktivitas Sinkronisasi' : null,
+        ]
+          .filter(Boolean)
+          .join(', ')}) ${
+          resetScope === 'today' ? 'khusus untuk tanggal hari ini' : 'untuk seluruh periode'
+        }. Data master siswa, kelas, dan user tetap aman.`}
+        confirmLabel="Ya, Reset Sekarang"
+        loading={resettingLogs}
+        onCancel={() => setResetModalOpen(false)}
+        onConfirm={() => void handleConfirmResetLogs()}
+      />
     </div>
   );
 }

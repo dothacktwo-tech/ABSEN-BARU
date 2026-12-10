@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
-import { db } from './db.ts';
+import { DATA_DIR, db } from './db.ts';
 import { computePasswordVersion } from './security.ts';
 
 function resolveSessionSecret(): string {
@@ -10,7 +10,28 @@ function resolveSessionSecret(): string {
   if (fromEnv && fromEnv.length >= 16) {
     return fromEnv;
   }
-  const secretFile = path.resolve(process.cwd(), 'data', '.session_secret');
+
+  // In serverless environments (such as Vercel), derive a consistent HMAC secret
+  // from project-level environment variables if SESSION_SECRET is not explicitly set,
+  // so tokens remain valid across warm/cold serverless function instances.
+  const projectSeed =
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    process.env.DATABASE_URL?.trim() ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
+    process.env.VITE_SUPABASE_ANON_KEY?.trim() ||
+    process.env.SUPABASE_PUBLISHABLE_KEY?.trim() ||
+    process.env.SUPABASE_ANON_KEY?.trim() ||
+    process.env.VITE_SUPABASE_URL?.trim() ||
+    process.env.SUPABASE_URL?.trim() ||
+    '';
+  if (projectSeed.length >= 12) {
+    return crypto
+      .createHmac('sha256', projectSeed)
+      .update('siabsen-rfid-session-secret-v1')
+      .digest('hex');
+  }
+
+  const secretFile = path.join(DATA_DIR, '.session_secret');
   try {
     if (fs.existsSync(secretFile)) {
       const existing = fs.readFileSync(secretFile, 'utf8').trim();
@@ -51,6 +72,8 @@ export interface AuthRequest extends Request {
 
 interface TokenPayload {
   uid: number;
+  email?: string;
+  nisn?: string;
   role: AuthRole;
   pv: string;
   iat: number;
@@ -70,22 +93,35 @@ function base64UrlDecode(str: string): string {
   return Buffer.from(padded, 'base64').toString('utf8');
 }
 
-export function signSessionToken(user: Pick<AuthUser, 'id' | 'role'>): string {
+export function signSessionToken(
+  user: Pick<AuthUser, 'id' | 'role'> & Partial<Pick<AuthUser, 'email' | 'nisn'>>
+): string {
   let pv = 'default';
+  let resolvedEmail = user.email || '';
+  let resolvedNisn = user.nisn || '';
+
   if (user.role === 'student') {
     const row = db
-      .prepare('SELECT password_hash FROM students WHERE id = ?')
-      .get(user.id) as { password_hash: string | null } | undefined;
+      .prepare('SELECT nisn, password_hash FROM students WHERE id = ?')
+      .get(user.id) as { nisn: string; password_hash: string | null } | undefined;
     pv = computePasswordVersion(row?.password_hash);
+    if (row?.nisn) {
+      resolvedNisn = row.nisn;
+    }
   } else {
     const row = db
-      .prepare('SELECT password_hash FROM users WHERE id = ?')
-      .get(user.id) as { password_hash: string } | undefined;
+      .prepare('SELECT email, password_hash FROM users WHERE id = ?')
+      .get(user.id) as { email: string; password_hash: string } | undefined;
     pv = computePasswordVersion(row?.password_hash);
+    if (row?.email) {
+      resolvedEmail = row.email;
+    }
   }
 
   const payload: TokenPayload = {
     uid: user.id,
+    email: resolvedEmail || undefined,
+    nisn: resolvedNisn || undefined,
     role: user.role,
     pv,
     iat: Date.now(),
@@ -127,6 +163,7 @@ export function verifySessionToken(token: string): AuthUser | null {
     }
 
     if (parsed.role === 'student') {
+      const lookupNisn = parsed.nisn || parsed.email || '';
       const stu = db
         .prepare(
           `SELECT s.id, s.nisn, COALESCE(NULLIF(s.username, ''), s.nisn) AS username,
@@ -134,9 +171,11 @@ export function verifySessionToken(token: string): AuthUser | null {
                   COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name
            FROM students s
            LEFT JOIN classes c ON c.id = s.class_id
-           WHERE s.id = ? AND s.is_active = 1`
+           WHERE (s.id = ? OR (? != '' AND s.nisn = ?)) AND s.is_active = 1
+           ORDER BY CASE WHEN (? != '' AND s.nisn = ?) THEN 0 ELSE 1 END
+           LIMIT 1`
         )
-        .get(parsed.uid) as
+        .get(parsed.uid, lookupNisn, lookupNisn, lookupNisn, lookupNisn) as
         | {
             id: number;
             nisn: string;
@@ -168,9 +207,18 @@ export function verifySessionToken(token: string): AuthUser | null {
       };
     }
 
+    const lookupEmail = (parsed.email || '').trim().toLowerCase();
     const row = db
-      .prepare('SELECT id, name, email, role, password_hash FROM users WHERE id = ?')
-      .get(parsed.uid) as (AuthUser & { password_hash: string }) | undefined;
+      .prepare(
+        `SELECT id, name, email, role, password_hash
+         FROM users
+         WHERE id = ? OR (? != '' AND LOWER(email) = ?)
+         ORDER BY CASE WHEN (? != '' AND LOWER(email) = ?) THEN 0 ELSE 1 END
+         LIMIT 1`
+      )
+      .get(parsed.uid, lookupEmail, lookupEmail, lookupEmail, lookupEmail) as
+      | (AuthUser & { password_hash: string })
+      | undefined;
 
     if (!row) return null;
     if (parsed.pv && parsed.pv !== computePasswordVersion(row.password_hash)) {

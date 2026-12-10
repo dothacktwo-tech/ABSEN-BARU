@@ -1,20 +1,16 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
-  Award,
-  Calendar,
-  Clock,
-  CreditCard,
   Eye,
   EyeOff,
-  FileSpreadsheet,
+  HelpCircle,
   IdCard,
   Lock,
-  Mail,
-  RefreshCw,
+  MapPin,
   ShieldCheck,
-  Trophy,
+  User,
+  UserCheck,
 } from 'lucide-react';
 import { apiFetch, setAuthToken } from '../lib/api';
 import type { AuthUser } from '../types';
@@ -24,6 +20,8 @@ export type LoginMode = 'student' | 'staff';
 interface LoginViewProps {
   initialMode?: LoginMode;
   schoolName: string;
+  schoolAddress?: string;
+  createdBy?: string;
   onAuthenticated: (user: AuthUser) => void;
   onBackToKiosk?: () => void;
 }
@@ -31,6 +29,8 @@ interface LoginViewProps {
 export function LoginView({
   initialMode = 'staff',
   schoolName,
+  schoolAddress,
+  createdBy,
   onAuthenticated,
   onBackToKiosk,
 }: LoginViewProps) {
@@ -49,38 +49,9 @@ export function LoginView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  // Server-verified CAPTCHA state
-  const [captchaId, setCaptchaId] = useState('');
-  const [captchaImage, setCaptchaImage] = useState('');
-  const [captchaAnswer, setCaptchaAnswer] = useState('');
-  const [captchaLoading, setCaptchaLoading] = useState(false);
-
-  const loadCaptcha = useCallback(async () => {
-    setCaptchaLoading(true);
-    setCaptchaAnswer('');
-    try {
-      const res = await apiFetch<{ captchaId: string; imageDataUrl: string }>('/api/auth/captcha');
-      setCaptchaId(res.captchaId);
-      setCaptchaImage(res.imageDataUrl);
-    } catch {
-      setCaptchaId('');
-      setCaptchaImage('');
-    } finally {
-      setCaptchaLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadCaptcha();
-  }, [loadCaptcha]);
-
   async function handleStaffSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
-    if (!captchaId || !captchaAnswer.trim()) {
-      setError('Kode captcha wajib diisi sebelum login.');
-      return;
-    }
     setLoading(true);
 
     try {
@@ -89,15 +60,12 @@ export function LoginView({
         body: JSON.stringify({
           email: email.trim(),
           password,
-          captchaId,
-          captchaAnswer: captchaAnswer.trim(),
         }),
       });
       setAuthToken(res.token);
       onAuthenticated(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memproses autentikasi.');
-      void loadCaptcha();
     } finally {
       setLoading(false);
     }
@@ -106,10 +74,6 @@ export function LoginView({
   async function handleStudentSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
-    if (!captchaId || !captchaAnswer.trim()) {
-      setError('Kode captcha wajib diisi sebelum login.');
-      return;
-    }
     setLoading(true);
 
     try {
@@ -120,31 +84,46 @@ export function LoginView({
           username: loginId,
           nisn: loginId,
           password: studentPassword,
-          captchaId,
-          captchaAnswer: captchaAnswer.trim(),
         }),
       });
       setAuthToken(res.token);
       onAuthenticated(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal masuk ke portal siswa.');
-      void loadCaptcha();
     } finally {
       setLoading(false);
     }
   }
 
   const isStudentMode = mode === 'student';
+  const resolvedSchoolName = schoolName?.trim() || 'SMAN 1 Lumbung';
+  const resolvedAddress =
+    schoolAddress?.trim() ||
+    'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258';
+  const resolvedCreatedBy = createdBy?.trim() || 'Tim IT Sekolah';
 
   return (
     <div
-      className={`min-h-screen flex items-center justify-center p-4 sm:p-6 lg:p-10 transition-colors ${
+      className={`min-h-screen flex flex-col justify-between p-4 sm:p-6 lg:p-8 transition-colors ${
         isStudentMode
           ? 'bg-gradient-to-br from-[#EFF8FF] via-[#F7F3FF] to-[#FFF2F8]'
           : 'bg-[#F4F7FB]'
       }`}
     >
-      <div className="w-full max-w-[1000px] grid grid-cols-1 lg:grid-cols-12 rounded-3xl border border-slate-200/90 bg-white overflow-hidden shadow-sm">
+      {/* Top School Title & Address Header */}
+      <header className="w-full max-w-[1000px] mx-auto pt-1 pb-4 sm:pb-6 text-center">
+        <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 text-balance">
+          {resolvedSchoolName}
+        </h1>
+        {resolvedAddress && (
+          <p className="mt-1.5 inline-flex items-center justify-center gap-1.5 text-xs sm:text-[13px] font-medium text-slate-600 max-w-2xl mx-auto">
+            <MapPin className="h-3.5 w-3.5 text-sky-600 shrink-0" />
+            <span>{resolvedAddress}</span>
+          </p>
+        )}
+      </header>
+
+      <main className="w-full max-w-[1000px] mx-auto my-auto grid grid-cols-1 lg:grid-cols-12 rounded-3xl border border-slate-200/90 bg-white overflow-hidden shadow-sm">
         {/* Left Brand & Overview Panel — Bright & Colorful (No Black) */}
         <div
           className={`lg:col-span-5 p-8 flex flex-col justify-between transition-colors ${
@@ -174,103 +153,63 @@ export function LoginView({
                 </svg>
               </div>
               <div>
-                <div className="text-base font-bold tracking-tight text-white">{schoolName}</div>
+                <div className="text-base font-bold tracking-tight text-white">{resolvedSchoolName}</div>
                 <div className="text-xs text-white/80">
-                  {isStudentMode ? 'Portal Kehadiran Siswa' : 'Sistem Absensi RFID'}
+                  {isStudentMode ? 'Portal Siswa' : 'Portal Akun Sekolah'}
                 </div>
               </div>
             </div>
 
-            <h1 className="mt-8 text-2xl font-bold tracking-tight text-white leading-snug text-balance">
+            <h2 className="mt-8 text-2xl font-bold tracking-tight text-white leading-snug text-balance">
               {isStudentMode
-                ? 'Cek kehadiran harian, mingguan, bulanan & peringkatmu di sekolah.'
-                : 'Pantau kehadiran siswa secara cepat, akurat, dan terpusat.'}
-            </h1>
+                ? 'Selamat datang di Portal Masuk Siswa.'
+                : 'Selamat datang di Portal Petugas & Pendidik.'}
+            </h2>
             <p className="mt-3 text-[13.5px] leading-relaxed text-white/85">
               {isStudentMode
-                ? 'Masuk menggunakan Username atau NISN untuk melihat riwayat tap kartu pribadimu dan daftar Top 10 siswa dengan absensi terbaik.'
-                : 'Mode Kiosk gerbang hanya dapat diaktifkan setelah login oleh Administrator atau Guru Piket untuk mencegah kecurangan absensi.'}
+                ? 'Masuk menggunakan Username atau NISN serta kata sandi Anda untuk mengakses layanan siswa.'
+                : 'Silakan masuk menggunakan username atau email sekolah yang telah terdaftar.'}
             </p>
           </div>
 
           <div className="mt-8 space-y-4 border-t border-white/20 pt-6">
-            {isStudentMode ? (
-              <>
-                <div className="flex items-start gap-3">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 text-amber-200">
-                    <Calendar className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs font-semibold text-white">Rekap Periode Berjalan</div>
-                    <div className="text-[12px] text-white/80">
-                      Lihat catatan kehadiran pribadi per hari, minggu ini, dan bulan berjalan.
-                    </div>
-                  </div>
+            <div className="flex items-start gap-3">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 text-sky-200">
+                <UserCheck className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="text-xs font-semibold text-white">Akun Terdaftar</div>
+                <div className="text-[12px] text-white/80">
+                  {isStudentMode
+                    ? 'Akses tersedia khusus untuk siswa aktif yang terdaftar di sekolah.'
+                    : 'Hanya akun petugas dan guru terdaftar yang dapat mengakses portal ini.'}
                 </div>
+              </div>
+            </div>
 
-                <div className="flex items-start gap-3">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 text-emerald-200">
-                    <Trophy className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs font-semibold text-white">Top 10 & Peringkat Pribadi</div>
-                    <div className="text-[12px] text-white/80">
-                      Pantau posisi ranking kehadiranmu dibandingkan seluruh siswa sekolah.
-                    </div>
-                  </div>
+            <div className="flex items-start gap-3">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 text-emerald-200">
+                <ShieldCheck className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="text-xs font-semibold text-white">Keamanan Sesi Terlindungi</div>
+                <div className="text-[12px] text-white/80">
+                  Masuk langsung menggunakan akun terdaftar tanpa perlu kode captcha tambahan.
                 </div>
+              </div>
+            </div>
 
-                <div className="flex items-start gap-3">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 text-pink-200">
-                    <Award className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs font-semibold text-white">Privasi Terjaga</div>
-                    <div className="text-[12px] text-white/80">
-                      Hanya menampilkan riwayat absensi milikmu sendiri secara aman.
-                    </div>
-                  </div>
+            <div className="flex items-start gap-3">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 text-amber-200">
+                <HelpCircle className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="text-xs font-semibold text-white">Pusat Bantuan Akun</div>
+                <div className="text-[12px] text-white/80">
+                  Hubungi Administrator atau tata usaha sekolah jika lupa kata sandi.
                 </div>
-              </>
-            ) : (
-              <>
-                <div className="flex items-start gap-3">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 text-sky-200">
-                    <CreditCard className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs font-semibold text-white">Tap Kartu & Pantau Live</div>
-                    <div className="text-[12px] text-white/80">
-                      Hasil tap kartu tampil seketika di layar monitoring sekolah.
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-start gap-3">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 text-emerald-200">
-                    <Clock className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs font-semibold text-white">Jadwal Dapodik & Hari Libur</div>
-                    <div className="text-[12px] text-white/80">
-                      Status hadir, terlambat, dan hari libur sekolah disesuaikan otomatis.
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-start gap-3">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 text-amber-200">
-                    <FileSpreadsheet className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs font-semibold text-white">Upload Masal & Export Excel</div>
-                    <div className="text-[12px] text-white/80">
-                      Unggah data siswa cepat via template CSV dan unduh rekap bulanan.
-                    </div>
-                  </div>
-                </div>
-              </>
-            )}
+              </div>
+            </div>
           </div>
         </div>
 
@@ -296,7 +235,6 @@ export function LoginView({
                   onClick={() => {
                     setMode('student');
                     setError('');
-                    void loadCaptcha();
                   }}
                   className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                     isStudentMode
@@ -311,7 +249,6 @@ export function LoginView({
                   onClick={() => {
                     setMode('staff');
                     setError('');
-                    void loadCaptcha();
                   }}
                   className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                     !isStudentMode
@@ -326,12 +263,12 @@ export function LoginView({
 
             <div className="mb-6">
               <h2 className="text-xl font-bold text-slate-900">
-                {isStudentMode ? 'Masuk Portal Siswa' : 'Masuk Dashboard & Kiosk'}
+                {isStudentMode ? 'Masuk Portal Siswa' : 'Masuk Portal Petugas & Guru'}
               </h2>
               <p className="mt-1.5 text-[13px] text-slate-500 leading-relaxed">
                 {isStudentMode
-                  ? 'Masukkan Username atau NISN dan password Anda (password default awal sama dengan NISN).'
-                  : 'Masuk sebagai Administrator, Guru Piket (pengelola Kiosk & absensi manual), atau Guru / Wali Kelas.'}
+                  ? 'Masukkan Username atau NISN dan password Anda untuk melanjutkan.'
+                  : 'Silakan masuk menggunakan akun sekolah Anda untuk melanjutkan.'}
               </p>
             </div>
 
@@ -374,7 +311,7 @@ export function LoginView({
                       value={studentPassword}
                       onChange={(e) => setStudentPassword(e.target.value)}
                       className="w-full rounded-xl border border-slate-200 bg-white pl-10 pr-10 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-                      placeholder="Masukkan password atau NISN Anda"
+                      placeholder="Masukkan password Anda"
                     />
                     <button
                       type="button"
@@ -387,57 +324,9 @@ export function LoginView({
                   </div>
                 </div>
 
-                {/* Required CAPTCHA Verification (Student) */}
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="student-captcha">
-                    Kode Keamanan (Captcha)
-                  </label>
-                  <div className="flex flex-wrap items-center gap-2.5 mb-2">
-                    <div className="flex h-[52px] w-[180px] items-center justify-center rounded-xl border border-slate-200 bg-slate-50 overflow-hidden select-none shrink-0">
-                      {captchaImage ? (
-                        <img
-                          src={captchaImage}
-                          alt="Kode keamanan captcha"
-                          className="h-full w-full object-contain"
-                          draggable={false}
-                        />
-                      ) : (
-                        <span className="text-[11px] text-slate-400">
-                          {captchaLoading ? 'Memuat...' : 'Captcha tidak tersedia'}
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      disabled={captchaLoading}
-                      onClick={() => void loadCaptcha()}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 px-3 py-2 text-xs font-semibold text-slate-700 transition-colors"
-                      title="Muat ulang kode captcha"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 text-indigo-600 ${captchaLoading ? 'animate-spin' : ''}`} />
-                      <span>Ganti Kode</span>
-                    </button>
-                  </div>
-                  <div className="relative">
-                    <ShieldCheck className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      id="student-captcha"
-                      type="text"
-                      required
-                      maxLength={6}
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={captchaAnswer}
-                      onChange={(e) => setCaptchaAnswer(e.target.value.toUpperCase())}
-                      className="w-full rounded-xl border border-slate-200 bg-white pl-10 pr-3.5 py-2.5 font-mono text-sm uppercase tracking-widest text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-                      placeholder="Ketik 5 karakter pada gambar"
-                    />
-                  </div>
-                </div>
-
                 <button
                   type="submit"
-                  disabled={loading || captchaLoading}
+                  disabled={loading}
                   className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-sky-500 via-indigo-600 to-fuchsia-600 hover:opacity-95 disabled:opacity-60 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition-opacity"
                 >
                   <span>{loading ? 'Memproses...' : 'Masuk Portal Siswa'}</span>
@@ -448,18 +337,20 @@ export function LoginView({
               <form onSubmit={handleStaffSubmit} className="space-y-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="auth-email">
-                    Email Sekolah
+                    Username / Email
                   </label>
                   <div className="relative">
-                    <Mail className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <User className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                     <input
                       id="auth-email"
-                      type="email"
+                      type="text"
                       required
+                      autoComplete="username"
+                      spellCheck={false}
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       className="w-full rounded-xl border border-slate-200 bg-white pl-10 pr-3.5 py-2.5 text-sm text-slate-900 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
-                      placeholder="Masukkan email sekolah"
+                      placeholder="Contoh: admin atau guru@sekolah.sch.id"
                     />
                   </div>
                 </div>
@@ -491,57 +382,9 @@ export function LoginView({
                   </div>
                 </div>
 
-                {/* Required CAPTCHA Verification (Staff / Admin) */}
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="staff-captcha">
-                    Kode Keamanan (Captcha)
-                  </label>
-                  <div className="flex flex-wrap items-center gap-2.5 mb-2">
-                    <div className="flex h-[52px] w-[180px] items-center justify-center rounded-xl border border-slate-200 bg-slate-50 overflow-hidden select-none shrink-0">
-                      {captchaImage ? (
-                        <img
-                          src={captchaImage}
-                          alt="Kode keamanan captcha"
-                          className="h-full w-full object-contain"
-                          draggable={false}
-                        />
-                      ) : (
-                        <span className="text-[11px] text-slate-400">
-                          {captchaLoading ? 'Memuat...' : 'Captcha tidak tersedia'}
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      disabled={captchaLoading}
-                      onClick={() => void loadCaptcha()}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 px-3 py-2 text-xs font-semibold text-slate-700 transition-colors"
-                      title="Muat ulang kode captcha"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 text-sky-600 ${captchaLoading ? 'animate-spin' : ''}`} />
-                      <span>Ganti Kode</span>
-                    </button>
-                  </div>
-                  <div className="relative">
-                    <ShieldCheck className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      id="staff-captcha"
-                      type="text"
-                      required
-                      maxLength={6}
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={captchaAnswer}
-                      onChange={(e) => setCaptchaAnswer(e.target.value.toUpperCase())}
-                      className="w-full rounded-xl border border-slate-200 bg-white pl-10 pr-3.5 py-2.5 font-mono text-sm uppercase tracking-widest text-slate-900 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
-                      placeholder="Ketik 5 karakter pada gambar"
-                    />
-                  </div>
-                </div>
-
                 <button
                   type="submit"
-                  disabled={loading || captchaLoading}
+                  disabled={loading}
                   className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0EA5E9] hover:bg-sky-600 disabled:opacity-60 px-4 py-2.5 text-sm font-semibold text-white transition-colors"
                 >
                   <span>{loading ? 'Memproses...' : 'Masuk ke Dashboard'}</span>
@@ -551,7 +394,26 @@ export function LoginView({
             )}
           </div>
         </div>
-      </div>
+      </main>
+
+      {/* Login Footer: Saved School Address & Created By Attribution */}
+      <footer className="w-full max-w-[1000px] mx-auto pt-5 pb-1 mt-5 border-t border-slate-200/80 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-600 text-center sm:text-left">
+        <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
+          <MapPin className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+          <span className="font-semibold text-slate-800">{resolvedSchoolName}</span>
+          {resolvedAddress && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>{resolvedAddress}</span>
+            </>
+          )}
+        </div>
+        <div className="shrink-0 text-slate-500 tabular-nums">
+          Created by <span className="font-semibold text-slate-800">{resolvedCreatedBy}</span>
+          <span className="mx-1.5" aria-hidden="true">·</span>
+          <span>&copy; {new Date().getFullYear()}</span>
+        </div>
+      </footer>
     </div>
   );
 }

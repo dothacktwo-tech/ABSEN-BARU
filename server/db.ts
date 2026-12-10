@@ -1,21 +1,239 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+export interface StatementRunResult {
+  changes: number | bigint;
+  lastInsertRowid: number | bigint;
 }
 
-const DB_PATH = path.join(DATA_DIR, 'siabsen.db');
-export const db = new DatabaseSync(DB_PATH);
+export interface PreparedStatementLike {
+  get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
+  run(...params: unknown[]): StatementRunResult;
+}
 
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA synchronous = NORMAL;');
-db.exec('PRAGMA foreign_keys = ON;');
-db.exec('PRAGMA temp_store = MEMORY;');
-db.exec('PRAGMA cache_size = -16000;');
+export interface DatabaseLike {
+  exec(sql: string): void;
+  prepare(sql: string): PreparedStatementLike;
+}
+
+function resolveWritableDataDir(): string {
+  const localDir = path.resolve(process.cwd(), 'data');
+  const isServerless = Boolean(
+    process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.NETLIFY
+  );
+
+  if (!isServerless) {
+    try {
+      if (!fs.existsSync(localDir)) {
+        fs.mkdirSync(localDir, { recursive: true });
+      }
+      fs.accessSync(localDir, fs.constants.W_OK);
+      return localDir;
+    } catch {
+      // Fallback to os.tmpdir() when local directory is read-only
+    }
+  }
+
+  const tmpDir = path.join(os.tmpdir(), 'siabsen-data');
+  try {
+    if (!fs.existsSync(tmpDir)) {
+      fs.mkdirSync(tmpDir, { recursive: true });
+    }
+  } catch {
+    // ignore mkdir error if already exists
+  }
+  return tmpDir;
+}
+
+export const DATA_DIR = resolveWritableDataDir();
+const DB_PATH = path.join(DATA_DIR, 'siabsen.db');
+
+const nodeRequire = createRequire(import.meta.url);
+
+function normalizeSqlParams(params: unknown[]): Array<string | number | null | Uint8Array> {
+  if (params.length === 1 && Array.isArray(params[0])) {
+    params = params[0] as unknown[];
+  }
+  return params.map((p) => {
+    if (p === undefined || p === null) return null;
+    if (typeof p === 'boolean') return p ? 1 : 0;
+    if (typeof p === 'bigint') return Number(p);
+    if (typeof p === 'number' || typeof p === 'string' || p instanceof Uint8Array) return p;
+    return String(p);
+  });
+}
+
+function tryOpenNativeNodeSqlite(): DatabaseLike | null {
+  try {
+    const sqliteMod = nodeRequire('node:sqlite') as {
+      DatabaseSync: new (filename: string) => DatabaseLike;
+    };
+    let nativeDb: DatabaseLike;
+    try {
+      nativeDb = new sqliteMod.DatabaseSync(DB_PATH);
+    } catch {
+      nativeDb = new sqliteMod.DatabaseSync(':memory:');
+    }
+    try {
+      nativeDb.exec('PRAGMA journal_mode = WAL;');
+    } catch {
+      try {
+        nativeDb.exec('PRAGMA journal_mode = MEMORY;');
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      nativeDb.exec('PRAGMA synchronous = NORMAL;');
+      nativeDb.exec('PRAGMA foreign_keys = ON;');
+      nativeDb.exec('PRAGMA temp_store = MEMORY;');
+      nativeDb.exec('PRAGMA cache_size = -16000;');
+    } catch {
+      // ignore pragma warnings
+    }
+    return nativeDb;
+  } catch {
+    return null;
+  }
+}
+
+let activeDbEngine: DatabaseLike | null = tryOpenNativeNodeSqlite();
+let sqlJsInitPromise: Promise<void> | null = null;
+
+export async function ensureDatabaseEngineReady(): Promise<void> {
+  if (activeDbEngine) {
+    return;
+  }
+  if (!sqlJsInitPromise) {
+    sqlJsInitPromise = (async () => {
+      const initSqlJsMod = nodeRequire('sql.js') as {
+        default?: (config?: { wasmBinary?: Uint8Array }) => Promise<{
+          Database: new (data?: Uint8Array) => {
+            run(sql: string, params?: unknown[]): void;
+            exec(sql: string): Array<{ columns: string[]; values: unknown[][] }>;
+            prepare(sql: string): {
+              bind(params?: unknown[]): boolean;
+              step(): boolean;
+              getAsObject(): Record<string, unknown>;
+              free(): boolean;
+            };
+            getRowsModified(): number;
+          };
+        }>;
+      };
+      const initFn =
+        typeof initSqlJsMod.default === 'function'
+          ? initSqlJsMod.default
+          : (initSqlJsMod as unknown as (config?: { wasmBinary?: Uint8Array }) => ReturnType<
+              NonNullable<typeof initSqlJsMod.default>
+            >);
+
+      let wasmBinary: Uint8Array | undefined;
+      try {
+        const wasmPath = nodeRequire.resolve('sql.js/dist/sql-wasm.wasm');
+        wasmBinary = new Uint8Array(fs.readFileSync(wasmPath));
+      } catch {
+        // fallback to default locateFile
+      }
+
+      const SQL = await initFn(wasmBinary ? { wasmBinary } : undefined);
+      let existingBytes: Uint8Array | undefined;
+      try {
+        if (fs.existsSync(DB_PATH)) {
+          existingBytes = new Uint8Array(fs.readFileSync(DB_PATH));
+        }
+      } catch {
+        existingBytes = undefined;
+      }
+
+      const sqlDb = new SQL.Database(existingBytes);
+      try {
+        sqlDb.run('PRAGMA foreign_keys = ON;');
+      } catch {
+        // ignore
+      }
+
+      activeDbEngine = {
+        exec(sql: string): void {
+          sqlDb.run(sql);
+        },
+        prepare(sql: string): PreparedStatementLike {
+          return {
+            get(...params: unknown[]): unknown {
+              const stmt = sqlDb.prepare(sql);
+              try {
+                const bound = normalizeSqlParams(params);
+                if (bound.length > 0) {
+                  stmt.bind(bound);
+                }
+                if (stmt.step()) {
+                  return stmt.getAsObject();
+                }
+                return undefined;
+              } finally {
+                stmt.free();
+              }
+            },
+            all(...params: unknown[]): unknown[] {
+              const stmt = sqlDb.prepare(sql);
+              const results: unknown[] = [];
+              try {
+                const bound = normalizeSqlParams(params);
+                if (bound.length > 0) {
+                  stmt.bind(bound);
+                }
+                while (stmt.step()) {
+                  results.push(stmt.getAsObject());
+                }
+                return results;
+              } finally {
+                stmt.free();
+              }
+            },
+            run(...params: unknown[]): StatementRunResult {
+              const bound = normalizeSqlParams(params);
+              sqlDb.run(sql, bound);
+              const changes = sqlDb.getRowsModified();
+              let lastInsertRowid = 0;
+              try {
+                const res = sqlDb.exec('SELECT last_insert_rowid() AS id');
+                if (res.length > 0 && res[0].values.length > 0) {
+                  lastInsertRowid = Number(res[0].values[0][0]) || 0;
+                }
+              } catch {
+                lastInsertRowid = 0;
+              }
+              return { changes, lastInsertRowid };
+            },
+          };
+        },
+      };
+    })();
+  }
+  await sqlJsInitPromise;
+}
+
+export const db: DatabaseLike = {
+  exec(sql: string): void {
+    if (!activeDbEngine) {
+      throw new Error('Database engine belum siap.');
+    }
+    activeDbEngine.exec(sql);
+  },
+  prepare(sql: string): PreparedStatementLike {
+    if (!activeDbEngine) {
+      throw new Error('Database engine belum siap.');
+    }
+    return activeDbEngine.prepare(sql);
+  },
+};
 
 export type StaffRole = 'admin' | 'teacher' | 'piket';
 
@@ -36,10 +254,11 @@ export const DEFAULT_MENU_CONFIG: MenuItemConfig[] = [
   { id: 'users', label: 'Data User', icon: 'UserCog', visible: true, order: 5, roles: ['admin'] },
   { id: 'announcements', label: 'Pengumuman', icon: 'Megaphone', visible: true, order: 6, roles: ['admin'] },
   { id: 'reports', label: 'Rekap Absensi', icon: 'ClipboardList', visible: true, order: 7, roles: ['admin', 'piket', 'teacher'] },
-  { id: 'analytics', label: 'Analitik & Grafik', icon: 'BarChart3', visible: true, order: 8, roles: ['admin', 'piket', 'teacher'] },
-  { id: 'settings', label: 'Pengaturan Absensi', icon: 'Clock', visible: true, order: 9, roles: ['admin'] },
-  { id: 'supabase', label: 'Pengaturan Supabase', icon: 'Database', visible: true, order: 10, roles: ['admin'] },
-  { id: 'menu-manager', label: 'Kelola Menu', icon: 'SlidersHorizontal', visible: true, order: 11, roles: ['admin'] },
+  { id: 'student-reports', label: 'Laporan Data Siswa', icon: 'FileText', visible: true, order: 8, roles: ['admin'] },
+  { id: 'analytics', label: 'Analitik & Grafik', icon: 'BarChart3', visible: true, order: 9, roles: ['admin', 'piket', 'teacher'] },
+  { id: 'settings', label: 'Pengaturan Absensi', icon: 'Clock', visible: true, order: 10, roles: ['admin'] },
+  { id: 'supabase', label: 'Pengaturan Supabase', icon: 'Database', visible: true, order: 11, roles: ['admin'] },
+  { id: 'menu-manager', label: 'Kelola Menu', icon: 'SlidersHorizontal', visible: true, order: 12, roles: ['admin'] },
 ];
 
 export function getJakartaDateTime(dateInput: Date = new Date()): { date: string; time: string; hhmm: string } {
@@ -116,6 +335,7 @@ export function runMigrationsAndSeed(): void {
       pending_password_hash TEXT NULL,
       pending_password_requested_at TEXT NULL,
       password_verified_at TEXT NULL,
+      first_login_at TEXT NULL,
       is_active INTEGER NOT NULL DEFAULT 1,
       missed_card_count INTEGER NOT NULL DEFAULT 0,
       deactivated_reason TEXT NOT NULL DEFAULT ''
@@ -130,6 +350,7 @@ export function runMigrationsAndSeed(): void {
       status TEXT NOT NULL CHECK(status IN ('hadir', 'terlambat', 'izin', 'sakit', 'alpa')),
       card_issue_reason TEXT NOT NULL DEFAULT '',
       notes TEXT NOT NULL DEFAULT '',
+      is_locked INTEGER NOT NULL DEFAULT 1,
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(student_id, date)
     );
@@ -137,9 +358,13 @@ export function runMigrationsAndSeed(): void {
     CREATE TABLE IF NOT EXISTS settings (
       id INTEGER PRIMARY KEY CHECK(id = 1),
       school_name TEXT NOT NULL,
+      school_address TEXT NOT NULL DEFAULT 'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258',
+      created_by TEXT NOT NULL DEFAULT 'Tim IT Sekolah',
       check_in_limit TEXT NOT NULL,
       check_out_start TEXT NOT NULL,
       device_token TEXT NOT NULL,
+      student_login_token TEXT NOT NULL DEFAULT '',
+      student_login_token_date TEXT NOT NULL DEFAULT '',
       menu_config TEXT NOT NULL,
       school_days TEXT NOT NULL DEFAULT '[1,2,3,4,5]'
     );
@@ -182,8 +407,40 @@ export function runMigrationsAndSeed(): void {
 
   // Safe migration for existing DBs that might lack newer columns
   const settingsCols = db.prepare('PRAGMA table_info(settings)').all() as Array<{ name: string }>;
+  if (!settingsCols.some((c) => c.name === 'school_address')) {
+    db.exec(
+      "ALTER TABLE settings ADD COLUMN school_address TEXT NOT NULL DEFAULT 'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258'"
+    );
+  }
+  if (!settingsCols.some((c) => c.name === 'created_by')) {
+    db.exec("ALTER TABLE settings ADD COLUMN created_by TEXT NOT NULL DEFAULT 'Tim IT Sekolah'");
+  }
   if (!settingsCols.some((c) => c.name === 'school_days')) {
     db.exec("ALTER TABLE settings ADD COLUMN school_days TEXT NOT NULL DEFAULT '[1,2,3,4,5]'");
+  }
+  if (!settingsCols.some((c) => c.name === 'student_login_token')) {
+    db.exec("ALTER TABLE settings ADD COLUMN student_login_token TEXT NOT NULL DEFAULT ''");
+  }
+  if (!settingsCols.some((c) => c.name === 'student_login_token_date')) {
+    db.exec("ALTER TABLE settings ADD COLUMN student_login_token_date TEXT NOT NULL DEFAULT ''");
+  }
+  if (!settingsCols.some((c) => c.name === 'synced_to_supabase')) {
+    db.exec('ALTER TABLE settings ADD COLUMN synced_to_supabase INTEGER NOT NULL DEFAULT 1');
+  }
+
+  const classCols = db.prepare('PRAGMA table_info(classes)').all() as Array<{ name: string }>;
+  if (!classCols.some((c) => c.name === 'synced_to_supabase')) {
+    db.exec('ALTER TABLE classes ADD COLUMN synced_to_supabase INTEGER NOT NULL DEFAULT 0');
+  }
+
+  const holidayCols = db.prepare('PRAGMA table_info(holidays)').all() as Array<{ name: string }>;
+  if (!holidayCols.some((c) => c.name === 'synced_to_supabase')) {
+    db.exec('ALTER TABLE holidays ADD COLUMN synced_to_supabase INTEGER NOT NULL DEFAULT 0');
+  }
+
+  const annCols = db.prepare('PRAGMA table_info(announcements)').all() as Array<{ name: string }>;
+  if (!annCols.some((c) => c.name === 'synced_to_supabase')) {
+    db.exec('ALTER TABLE announcements ADD COLUMN synced_to_supabase INTEGER NOT NULL DEFAULT 0');
   }
 
   const studentCols = db.prepare('PRAGMA table_info(students)').all() as Array<{ name: string }>;
@@ -194,8 +451,6 @@ export function runMigrationsAndSeed(): void {
   db.exec("UPDATE students SET username = nisn WHERE username IS NULL OR TRIM(username) = ''");
   if (!studentCols.some((c) => c.name === 'gender')) {
     db.exec("ALTER TABLE students ADD COLUMN gender TEXT NOT NULL DEFAULT 'L'");
-    // Backfill known seeded female students
-    db.prepare("UPDATE students SET gender = 'P' WHERE nisn IN ('0081234502', '0081234504')").run();
   }
   if (!studentCols.some((c) => c.name === 'password_hash')) {
     db.exec('ALTER TABLE students ADD COLUMN password_hash TEXT NULL');
@@ -209,6 +464,9 @@ export function runMigrationsAndSeed(): void {
   if (!studentCols.some((c) => c.name === 'password_verified_at')) {
     db.exec('ALTER TABLE students ADD COLUMN password_verified_at TEXT NULL');
   }
+  if (!studentCols.some((c) => c.name === 'first_login_at')) {
+    db.exec('ALTER TABLE students ADD COLUMN first_login_at TEXT NULL');
+  }
   if (!studentCols.some((c) => c.name === 'is_active')) {
     db.exec('ALTER TABLE students ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
   }
@@ -218,11 +476,21 @@ export function runMigrationsAndSeed(): void {
   if (!studentCols.some((c) => c.name === 'deactivated_reason')) {
     db.exec("ALTER TABLE students ADD COLUMN deactivated_reason TEXT NOT NULL DEFAULT ''");
   }
+  if (!studentCols.some((c) => c.name === 'synced_to_supabase')) {
+    db.exec('ALTER TABLE students ADD COLUMN synced_to_supabase INTEGER NOT NULL DEFAULT 0');
+  }
 
   const attendanceCols = db.prepare('PRAGMA table_info(attendance_logs)').all() as Array<{ name: string }>;
   if (!attendanceCols.some((c) => c.name === 'card_issue_reason')) {
     db.exec("ALTER TABLE attendance_logs ADD COLUMN card_issue_reason TEXT NOT NULL DEFAULT ''");
   }
+  if (!attendanceCols.some((c) => c.name === 'is_locked')) {
+    db.exec('ALTER TABLE attendance_logs ADD COLUMN is_locked INTEGER NOT NULL DEFAULT 1');
+  }
+  if (!attendanceCols.some((c) => c.name === 'synced_to_supabase')) {
+    db.exec('ALTER TABLE attendance_logs ADD COLUMN synced_to_supabase INTEGER NOT NULL DEFAULT 0');
+  }
+  db.exec("UPDATE attendance_logs SET notes = 'Absensi RFID' WHERE notes = 'Tap RFID Reader'");
 
   // Strategic indexes to prevent full table scans & keep DB I/O minimal
   db.exec(`
@@ -283,10 +551,13 @@ export function runMigrationsAndSeed(): void {
     }
   }
 
-  // Safe migration: ensure users table has phone column for WhatsApp Wali Kelas
+  // Safe migration: ensure users table has phone & synced_to_supabase columns
   const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
   if (!userCols.some((c) => c.name === 'phone')) {
     db.exec("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''");
+  }
+  if (!userCols.some((c) => c.name === 'synced_to_supabase')) {
+    db.exec('ALTER TABLE users ADD COLUMN synced_to_supabase INTEGER NOT NULL DEFAULT 0');
   }
 
   // Seed settings row
@@ -296,9 +567,11 @@ export function runMigrationsAndSeed(): void {
   if (!existingSettings) {
     const generatedDeviceToken = crypto.randomBytes(16).toString('hex');
     db.prepare(
-      'INSERT INTO settings (id, school_name, check_in_limit, check_out_start, device_token, menu_config, school_days) VALUES (1, ?, ?, ?, ?, ?, ?)'
+      'INSERT INTO settings (id, school_name, school_address, created_by, check_in_limit, check_out_start, device_token, menu_config, school_days, synced_to_supabase) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, 1)'
     ).run(
       'SMAN 1 Lumbung',
+      'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258',
+      'Tim IT Sekolah',
       '07:15',
       '14:00',
       generatedDeviceToken,
@@ -356,6 +629,23 @@ export function runMigrationsAndSeed(): void {
         mutated = true;
       }
 
+      const hasStudentReportsMenu = nextItems.some((item) => item.id === 'student-reports');
+      if (!hasStudentReportsMenu) {
+        const sorted = [...nextItems].sort((a, b) => a.order - b.order);
+        const reportsIdx = sorted.findIndex((item) => item.id === 'reports');
+        const insertAt = reportsIdx >= 0 ? reportsIdx + 1 : sorted.length;
+        sorted.splice(insertAt, 0, {
+          id: 'student-reports',
+          label: 'Laporan Data Siswa',
+          icon: 'FileText',
+          visible: true,
+          order: insertAt + 1,
+          roles: ['admin'],
+        });
+        nextItems = sorted.map((item, idx) => ({ ...item, order: idx + 1 }));
+        mutated = true;
+      }
+
       if (mutated) {
         db.prepare('UPDATE settings SET menu_config = ? WHERE id = 1').run(JSON.stringify(nextItems));
       }
@@ -364,354 +654,6 @@ export function runMigrationsAndSeed(): void {
     }
   }
 
-  const isFreshDatabase = !existingSettings;
-
-  // Seed default school announcements only on first-run empty database
-  if (isFreshDatabase) {
-    const announcementCount = (
-      db.prepare('SELECT COUNT(*) as count FROM announcements').get() as { count: number }
-    ).count;
-    if (announcementCount === 0) {
-    const nowInfo = getJakartaDateTime();
-    const nowStamp = `${nowInfo.date} ${nowInfo.time}`;
-    const insertAnnouncement = db.prepare(
-      'INSERT INTO announcements (title, content, category, is_active, created_by_name, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)'
-    );
-    insertAnnouncement.run(
-      'Pengumpulan Laporan Proyek P5 & Konsultasi Wali Kelas',
-      'Batas akhir pengumpulan laporan proyek P5 dilaksanakan Jumat pukul 14:00 WIB melalui wali kelas masing-masing. Pastikan kehadiran minimal 90% terpenuhi menjelang penilaian akhir semester.',
-      'akademik',
-      'Administrator SMAN 1 Lumbung',
-      nowStamp,
-      nowStamp
-    );
-    insertAnnouncement.run(
-      'Upacara Bendera & Pemeriksaan Kerapihan Seragam Hari Senin',
-      'Seluruh siswa SMAN 1 Lumbung wajib hadir sebelum pukul 07:00 WIB dengan seragam putih abu-abu lengkap, atribut dasi, topi, serta membawa kartu RFID aktif untuk absensi di gerbang utama.',
-      'penting',
-      'Administrator SMAN 1 Lumbung',
-      nowStamp,
-      nowStamp
-    );
-  }
-
-  // Seed default Dapodik / National holidays if empty
-  const holidayCount = (db.prepare('SELECT COUNT(*) as count FROM holidays').get() as { count: number }).count;
-  if (holidayCount === 0) {
-    const insertHoliday = db.prepare('INSERT OR IGNORE INTO holidays (date, name, category) VALUES (?, ?, ?)');
-    insertHoliday.run('2026-12-25', 'Hari Raya Natal', 'nasional');
-    insertHoliday.run('2026-12-26', 'Cuti Bersama & Libur Akhir Semester Dapodik', 'dapodik');
-  }
-
-  // Seed classes & 12 realistic students (mix of L & P) so Top 10 ranking + student portal work richly
-  const classCount = (db.prepare('SELECT COUNT(*) as count FROM classes').get() as { count: number }).count;
-  const studentCount = (db.prepare('SELECT COUNT(*) as count FROM students').get() as { count: number }).count;
-
-  if (classCount === 0) {
-    const insertClass = db.prepare('INSERT INTO classes (class_name, homeroom_teacher_id) VALUES (?, ?)');
-    insertClass.run('X IPA 1', null);
-    insertClass.run('X IPS 1', null);
-    insertClass.run('XI IPA 1', null);
-  }
-
-  // Ensure default homeroom teachers exist with WhatsApp numbers and are linked to unassigned seed classes
-  const seedHomerooms = [
-    {
-      className: 'X IPA 1',
-      name: 'Budi Santoso, S.Pd (Wali Kelas)',
-      email: 'demo.guru@sman1lumbung.sch.id',
-      phone: '081223344551',
-    },
-    {
-      className: 'X IPS 1',
-      name: 'Dewi Lestari, S.Pd',
-      email: 'dewi.wali@sman1lumbung.sch.id',
-      phone: '081223344552',
-    },
-    {
-      className: 'XI IPA 1',
-      name: 'Agus Hermawan, M.Pd',
-      email: 'agus.wali@sman1lumbung.sch.id',
-      phone: '081223344553',
-    },
-  ];
-
-  for (const hr of seedHomerooms) {
-    let teacher = db
-      .prepare('SELECT id, phone FROM users WHERE LOWER(email) = ?')
-      .get(hr.email) as { id: number; phone: string } | undefined;
-
-    if (!teacher) {
-      const randomSecret = crypto.randomBytes(24).toString('hex');
-      const inserted = db
-        .prepare('INSERT INTO users (name, email, password_hash, role, phone) VALUES (?, ?, ?, ?, ?)')
-        .run(hr.name, hr.email, hashPassword(randomSecret), 'teacher', hr.phone);
-      teacher = { id: Number(inserted.lastInsertRowid), phone: hr.phone };
-    } else if (!teacher.phone) {
-      db.prepare('UPDATE users SET phone = ? WHERE id = ?').run(hr.phone, teacher.id);
-    }
-
-    db.prepare(
-      'UPDATE classes SET homeroom_teacher_id = ? WHERE class_name = ? AND homeroom_teacher_id IS NULL'
-    ).run(teacher.id, hr.className);
-  }
-
-  const ensureClassId = (className: string): number => {
-    const found = db.prepare('SELECT id FROM classes WHERE class_name = ?').get(className) as
-      | { id: number }
-      | undefined;
-    if (found) return found.id;
-    const inserted = db.prepare('INSERT INTO classes (class_name, homeroom_teacher_id) VALUES (?, NULL)').run(className);
-    return Number(inserted.lastInsertRowid);
-  };
-
-  if (studentCount === 0) {
-    const class1Id = ensureClassId('X IPA 1');
-    const class2Id = ensureClassId('X IPS 1');
-    const class3Id = ensureClassId('XI IPA 1');
-
-    const studentsSeed: Array<{
-      nisn: string;
-      fullName: string;
-      gender: 'L' | 'P';
-      classId: number;
-      rfidUid: string;
-      phone: string;
-      baseCheckIn: string;
-      lateOffsets: number[];
-      absentOffsets: Array<{ offset: number; status: 'izin' | 'sakit' | 'alpa'; note: string }>;
-      checkedInToday: boolean;
-      todayTime?: string;
-      todayStatus?: 'hadir' | 'terlambat';
-    }> = [
-      {
-        nisn: '0081234501',
-        fullName: 'Ahmad Fauzan Ramadhan',
-        gender: 'L',
-        classId: class1Id,
-        rfidUid: 'A1B2C3D4',
-        phone: '081234567801',
-        baseCheckIn: '06:52:10',
-        lateOffsets: [],
-        absentOffsets: [],
-        checkedInToday: true,
-        todayTime: '06:58:12',
-        todayStatus: 'hadir',
-      },
-      {
-        nisn: '0081234502',
-        fullName: 'Siti Nurhaliza Putri',
-        gender: 'P',
-        classId: class1Id,
-        rfidUid: 'B2C3D4E5',
-        phone: '081234567802',
-        baseCheckIn: '06:56:30',
-        lateOffsets: [],
-        absentOffsets: [],
-        checkedInToday: true,
-        todayTime: '07:02:44',
-        todayStatus: 'hadir',
-      },
-      {
-        nisn: '0081234503',
-        fullName: 'Dimas Pratama Wijaya',
-        gender: 'L',
-        classId: class1Id,
-        rfidUid: 'C3D4E5F6',
-        phone: '081234567803',
-        baseCheckIn: '07:19:45',
-        lateOffsets: [1, 3, 4],
-        absentOffsets: [{ offset: 2, status: 'izin', note: 'Lomba OSN Kabupaten' }],
-        checkedInToday: false,
-      },
-      {
-        nisn: '0081234504',
-        fullName: 'Nadia Kusuma Wardani',
-        gender: 'P',
-        classId: class2Id,
-        rfidUid: 'D4E5F6A1',
-        phone: '081234567804',
-        baseCheckIn: '07:02:11',
-        lateOffsets: [0],
-        absentOffsets: [],
-        checkedInToday: true,
-        todayTime: '07:24:18',
-        todayStatus: 'terlambat',
-      },
-      {
-        nisn: '0081234505',
-        fullName: 'Rizky Aditya Maulana',
-        gender: 'L',
-        classId: class2Id,
-        rfidUid: 'E5F6A1B2',
-        phone: '081234567805',
-        baseCheckIn: '07:10:02',
-        lateOffsets: [],
-        absentOffsets: [{ offset: 1, status: 'sakit', note: 'Surat keterangan dokter' }],
-        checkedInToday: false,
-      },
-      {
-        nisn: '0081234506',
-        fullName: 'Aisyah Rahmawati Azzahra',
-        gender: 'P',
-        classId: class3Id,
-        rfidUid: 'F6A1B2C3',
-        phone: '081234567806',
-        baseCheckIn: '06:48:25',
-        lateOffsets: [],
-        absentOffsets: [],
-        checkedInToday: true,
-        todayTime: '06:49:15',
-        todayStatus: 'hadir',
-      },
-      {
-        nisn: '0081234507',
-        fullName: 'Muhammad Rafli Saputra',
-        gender: 'L',
-        classId: class3Id,
-        rfidUid: 'A2B3C4D5',
-        phone: '081234567807',
-        baseCheckIn: '06:59:18',
-        lateOffsets: [],
-        absentOffsets: [],
-        checkedInToday: true,
-        todayTime: '06:59:05',
-        todayStatus: 'hadir',
-      },
-      {
-        nisn: '0081234508',
-        fullName: 'Zahra Amelia Kartika',
-        gender: 'P',
-        classId: class1Id,
-        rfidUid: 'B3C4D5E6',
-        phone: '081234567808',
-        baseCheckIn: '07:01:40',
-        lateOffsets: [],
-        absentOffsets: [],
-        checkedInToday: true,
-        todayTime: '07:03:20',
-        todayStatus: 'hadir',
-      },
-      {
-        nisn: '0081234509',
-        fullName: 'Fajar Nugroho Hidayat',
-        gender: 'L',
-        classId: class3Id,
-        rfidUid: 'C4D5E6F7',
-        phone: '081234567809',
-        baseCheckIn: '07:05:12',
-        lateOffsets: [4],
-        absentOffsets: [],
-        checkedInToday: true,
-        todayTime: '07:05:50',
-        todayStatus: 'hadir',
-      },
-      {
-        nisn: '0081234510',
-        fullName: 'Salma Khairunnisa',
-        gender: 'P',
-        classId: class2Id,
-        rfidUid: 'D5E6F7A8',
-        phone: '081234567810',
-        baseCheckIn: '07:07:33',
-        lateOffsets: [3],
-        absentOffsets: [],
-        checkedInToday: true,
-        todayTime: '07:08:10',
-        todayStatus: 'hadir',
-      },
-      {
-        nisn: '0081234511',
-        fullName: 'Bagas Prakoso Santoso',
-        gender: 'L',
-        classId: class2Id,
-        rfidUid: 'E6F7A8B9',
-        phone: '081234567811',
-        baseCheckIn: '07:11:20',
-        lateOffsets: [2, 5],
-        absentOffsets: [{ offset: 3, status: 'izin', note: 'Keperluan keluarga' }],
-        checkedInToday: true,
-        todayTime: '07:12:40',
-        todayStatus: 'hadir',
-      },
-      {
-        nisn: '0081234512',
-        fullName: 'Dewi Anggraini Lestari',
-        gender: 'P',
-        classId: class3Id,
-        rfidUid: 'F7A8B9C0',
-        phone: '081234567812',
-        baseCheckIn: '07:06:05',
-        lateOffsets: [1],
-        absentOffsets: [],
-        checkedInToday: true,
-        todayTime: '07:06:30',
-        todayStatus: 'hadir',
-      },
-    ];
-
-    const insertStudent = db.prepare(
-      'INSERT OR IGNORE INTO students (nisn, full_name, gender, class_id, rfid_uid, parent_phone) VALUES (?, ?, ?, ?, ?, ?)'
-    );
-    const findStudentId = db.prepare('SELECT id FROM students WHERE nisn = ?');
-    const insertLog = db.prepare(
-      'INSERT OR IGNORE INTO attendance_logs (student_id, date, check_in_time, check_out_time, status, notes) VALUES (?, ?, ?, ?, ?, ?)'
-    );
-    const insertTapEvent = db.prepare(
-      'INSERT INTO tap_events (rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time, tap_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    );
-    const existingTapCount = (
-      db.prepare('SELECT COUNT(*) as count FROM tap_events').get() as { count: number }
-    ).count;
-
-    const todayInfo = getJakartaDateTime();
-    const classNameById = new Map<number, string>([
-      [class1Id, 'X IPA 1'],
-      [class2Id, 'X IPS 1'],
-      [class3Id, 'XI IPA 1'],
-    ]);
-
-    for (const s of studentsSeed) {
-      insertStudent.run(s.nisn, s.fullName, s.gender, s.classId, s.rfidUid, s.phone);
-      const stuRow = findStudentId.get(s.nisn) as { id: number } | undefined;
-      if (!stuRow) continue;
-
-      if (s.checkedInToday && s.todayTime && s.todayStatus) {
-        insertLog.run(stuRow.id, todayInfo.date, s.todayTime, null, s.todayStatus, 'Tap RFID Gerbang Utama');
-        if (existingTapCount === 0) {
-          insertTapEvent.run(
-            s.rfidUid,
-            stuRow.id,
-            s.fullName,
-            classNameById.get(s.classId) || '-',
-            'check_in',
-            'success',
-            s.todayStatus,
-            s.todayStatus === 'terlambat' ? 'Absen masuk terlambat' : 'Absen masuk berhasil',
-            s.todayTime,
-            todayInfo.date
-          );
-        }
-      }
-
-      // Seed past 10 calendar days (skipping non-school days via getDayStatus)
-      for (let offset = 1; offset <= 10; offset++) {
-        const past = new Date(Date.now() - offset * 86400000);
-        const pastStr = getJakartaDateTime(past).date;
-        if (getDayStatus(pastStr).isHoliday) continue;
-
-        const absentSpec = s.absentOffsets.find((a) => a.offset === offset);
-        if (absentSpec) {
-          insertLog.run(stuRow.id, pastStr, null, null, absentSpec.status, absentSpec.note);
-        } else if (s.lateOffsets.includes(offset)) {
-          insertLog.run(stuRow.id, pastStr, '07:22:15', '14:17:10', 'terlambat', 'Tap RFID Gerbang Utama');
-        } else {
-          insertLog.run(stuRow.id, pastStr, s.baseCheckIn, '14:15:22', 'hadir', 'Tap RFID Gerbang Utama');
-        }
-      }
-    }
-    }
-  }
 }
 
 const DAY_NAMES_ID = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
@@ -827,4 +769,236 @@ export function countEffectiveSchoolDays(
 
   return { effectiveDays, holidayDays, totalCalendarDays, effectiveDates };
 }
+
+export const STUDENT_PASSWORD_DEADLINE_MS = 48 * 60 * 60 * 1000; // 2 x 24 jam
+
+let lastPasswordSweepAt = 0;
+
+export function findAndDeactivateExpiredPasswordStudents(options?: {
+  studentId?: number;
+  force?: boolean;
+}): number[] {
+  const nowMs = Date.now();
+  const singleId = options?.studentId;
+  const force = Boolean(options?.force || singleId);
+
+  if (!force && nowMs - lastPasswordSweepAt < 15_000) {
+    return [];
+  }
+  if (!singleId) {
+    lastPasswordSweepAt = nowMs;
+  }
+
+  const rows = singleId
+    ? (db
+        .prepare(
+          `SELECT id, first_login_at
+           FROM students
+           WHERE id = ?
+             AND is_active = 1
+             AND password_hash IS NULL
+             AND pending_password_hash IS NULL
+             AND first_login_at IS NOT NULL`
+        )
+        .all(singleId) as Array<{ id: number; first_login_at: string }>)
+    : (db
+        .prepare(
+          `SELECT id, first_login_at
+           FROM students
+           WHERE is_active = 1
+             AND password_hash IS NULL
+             AND pending_password_hash IS NULL
+             AND first_login_at IS NOT NULL`
+        )
+        .all() as Array<{ id: number; first_login_at: string }>);
+
+  const expiredIds: number[] = [];
+  for (const row of rows) {
+    const startMs = Date.parse(row.first_login_at);
+    if (Number.isFinite(startMs) && nowMs >= startMs + STUDENT_PASSWORD_DEADLINE_MS) {
+      expiredIds.push(row.id);
+    }
+  }
+
+  if (expiredIds.length === 0) {
+    return [];
+  }
+
+  const deactivateStmt = db.prepare(
+    `UPDATE students
+     SET is_active = 0,
+         deactivated_reason = 'auto_password_expired',
+         synced_to_supabase = 0
+     WHERE id = ?
+       AND is_active = 1
+       AND password_hash IS NULL
+       AND pending_password_hash IS NULL`
+  );
+
+  const deactivatedIds: number[] = [];
+  db.exec('BEGIN TRANSACTION');
+  try {
+    for (const id of expiredIds) {
+      const info = deactivateStmt.run(id);
+      if (Number(info.changes) > 0) {
+        deactivatedIds.push(id);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return deactivatedIds;
+}
+
+export interface LateDetailResult {
+  lateMinutes: number;
+  lateDetail: string;
+}
+
+export function formatLateDurationID(totalMinutes: number): string {
+  const mins = Math.max(1, Math.round(totalMinutes));
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours > 0 && remMins > 0) {
+    return `${hours} jam ${remMins} menit`;
+  }
+  if (hours > 0) {
+    return `${hours} jam`;
+  }
+  return `${remMins} menit`;
+}
+
+export function computeLateDetail(
+  checkInTime: string | null | undefined,
+  checkInLimit: string | null | undefined
+): LateDetailResult | null {
+  if (!checkInTime || !checkInLimit) return null;
+  const inMatch = checkInTime.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  const limMatch = checkInLimit.trim().match(/^(\d{1,2}):(\d{2})/);
+  if (!inMatch || !limMatch) return null;
+
+  const inHour = Number(inMatch[1]);
+  const inMin = Number(inMatch[2]);
+  const limHour = Number(limMatch[1]);
+  const limMin = Number(limMatch[2]);
+  if (
+    !Number.isFinite(inHour) ||
+    !Number.isFinite(inMin) ||
+    !Number.isFinite(limHour) ||
+    !Number.isFinite(limMin)
+  ) {
+    return null;
+  }
+
+  const inTotalMin = inHour * 60 + inMin;
+  const limTotalMin = limHour * 60 + limMin;
+  if (inTotalMin <= limTotalMin) return null;
+
+  const diffMinutes = inTotalMin - limTotalMin;
+  return {
+    lateMinutes: diffMinutes,
+    lateDetail: formatLateDurationID(diffMinutes),
+  };
+}
+
+export function stripAutoLateNotes(rawNotes: string): string {
+  return rawNotes
+    .replace(/\s*[·-]\s*Terlambat\s+\d+\s+(?:jam(?:\s+\d+\s+menit)?|menit)/gi, '')
+    .replace(/^Terlambat\s+\d+\s+(?:jam(?:\s+\d+\s+menit)?|menit)\s*(?:[·-]\s*)?/i, '')
+    .trim();
+}
+
+export function buildAttendanceNotesWithLate(
+  baseNotes: string,
+  status: string,
+  lateDetail: string | null
+): string {
+  const cleaned = stripAutoLateNotes(baseNotes);
+  if (status !== 'terlambat' || !lateDetail) {
+    return cleaned;
+  }
+  const lateTag = `Terlambat ${lateDetail}`;
+  if (!cleaned) return lateTag;
+  return `${cleaned} · ${lateTag}`;
+}
+
+export function getCheckInLimitSetting(): string {
+  const row = db.prepare('SELECT check_in_limit FROM settings WHERE id = 1').get() as
+    | { check_in_limit?: string }
+    | undefined;
+  return row?.check_in_limit || '07:15';
+}
+
+export function withLateInfo<T extends object>(
+  row: T,
+  checkInLimit: string
+): T & { late_minutes: number | null; late_detail: string | null } {
+  const record = row as { status?: unknown; check_in_time?: unknown };
+  if (record.status !== 'terlambat') {
+    return { ...row, late_minutes: null, late_detail: null };
+  }
+  const checkInStr = typeof record.check_in_time === 'string' ? record.check_in_time : null;
+  const late = computeLateDetail(checkInStr, checkInLimit);
+  return {
+    ...row,
+    late_minutes: late?.lateMinutes ?? null,
+    late_detail: late?.lateDetail ?? null,
+  };
+}
+
+const STUDENT_TOKEN_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+export function generateStudentLoginTokenCode(length = 6): string {
+  let code = '';
+  for (let i = 0; i < length; i++) {
+    code += STUDENT_TOKEN_ALPHABET[crypto.randomInt(0, STUDENT_TOKEN_ALPHABET.length)];
+  }
+  return code;
+}
+
+export interface ActiveStudentLoginToken {
+  token: string;
+  date: string;
+  rotated: boolean;
+}
+
+export function getActiveStudentLoginToken(options?: {
+  forceRotate?: boolean;
+}): ActiveStudentLoginToken {
+  const { date: todayDate } = getJakartaDateTime();
+  const row = db
+    .prepare(
+      "SELECT COALESCE(student_login_token, '') AS student_login_token, COALESCE(student_login_token_date, '') AS student_login_token_date FROM settings WHERE id = 1"
+    )
+    .get() as { student_login_token: string; student_login_token_date: string } | undefined;
+
+  const existingToken = row?.student_login_token?.trim().toUpperCase() || '';
+  const existingDate = row?.student_login_token_date?.trim() || '';
+
+  if (options?.forceRotate || !existingToken || existingDate !== todayDate) {
+    let nextToken = generateStudentLoginTokenCode(6);
+    if (options?.forceRotate && nextToken === existingToken) {
+      nextToken = generateStudentLoginTokenCode(6);
+    }
+    db.prepare(
+      'UPDATE settings SET student_login_token = ?, student_login_token_date = ?, synced_to_supabase = 0 WHERE id = 1'
+    ).run(nextToken, todayDate);
+    return {
+      token: nextToken,
+      date: todayDate,
+      rotated: true,
+    };
+  }
+
+  return {
+    token: existingToken,
+    date: existingDate,
+    rotated: false,
+  };
+}
+
+
 

@@ -7,6 +7,7 @@ import {
   Clock,
   CreditCard,
   Database,
+  FileSpreadsheet,
   Radio,
   RefreshCw,
   Send,
@@ -15,6 +16,7 @@ import {
   Users,
 } from 'lucide-react';
 import { apiFetch, getAuthToken } from '../lib/api';
+import { formatAttendanceNotesWithLate } from '../lib/attendanceFormat';
 import type {
   AttendanceRecord,
   AuthUser,
@@ -46,6 +48,8 @@ interface DashboardResponse {
     school_name: string;
     check_in_limit: string;
     check_out_start: string;
+    student_login_token?: string;
+    student_login_token_date?: string;
   };
 }
 
@@ -72,7 +76,7 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
   const [feedFilter, setFeedFilter] = useState<'all' | 'success' | 'issues'>('all');
 
   // Simulator / RFID Tester state
-  const [simUid, setSimUid] = useState('A1B2C3D4');
+  const [simUid, setSimUid] = useState('');
   const [simResult, setSimResult] = useState<{
     ok: boolean;
     status?: string;
@@ -81,6 +85,7 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
     time?: string;
     attendance_status?: string;
     message?: string;
+    late_detail?: string | null;
   } | null>(null);
   const [simLoading, setSimLoading] = useState(false);
   const wsRefreshTimerRef = useRef<number | undefined>(undefined);
@@ -184,7 +189,16 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
         },
         body: JSON.stringify({ rfid_uid: cleaned }),
       });
-      const json = (await res.json()) as Record<string, string>;
+      const json = (await res.json()) as {
+        status?: string;
+        student_name?: string;
+        class_name?: string;
+        time?: string;
+        attendance_status?: string;
+        message?: string;
+        late_detail?: string | null;
+        simulated?: boolean;
+      };
       setSimResult({
         ok: res.ok,
         status: json.status,
@@ -193,8 +207,11 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
         time: json.time,
         attendance_status: json.attendance_status,
         message: json.message,
+        late_detail: json.late_detail ?? null,
       });
-      await loadDashboard(true);
+      if (!json.simulated) {
+        await loadDashboard(true);
+      }
     } catch {
       setSimResult({ ok: false, message: 'Gagal menghubungi endpoint RFID.' });
     } finally {
@@ -457,8 +474,105 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
         </div>
       )}
 
+      {/* Ringkasan Kemampuan Sistem (Khusus Dashboard Admin & Guru) */}
+      <section aria-label="Fitur Utama Sistem" className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+        <div className="rounded-xl border border-slate-200/90 bg-white p-4 flex flex-col justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-600 border border-sky-200/80">
+              <CreditCard className="h-4 w-4 shrink-0" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-xs font-bold text-slate-900">Tap Kartu &amp; Pantau Live</h3>
+              <p className="mt-1 text-[12px] text-slate-600 leading-relaxed">
+                Hasil tap kartu tampil seketika di layar monitoring sekolah.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center justify-end border-t border-slate-100 pt-2.5">
+            <button
+              type="button"
+              onClick={() =>
+                document
+                  .getElementById('live-monitoring-section')
+                  ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+              }
+              className="inline-flex items-center gap-1 text-[11.5px] font-semibold text-sky-700 hover:text-sky-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <span>Lihat Live Monitoring</span>
+              <ArrowRight className="h-3 w-3 shrink-0" />
+            </button>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200/90 bg-white p-4 flex flex-col justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 border border-emerald-200/80">
+              <Clock className="h-4 w-4 shrink-0" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-xs font-bold text-slate-900">Jadwal Dapodik &amp; Hari Libur</h3>
+              <p className="mt-1 text-[12px] text-slate-600 leading-relaxed">
+                Status hadir, terlambat, dan hari libur sekolah disesuaikan otomatis.
+              </p>
+            </div>
+          </div>
+          {onNavigate && (
+            <div className="flex items-center justify-end border-t border-slate-100 pt-2.5">
+              <button
+                type="button"
+                onClick={() =>
+                  onNavigate(currentUser.role === 'admin' ? 'settings' : 'reports')
+                }
+                className="inline-flex items-center gap-1 text-[11.5px] font-semibold text-emerald-700 hover:text-emerald-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                <span>
+                  {currentUser.role === 'admin' ? 'Atur Jadwal Dapodik' : 'Lihat Rekap Kehadiran'}
+                </span>
+                <ArrowRight className="h-3 w-3 shrink-0" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-xl border border-slate-200/90 bg-white p-4 flex flex-col justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-600 border border-amber-200/80">
+              <FileSpreadsheet className="h-4 w-4 shrink-0" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-xs font-bold text-slate-900">Upload Masal &amp; Export Excel</h3>
+              <p className="mt-1 text-[12px] text-slate-600 leading-relaxed">
+                Unggah data siswa cepat via template CSV dan unduh rekap bulanan.
+              </p>
+            </div>
+          </div>
+          {onNavigate && (
+            <div className="flex flex-wrap items-center justify-end gap-3 border-t border-slate-100 pt-2.5">
+              {canOperate && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('students')}
+                  className="inline-flex items-center gap-1 text-[11.5px] font-semibold text-amber-700 hover:text-amber-800 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <span>Kelola Data Siswa</span>
+                  <ArrowRight className="h-3 w-3 shrink-0" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigate('reports')}
+                className="inline-flex items-center gap-1 text-[11.5px] font-semibold text-teal-700 hover:text-teal-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                <span>Unduh Rekap Excel</span>
+                <ArrowRight className="h-3 w-3 shrink-0" />
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* Main Split: Live Monitoring Feed + Hardware LCD Simulator (Admin & Guru Piket only) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
+      <div id="live-monitoring-section" className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
         {/* Live Tap Stream */}
         <section
           className={`${canOperate ? 'lg:col-span-8' : 'lg:col-span-12'} min-w-0 rounded-xl border border-slate-200/90 bg-white overflow-hidden`}
@@ -541,7 +655,12 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
                         {ev.attendance_status !== 'unknown' ? (
-                          <StatusTag status={ev.attendance_status} />
+                          <StatusTag
+                            status={ev.attendance_status}
+                            lateDetail={
+                              ev.attendance_status === 'terlambat' ? ev.late_detail : null
+                            }
+                          />
                         ) : (
                           <StatusTag status="Tidak Terdaftar" />
                         )}
@@ -575,7 +694,7 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
             <div className="min-w-0">
               <h2 className="text-sm font-bold text-slate-900">Uji Coba Mesin RFID</h2>
               <p className="text-xs text-slate-500">
-                Simulasikan tap kartu untuk melihat respon LCD alat.
+                Simulasikan tap kartu untuk melihat respon LCD (tidak masuk riwayat produksi).
               </p>
             </div>
           </div>
@@ -588,6 +707,9 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
             </div>
             {simResult ? (
               <>
+                <div className="text-[10px] font-semibold text-sky-300/90">
+                  [SIMULASI] TIDAK DICATAT KE RIWAYAT PRODUKSI
+                </div>
                 <div className={`font-semibold break-words ${simResult.ok ? 'text-emerald-300' : 'text-amber-300'}`}>
                   {simResult.ok ? '[OK] ' : '[INFO] '}
                   {simResult.message}
@@ -602,14 +724,17 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
                 {simResult.attendance_status && (
                   <div className="text-[11px] text-sky-300">
                     STATUS: {simResult.attendance_status.toUpperCase()}
+                    {simResult.attendance_status === 'terlambat' && simResult.late_detail
+                      ? ` (${simResult.late_detail})`
+                      : ''}
                   </div>
                 )}
               </>
             ) : (
               <div className="py-3 text-slate-400">
-                <div className="text-emerald-300/90">TEMPELKAN KARTU RFID...</div>
+                <div className="text-emerald-300/90">MODE SIMULASI LCD RFID...</div>
                 <div className="text-[11px] text-slate-500 mt-1">
-                  Klik tombol uji cepat di bawah untuk melihat respon alat.
+                  Klik tombol uji cepat di bawah untuk preview respon alat tanpa masuk riwayat produksi.
                 </div>
               </div>
             )}
@@ -632,23 +757,13 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
                     <span className="font-mono text-sky-700 shrink-0">{stu.rfid_uid}</span>
                   </button>
                 ))}
-                <button
-                  type="button"
-                  disabled={simLoading}
-                  onClick={() => void triggerSimulateTap('FF009988')}
-                  className="max-w-full inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50/70 hover:bg-rose-100 px-2.5 py-1.5 text-[11.5px] font-medium text-rose-700 transition-colors whitespace-nowrap"
-                >
-                  <span>Kartu Asing</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono">FF009988</span>
-                </button>
               </div>
             </div>
           )}
 
           <form onSubmit={handleSimulateTap} className="space-y-2.5 pt-2 border-t border-slate-100">
             <label className="block text-[11px] font-semibold text-slate-600" htmlFor="sim-uid">
-              atau Uji Nomor UID Lainnya
+              {quickTestStudents.length > 0 ? 'atau Uji Nomor UID Lainnya' : 'Uji Nomor UID Kartu RFID'}
             </label>
             <div className="flex items-stretch gap-2">
               <input
@@ -656,7 +771,7 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
                 type="text"
                 value={simUid}
                 onChange={(e) => setSimUid(e.target.value.toUpperCase())}
-                placeholder="Contoh: A1B2C3D4"
+                placeholder="Masukkan UID kartu RFID..."
                 className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 uppercase focus:border-sky-500 focus:outline-none"
               />
               <button
@@ -737,9 +852,11 @@ export function DashboardView({ currentUser, onNavigate }: DashboardViewProps) {
                       {log.check_out_time || '-'}
                     </td>
                     <td className="py-2.5 px-4 whitespace-nowrap">
-                      <StatusTag status={log.status} />
+                      <StatusTag status={log.status} lateDetail={log.late_detail} />
                     </td>
-                    <td className="py-2.5 px-4 text-xs text-slate-500">{log.notes || '-'}</td>
+                    <td className="py-2.5 px-4 text-xs text-slate-500">
+                      {formatAttendanceNotesWithLate(log.notes, log.status, log.late_detail)}
+                    </td>
                   </tr>
                 ))
               )}

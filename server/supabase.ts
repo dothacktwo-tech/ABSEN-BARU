@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { Client as PgClient } from 'pg';
-import { db, getJakartaDateTime } from './db.ts';
+import { db, getJakartaDateTime, invalidateScheduleCache } from './db.ts';
 
 function readTrimmedServerEnv(keys: string[]): string {
   for (const key of keys) {
@@ -117,8 +117,16 @@ export const MANAGED_SUPABASE_TABLES = [
   {
     name: 'pengaturan',
     label: 'Pengaturan Absensi',
-    description: 'Nama sekolah, jam masuk, jam pulang & hari efektif',
-    requiredColumns: ['id', 'nama_sekolah', 'batas_jam_masuk', 'mulai_jam_pulang', 'hari_sekolah'],
+    description: 'Nama sekolah, alamat, footer, jam masuk/pulang & hari efektif',
+    requiredColumns: [
+      'id',
+      'nama_sekolah',
+      'alamat_sekolah',
+      'created_by',
+      'batas_jam_masuk',
+      'mulai_jam_pulang',
+      'hari_sekolah',
+    ],
   },
 ] as const;
 
@@ -128,7 +136,7 @@ export interface SyncActivityLog {
   id: string;
   timestamp: string;
   table: string;
-  action: 'upsert' | 'delete' | 'schema' | 'migrate';
+  action: 'upsert' | 'delete' | 'schema' | 'migrate' | 'pull';
   ok: boolean;
   detail: string;
 }
@@ -345,6 +353,8 @@ export async function getSupabaseDetailedStatus(): Promise<{
     students: number;
     announcements: number;
     attendanceLast31Days: number;
+    attendanceAll: number;
+    tapEvents: number;
     holidays: number;
     settings: number;
   };
@@ -362,6 +372,8 @@ export async function getSupabaseDetailedStatus(): Promise<{
         .prepare("SELECT COUNT(*) as c FROM attendance_logs WHERE date >= date('now', '-31 days')")
         .get() as { c: number }
     ).c,
+    attendanceAll: (db.prepare('SELECT COUNT(*) as c FROM attendance_logs').get() as { c: number }).c,
+    tapEvents: (db.prepare('SELECT COUNT(*) as c FROM tap_events').get() as { c: number }).c,
     holidays: (db.prepare('SELECT COUNT(*) as c FROM holidays').get() as { c: number }).c,
     settings: (db.prepare('SELECT COUNT(*) as c FROM settings').get() as { c: number }).c,
   };
@@ -497,16 +509,16 @@ export async function getSupabaseDetailedStatus(): Promise<{
     }
   }
 
-  // 2. Detect pending data diffs between Local SQLite & Supabase (lightweight key-only selects)
+  // 2. Detect pending data diffs bidirectionally between Local SQLite & Supabase
   const tableMap = new Map(tables.map((t) => [t.name, t]));
   const dataUpdates: SupabaseDataUpdateItem[] = [];
 
-  // 2a. Users diff (compare by lowercase email)
+  // 2a. Users diff (compare by lowercase email + synced_to_supabase)
   {
     const sbTable = tableMap.get('users');
     const localUsers = db
-      .prepare('SELECT name, email, role FROM users ORDER BY id ASC')
-      .all() as Array<{ name: string; email: string; role: string }>;
+      .prepare('SELECT name, email, role, synced_to_supabase FROM users ORDER BY id ASC')
+      .all() as Array<{ name: string; email: string; role: string; synced_to_supabase: number }>;
     if (!sbTable?.exists) {
       dataUpdates.push({
         table: 'users',
@@ -518,29 +530,40 @@ export async function getSupabaseDetailedStatus(): Promise<{
         sampleItems: localUsers.slice(0, 5).map((u) => `${u.name} (${u.email})`),
       });
     } else {
-      const { data: sbUsers } = await serverSupabase.from('users').select('email, role').limit(500);
+      const { data: sbUsers } = await serverSupabase.from('users').select('name, email, role').limit(1000);
       const sbEmailRole = new Map(
         (sbUsers || []).map((u) => [String(u.email || '').toLowerCase(), String(u.role || '')])
       );
-      const pendingUsers = localUsers.filter((u) => !sbEmailRole.has(u.email.toLowerCase()));
+      const localEmailSet = new Set(localUsers.map((u) => u.email.toLowerCase()));
+      const pendingUp = localUsers.filter(
+        (u) => !sbEmailRole.has(u.email.toLowerCase()) || u.synced_to_supabase === 0
+      );
+      const pendingDown = (sbUsers || []).filter(
+        (u) => !localEmailSet.has(String(u.email || '').toLowerCase())
+      );
+      const pendingCount = pendingUp.length + pendingDown.length;
+      const samples = [
+        ...pendingUp.slice(0, 3).map((u) => `Kirim: ${u.name} (${u.email})`),
+        ...pendingDown.slice(0, 3).map((u) => `Tarik: ${String(u.name || u.email)}`),
+      ];
       dataUpdates.push({
         table: 'users',
         label: 'Akun Staf & User',
         localCount: localUsers.length,
         supabaseCount: sbTable.rowCount ?? (sbUsers?.length ?? 0),
-        pendingCount: pendingUsers.length,
-        status: pendingUsers.length > 0 ? 'pending' : 'synced',
-        sampleItems: pendingUsers.slice(0, 5).map((u) => `${u.name} (${u.email})`),
+        pendingCount,
+        status: pendingCount > 0 ? 'pending' : 'synced',
+        sampleItems: samples,
       });
     }
   }
 
-  // 2b. Kelas diff (compare by nama_kelas)
+  // 2b. Kelas diff (compare by nama_kelas + synced_to_supabase)
   {
     const sbTable = tableMap.get('kelas');
     const localClasses = db
-      .prepare('SELECT class_name FROM classes ORDER BY class_name ASC')
-      .all() as Array<{ class_name: string }>;
+      .prepare('SELECT class_name, synced_to_supabase FROM classes ORDER BY class_name ASC')
+      .all() as Array<{ class_name: string; synced_to_supabase: number }>;
     if (!sbTable?.exists) {
       dataUpdates.push({
         table: 'kelas',
@@ -552,27 +575,38 @@ export async function getSupabaseDetailedStatus(): Promise<{
         sampleItems: localClasses.slice(0, 5).map((c) => c.class_name),
       });
     } else {
-      const { data: sbClasses } = await serverSupabase.from('kelas').select('nama_kelas').limit(500);
+      const { data: sbClasses } = await serverSupabase.from('kelas').select('nama_kelas').limit(1000);
       const sbSet = new Set((sbClasses || []).map((c) => String(c.nama_kelas || '').toLowerCase()));
-      const pending = localClasses.filter((c) => !sbSet.has(c.class_name.toLowerCase()));
+      const localSet = new Set(localClasses.map((c) => c.class_name.toLowerCase()));
+      const pendingUp = localClasses.filter(
+        (c) => !sbSet.has(c.class_name.toLowerCase()) || c.synced_to_supabase === 0
+      );
+      const pendingDown = (sbClasses || []).filter(
+        (c) => !localSet.has(String(c.nama_kelas || '').toLowerCase())
+      );
+      const pendingCount = pendingUp.length + pendingDown.length;
+      const samples = [
+        ...pendingUp.slice(0, 3).map((c) => `Kirim: ${c.class_name}`),
+        ...pendingDown.slice(0, 3).map((c) => `Tarik: ${String(c.nama_kelas || '')}`),
+      ];
       dataUpdates.push({
         table: 'kelas',
         label: 'Data Kelas',
         localCount: localClasses.length,
         supabaseCount: sbTable.rowCount ?? (sbClasses?.length ?? 0),
-        pendingCount: pending.length,
-        status: pending.length > 0 ? 'pending' : 'synced',
-        sampleItems: pending.slice(0, 5).map((c) => c.class_name),
+        pendingCount,
+        status: pendingCount > 0 ? 'pending' : 'synced',
+        sampleItems: samples,
       });
     }
   }
 
-  // 2c. Siswa diff (compare by nisn)
+  // 2c. Siswa diff (compare by nisn + synced_to_supabase bidirectionally)
   {
     const sbTable = tableMap.get('siswa');
     const localStudents = db
-      .prepare('SELECT nisn, full_name FROM students ORDER BY id DESC')
-      .all() as Array<{ nisn: string; full_name: string }>;
+      .prepare('SELECT nisn, full_name, synced_to_supabase FROM students ORDER BY id DESC')
+      .all() as Array<{ nisn: string; full_name: string; synced_to_supabase: number }>;
     if (!sbTable?.exists) {
       dataUpdates.push({
         table: 'siswa',
@@ -584,25 +618,45 @@ export async function getSupabaseDetailedStatus(): Promise<{
         sampleItems: localStudents.slice(0, 5).map((s) => `${s.full_name} (${s.nisn})`),
       });
     } else {
-      const { data: sbStudents } = await serverSupabase.from('siswa').select('nisn').limit(2000);
-      const sbSet = new Set((sbStudents || []).map((s) => String(s.nisn || '')));
-      const pending = localStudents.filter((s) => !sbSet.has(s.nisn));
+      const sbNisnRows: Array<{ nisn: string; nama?: string }> = [];
+      for (let from = 0; from < 10000; from += 1000) {
+        const { data: chunk } = await serverSupabase
+          .from('siswa')
+          .select('nisn, nama')
+          .range(from, from + 999);
+        if (!chunk || chunk.length === 0) break;
+        sbNisnRows.push(...chunk);
+        if (chunk.length < 1000) break;
+      }
+      const sbSet = new Set(sbNisnRows.map((s) => String(s.nisn || '')));
+      const localSet = new Set(localStudents.map((s) => s.nisn));
+      const pendingUp = localStudents.filter((s) => !sbSet.has(s.nisn) || s.synced_to_supabase === 0);
+      const pendingDown = sbNisnRows.filter((s) => !localSet.has(String(s.nisn || '')));
+      const pendingCount = pendingUp.length + pendingDown.length;
+      const samples = [
+        ...pendingUp.slice(0, 3).map((s) => `Kirim: ${s.full_name} (${s.nisn})`),
+        ...pendingDown.slice(0, 3).map((s) => `Tarik: ${String(s.nama || s.nisn)} (${s.nisn})`),
+      ];
       dataUpdates.push({
         table: 'siswa',
         label: 'Data Siswa',
         localCount: localStudents.length,
-        supabaseCount: sbTable.rowCount ?? (sbStudents?.length ?? 0),
-        pendingCount: pending.length,
-        status: pending.length > 0 ? 'pending' : 'synced',
-        sampleItems: pending.slice(0, 5).map((s) => `${s.full_name} (${s.nisn})`),
+        supabaseCount: sbTable.rowCount ?? sbNisnRows.length,
+        pendingCount,
+        status: pendingCount > 0 ? 'pending' : 'synced',
+        sampleItems: samples,
       });
     }
   }
 
-  // 2d. Absensi diff (last 31 days)
+  // 2d. Absensi diff (bidirectional count/dirty awareness)
   {
     const sbTable = tableMap.get('absensi');
     const local31 = localCounts.attendanceLast31Days;
+    const localAllCount = (db.prepare('SELECT COUNT(*) as c FROM attendance_logs').get() as { c: number }).c;
+    const dirtyAttendanceCount = (
+      db.prepare('SELECT COUNT(*) as c FROM attendance_logs WHERE synced_to_supabase = 0').get() as { c: number }
+    ).c;
     if (!sbTable?.exists) {
       dataUpdates.push({
         table: 'absensi',
@@ -615,15 +669,20 @@ export async function getSupabaseDetailedStatus(): Promise<{
       });
     } else {
       const sbCount = sbTable.rowCount ?? 0;
-      const pendingEst = Math.max(0, local31 - sbCount);
+      const missingDown = Math.max(0, sbCount - localAllCount);
+      const missingUp = Math.max(dirtyAttendanceCount, Math.max(0, local31 - sbCount));
+      const pendingTotal = missingUp + missingDown;
+      const samples: string[] = [];
+      if (missingUp > 0) samples.push(`${missingUp} catatan absensi perlu dikirim ke Supabase`);
+      if (missingDown > 0) samples.push(`${missingDown} catatan absensi di Supabase belum masuk ke aplikasi`);
       dataUpdates.push({
         table: 'absensi',
         label: 'Riwayat Absensi (31 Hari)',
         localCount: local31,
         supabaseCount: sbCount,
-        pendingCount: pendingEst,
-        status: pendingEst > 0 ? 'pending' : 'synced',
-        sampleItems: pendingEst > 0 ? [`${pendingEst} catatan absensi belum masuk ke Supabase`] : [],
+        pendingCount: pendingTotal,
+        status: pendingTotal > 0 ? 'pending' : 'synced',
+        sampleItems: samples,
       });
     }
   }
@@ -632,8 +691,8 @@ export async function getSupabaseDetailedStatus(): Promise<{
   {
     const sbTable = tableMap.get('pengumuman');
     const localAnn = db
-      .prepare('SELECT id, title FROM announcements ORDER BY id DESC')
-      .all() as Array<{ id: number; title: string }>;
+      .prepare('SELECT id, title, synced_to_supabase FROM announcements ORDER BY id DESC')
+      .all() as Array<{ id: number; title: string; synced_to_supabase: number }>;
     if (!sbTable?.exists) {
       dataUpdates.push({
         table: 'pengumuman',
@@ -645,17 +704,24 @@ export async function getSupabaseDetailedStatus(): Promise<{
         sampleItems: localAnn.slice(0, 4).map((a) => a.title),
       });
     } else {
-      const { data: sbAnn } = await serverSupabase.from('pengumuman').select('id').limit(500);
+      const { data: sbAnn } = await serverSupabase.from('pengumuman').select('id, judul').limit(500);
       const sbSet = new Set((sbAnn || []).map((a) => Number(a.id)));
-      const pending = localAnn.filter((a) => !sbSet.has(a.id));
+      const localSet = new Set(localAnn.map((a) => a.id));
+      const pendingUp = localAnn.filter((a) => !sbSet.has(a.id) || a.synced_to_supabase === 0);
+      const pendingDown = (sbAnn || []).filter((a) => !localSet.has(Number(a.id)));
+      const pendingCount = pendingUp.length + pendingDown.length;
+      const samples = [
+        ...pendingUp.slice(0, 2).map((a) => `Kirim: ${a.title}`),
+        ...pendingDown.slice(0, 2).map((a) => `Tarik: ${String(a.judul || `#${a.id}`)}`),
+      ];
       dataUpdates.push({
         table: 'pengumuman',
         label: 'Pengumuman Sekolah',
         localCount: localAnn.length,
         supabaseCount: sbTable.rowCount ?? (sbAnn?.length ?? 0),
-        pendingCount: pending.length,
-        status: pending.length > 0 ? 'pending' : 'synced',
-        sampleItems: pending.slice(0, 4).map((a) => a.title),
+        pendingCount,
+        status: pendingCount > 0 ? 'pending' : 'synced',
+        sampleItems: samples,
       });
     }
   }
@@ -664,8 +730,8 @@ export async function getSupabaseDetailedStatus(): Promise<{
   {
     const sbTable = tableMap.get('hari_libur');
     const localHol = db
-      .prepare('SELECT date, name FROM holidays ORDER BY date DESC')
-      .all() as Array<{ date: string; name: string }>;
+      .prepare('SELECT date, name, synced_to_supabase FROM holidays ORDER BY date DESC')
+      .all() as Array<{ date: string; name: string; synced_to_supabase: number }>;
     if (!sbTable?.exists) {
       dataUpdates.push({
         table: 'hari_libur',
@@ -677,17 +743,24 @@ export async function getSupabaseDetailedStatus(): Promise<{
         sampleItems: localHol.slice(0, 4).map((h) => `${h.date} — ${h.name}`),
       });
     } else {
-      const { data: sbHol } = await serverSupabase.from('hari_libur').select('tanggal').limit(500);
+      const { data: sbHol } = await serverSupabase.from('hari_libur').select('tanggal, nama').limit(500);
       const sbSet = new Set((sbHol || []).map((h) => String(h.tanggal || '')));
-      const pending = localHol.filter((h) => !sbSet.has(h.date));
+      const localSet = new Set(localHol.map((h) => h.date));
+      const pendingUp = localHol.filter((h) => !sbSet.has(h.date) || h.synced_to_supabase === 0);
+      const pendingDown = (sbHol || []).filter((h) => !localSet.has(String(h.tanggal || '')));
+      const pendingCount = pendingUp.length + pendingDown.length;
+      const samples = [
+        ...pendingUp.slice(0, 2).map((h) => `Kirim: ${h.date} — ${h.name}`),
+        ...pendingDown.slice(0, 2).map((h) => `Tarik: ${String(h.tanggal)} — ${String(h.nama || '')}`),
+      ];
       dataUpdates.push({
         table: 'hari_libur',
         label: 'Hari Libur Sekolah',
         localCount: localHol.length,
         supabaseCount: sbTable.rowCount ?? (sbHol?.length ?? 0),
-        pendingCount: pending.length,
-        status: pending.length > 0 ? 'pending' : 'synced',
-        sampleItems: pending.slice(0, 4).map((h) => `${h.date} — ${h.name}`),
+        pendingCount,
+        status: pendingCount > 0 ? 'pending' : 'synced',
+        sampleItems: samples,
       });
     }
   }
@@ -706,16 +779,78 @@ export async function getSupabaseDetailedStatus(): Promise<{
         sampleItems: ['Pengaturan jadwal masuk, pulang & hari efektif sekolah'],
       });
     } else {
-      const sbCount = sbTable.rowCount ?? 0;
-      const pending = sbCount === 0 && localCounts.settings > 0 ? 1 : 0;
+      const localSet = db
+        .prepare(
+          'SELECT school_name, school_address, created_by, check_in_limit, check_out_start, school_days, synced_to_supabase FROM settings WHERE id = 1'
+        )
+        .get() as
+        | {
+            school_name: string;
+            school_address: string;
+            created_by: string;
+            check_in_limit: string;
+            check_out_start: string;
+            school_days: string;
+            synced_to_supabase: number;
+          }
+        | undefined;
+      let sbSetRes = await serverSupabase
+        .from('pengaturan')
+        .select('nama_sekolah, alamat_sekolah, created_by, batas_jam_masuk, mulai_jam_pulang, hari_sekolah')
+        .eq('id', 1)
+        .maybeSingle();
+
+      if (sbSetRes.error && isExtendedSettingsColError(sbSetRes.error)) {
+        supportsExtendedSettingsCols = false;
+        sbSetRes = (await serverSupabase
+          .from('pengaturan')
+          .select('nama_sekolah, batas_jam_masuk, mulai_jam_pulang, hari_sekolah')
+          .eq('id', 1)
+          .maybeSingle()) as typeof sbSetRes;
+      }
+
+      const sbSet = sbSetRes.data as
+        | {
+            nama_sekolah?: string;
+            alamat_sekolah?: string;
+            created_by?: string;
+            batas_jam_masuk?: string;
+            mulai_jam_pulang?: string;
+            hari_sekolah?: string;
+          }
+        | null;
+
+      let pending = 0;
+      const samples: string[] = [];
+      if (!sbSet && localSet) {
+        pending = 1;
+        samples.push('Pengaturan jadwal sekolah belum masuk ke Supabase');
+      } else if (sbSet && localSet) {
+        const differs =
+          sbSet.nama_sekolah !== localSet.school_name ||
+          (supportsExtendedSettingsCols &&
+            ((sbSet.alamat_sekolah ?? '') !== (localSet.school_address || '') ||
+              (sbSet.created_by ?? '') !== (localSet.created_by || ''))) ||
+          sbSet.batas_jam_masuk !== localSet.check_in_limit ||
+          sbSet.mulai_jam_pulang !== localSet.check_out_start ||
+          (sbSet.hari_sekolah || '[1,2,3,4,5]') !== (localSet.school_days || '[1,2,3,4,5]');
+        if (differs || localSet.synced_to_supabase === 0) {
+          pending = 1;
+          samples.push(
+            localSet.synced_to_supabase === 0
+              ? 'Perubahan pengaturan lokal siap dikirim ke Supabase'
+              : `Pengaturan Supabase (${sbSet.batas_jam_masuk}–${sbSet.mulai_jam_pulang}) berbeda dari lokal`
+          );
+        }
+      }
       dataUpdates.push({
         table: 'pengaturan',
         label: 'Pengaturan Absensi',
         localCount: localCounts.settings,
-        supabaseCount: sbCount,
+        supabaseCount: sbTable.rowCount ?? (sbSet ? 1 : 0),
         pendingCount: pending,
         status: pending > 0 ? 'pending' : 'synced',
-        sampleItems: pending > 0 ? ['Pengaturan jadwal sekolah belum disinkronkan'] : [],
+        sampleItems: samples,
       });
     }
   }
@@ -813,18 +948,62 @@ export async function executeSupabaseSchemaDDL(connectionString: string): Promis
 }
 
 // ============================================================================
-// Real-Time Automatic CRUD Sync Helpers (App -> Supabase)
+// Real-Time Automatic CRUD Sync Helpers (App <-> Supabase)
 // ============================================================================
 
-export async function syncUserToSupabase(userId: number, previousEmail?: string): Promise<void> {
-  if (!serverSupabase) return;
+let supportsExtendedStudentCols = true;
+let supportsPasswordHashCol = true;
+let supportsExtendedSettingsCols = true;
+
+function isExtendedSettingsColError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const msg = error.message || '';
+  return (
+    (error.code === 'PGRST204' ||
+      error.code === '42703' ||
+      msg.includes('Could not find') ||
+      msg.includes('does not exist')) &&
+    (msg.includes('alamat_sekolah') || msg.includes('created_by'))
+  );
+}
+
+function isExtendedStudentColError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const msg = error.message || '';
+  return (
+    (error.code === 'PGRST204' ||
+      error.code === '42703' ||
+      msg.includes('Could not find') ||
+      msg.includes('does not exist')) &&
+    (msg.includes('pending_password_hash') ||
+      msg.includes('pending_password_requested_at') ||
+      msg.includes('password_verified_at') ||
+      msg.includes('first_login_at'))
+  );
+}
+
+function isPasswordHashColError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const msg = error.message || '';
+  return (
+    (error.code === 'PGRST204' ||
+      error.code === '42703' ||
+      msg.includes('Could not find') ||
+      msg.includes('does not exist')) &&
+    msg.includes('password_hash') &&
+    !msg.includes('pending_password_hash')
+  );
+}
+
+export async function syncUserToSupabase(userId: number, previousEmail?: string): Promise<boolean> {
+  if (!serverSupabase) return false;
   try {
     const row = db
       .prepare('SELECT name, email, password_hash, role, phone FROM users WHERE id = ?')
       .get(userId) as
       | { name: string; email: string; password_hash: string; role: string; phone: string }
       | undefined;
-    if (!row) return;
+    if (!row) return false;
 
     const cleanEmail = row.email.trim().toLowerCase();
     if (previousEmail && previousEmail.trim().toLowerCase() !== cleanEmail) {
@@ -847,31 +1026,37 @@ export async function syncUserToSupabase(userId: number, previousEmail?: string)
 
     if (error) {
       recordSyncLog('users', 'upsert', false, `Gagal sinkron user ${cleanEmail}: ${error.message}`);
-    } else {
-      recordSyncLog('users', 'upsert', true, `User ${row.name} (${cleanEmail}) tersinkron ke Supabase.`);
+      return false;
     }
+
+    db.prepare('UPDATE users SET synced_to_supabase = 1 WHERE id = ?').run(userId);
+    recordSyncLog('users', 'upsert', true, `User ${row.name} (${cleanEmail}) tersinkron ke Supabase.`);
+    return true;
   } catch (err) {
     recordSyncLog('users', 'upsert', false, err instanceof Error ? err.message : 'Network error');
+    return false;
   }
 }
 
-export async function deleteUserFromSupabase(email: string): Promise<void> {
-  if (!serverSupabase || !email) return;
+export async function deleteUserFromSupabase(email: string): Promise<boolean> {
+  if (!serverSupabase || !email) return false;
   try {
     const cleanEmail = email.trim().toLowerCase();
     const { error } = await serverSupabase.from('users').delete().eq('email', cleanEmail);
     if (error) {
       recordSyncLog('users', 'delete', false, `Gagal hapus user ${cleanEmail}: ${error.message}`);
-    } else {
-      recordSyncLog('users', 'delete', true, `User ${cleanEmail} dihapus dari Supabase.`);
+      return false;
     }
+    recordSyncLog('users', 'delete', true, `User ${cleanEmail} dihapus dari Supabase.`);
+    return true;
   } catch (err) {
     recordSyncLog('users', 'delete', false, err instanceof Error ? err.message : 'Network error');
+    return false;
   }
 }
 
-export async function syncClassToSupabase(classId: number, previousClassName?: string): Promise<void> {
-  if (!serverSupabase) return;
+export async function syncClassToSupabase(classId: number, previousClassName?: string): Promise<boolean> {
+  if (!serverSupabase) return false;
   try {
     const row = db
       .prepare(
@@ -881,7 +1066,7 @@ export async function syncClassToSupabase(classId: number, previousClassName?: s
          WHERE c.id = ?`
       )
       .get(classId) as { class_name: string; wali_email: string | null } | undefined;
-    if (!row) return;
+    if (!row) return false;
 
     if (previousClassName && previousClassName !== row.class_name) {
       await serverSupabase.from('kelas').delete().eq('nama_kelas', previousClassName);
@@ -904,43 +1089,57 @@ export async function syncClassToSupabase(classId: number, previousClassName?: s
 
     if (error) {
       recordSyncLog('kelas', 'upsert', false, `Gagal sinkron kelas ${row.class_name}: ${error.message}`);
-    } else {
-      recordSyncLog('kelas', 'upsert', true, `Kelas ${row.class_name} tersinkron ke Supabase.`);
+      return false;
     }
+
+    db.prepare('UPDATE classes SET synced_to_supabase = 1 WHERE id = ?').run(classId);
+    recordSyncLog('kelas', 'upsert', true, `Kelas ${row.class_name} tersinkron ke Supabase.`);
+    return true;
   } catch (err) {
     recordSyncLog('kelas', 'upsert', false, err instanceof Error ? err.message : 'Network error');
+    return false;
   }
 }
 
-export async function deleteClassFromSupabase(className: string): Promise<void> {
-  if (!serverSupabase || !className) return;
+export async function deleteClassFromSupabase(className: string): Promise<boolean> {
+  if (!serverSupabase || !className) return false;
   try {
     const { error } = await serverSupabase.from('kelas').delete().eq('nama_kelas', className);
     if (error) {
       recordSyncLog('kelas', 'delete', false, `Gagal hapus kelas ${className}: ${error.message}`);
-    } else {
-      recordSyncLog('kelas', 'delete', true, `Kelas ${className} dihapus dari Supabase.`);
+      return false;
     }
+    recordSyncLog('kelas', 'delete', true, `Kelas ${className} dihapus dari Supabase.`);
+    return true;
   } catch (err) {
     recordSyncLog('kelas', 'delete', false, err instanceof Error ? err.message : 'Network error');
+    return false;
   }
 }
 
+interface LocalStudentSyncRow {
+  id: number;
+  nisn: string;
+  username: string | null;
+  full_name: string;
+  gender: string;
+  class_name: string;
+  rfid_uid: string | null;
+  parent_phone: string;
+  password_hash: string | null;
+  pending_password_hash?: string | null;
+  pending_password_requested_at?: string | null;
+  password_verified_at?: string | null;
+  first_login_at?: string | null;
+  is_active: number;
+  missed_card_count: number;
+  deactivated_reason: string;
+}
+
 function buildSupabaseStudentPayload(
-  s: {
-    nisn: string;
-    username: string | null;
-    full_name: string;
-    gender: string;
-    class_name: string;
-    rfid_uid: string | null;
-    parent_phone: string;
-    password_hash: string | null;
-    is_active: number;
-    missed_card_count: number;
-    deactivated_reason: string;
-  },
-  includePasswordHash: boolean
+  s: LocalStudentSyncRow,
+  includePasswordHash: boolean,
+  includeExtendedPasswordCols: boolean
 ): Record<string, unknown> {
   const base: Record<string, unknown> = {
     nisn: s.nisn,
@@ -958,7 +1157,56 @@ function buildSupabaseStudentPayload(
   if (includePasswordHash) {
     base.password_hash = s.password_hash || null;
   }
+  if (includeExtendedPasswordCols) {
+    base.pending_password_hash = s.pending_password_hash || null;
+    base.pending_password_requested_at = s.pending_password_requested_at || null;
+    base.password_verified_at = s.password_verified_at || null;
+    base.first_login_at = s.first_login_at || null;
+  }
   return base;
+}
+
+async function upsertStudentBatchToSupabase(
+  rows: LocalStudentSyncRow[],
+  selectCols: 'id' | 'id, nisn'
+) {
+  if (!serverSupabase) {
+    return { data: null, error: { code: 'MISSING_ENV', message: 'Supabase not configured' } };
+  }
+
+  let res = await serverSupabase
+    .from('siswa')
+    .upsert(
+      rows.map((s) =>
+        buildSupabaseStudentPayload(s, supportsPasswordHashCol, supportsExtendedStudentCols)
+      ),
+      { onConflict: 'nisn' }
+    )
+    .select(selectCols);
+
+  if (res.error && supportsExtendedStudentCols && isExtendedStudentColError(res.error)) {
+    supportsExtendedStudentCols = false;
+    res = await serverSupabase
+      .from('siswa')
+      .upsert(
+        rows.map((s) => buildSupabaseStudentPayload(s, supportsPasswordHashCol, false)),
+        { onConflict: 'nisn' }
+      )
+      .select(selectCols);
+  }
+
+  if (res.error && supportsPasswordHashCol && isPasswordHashColError(res.error)) {
+    supportsPasswordHashCol = false;
+    res = await serverSupabase
+      .from('siswa')
+      .upsert(
+        rows.map((s) => buildSupabaseStudentPayload(s, false, false)),
+        { onConflict: 'nisn' }
+      )
+      .select(selectCols);
+  }
+
+  return res;
 }
 
 export async function syncStudentToSupabase(studentId: number, previousNisn?: string): Promise<number | null> {
@@ -966,81 +1214,61 @@ export async function syncStudentToSupabase(studentId: number, previousNisn?: st
   try {
     const row = db
       .prepare(
-        `SELECT s.nisn, s.username, s.full_name, s.gender,
+        `SELECT s.id, s.nisn, s.username, s.full_name, s.gender,
                 COALESCE(c.class_name, 'Belum Ada Kelas') as class_name,
                 s.rfid_uid, s.parent_phone, s.password_hash,
+                s.pending_password_hash, s.pending_password_requested_at,
+                s.password_verified_at, s.first_login_at,
                 s.is_active, s.missed_card_count, s.deactivated_reason
          FROM students s
          LEFT JOIN classes c ON c.id = s.class_id
          WHERE s.id = ?`
       )
-      .get(studentId) as
-      | {
-          nisn: string;
-          username: string | null;
-          full_name: string;
-          gender: string;
-          class_name: string;
-          rfid_uid: string | null;
-          parent_phone: string;
-          password_hash: string | null;
-          is_active: number;
-          missed_card_count: number;
-          deactivated_reason: string;
-        }
-      | undefined;
+      .get(studentId) as LocalStudentSyncRow | undefined;
     if (!row) return null;
 
     if (previousNisn && previousNisn !== row.nisn) {
       await serverSupabase.from('siswa').delete().eq('nisn', previousNisn);
     }
 
-    let result = await serverSupabase
-      .from('siswa')
-      .upsert(buildSupabaseStudentPayload(row, true), { onConflict: 'nisn' })
-      .select('id')
-      .single();
-
-    // Fallback gracefully if Supabase `siswa` table does not yet have `password_hash` column
-    if (result.error && (result.error.code === 'PGRST204' || result.error.message.includes('password_hash'))) {
-      result = await serverSupabase
-        .from('siswa')
-        .upsert(buildSupabaseStudentPayload(row, false), { onConflict: 'nisn' })
-        .select('id')
-        .single();
-    }
-
+    const result = await upsertStudentBatchToSupabase([row], 'id');
     if (result.error) {
       recordSyncLog('siswa', 'upsert', false, `Gagal sinkron siswa ${row.full_name}: ${result.error.message}`);
       return null;
     }
 
+    db.prepare('UPDATE students SET synced_to_supabase = 1 WHERE id = ?').run(studentId);
     recordSyncLog('siswa', 'upsert', true, `Siswa ${row.full_name} (${row.nisn}) tersinkron ke Supabase.`);
-    return typeof result.data?.id === 'number' ? result.data.id : null;
+    const firstRow = Array.isArray(result.data)
+      ? (result.data[0] as { id?: number } | undefined)
+      : (result.data as { id?: number } | null);
+    return typeof firstRow?.id === 'number' ? firstRow.id : null;
   } catch (err) {
     recordSyncLog('siswa', 'upsert', false, err instanceof Error ? err.message : 'Network error');
     return null;
   }
 }
 
-export async function deleteStudentFromSupabase(nisn: string): Promise<void> {
-  if (!serverSupabase || !nisn) return;
+export async function deleteStudentFromSupabase(nisn: string): Promise<boolean> {
+  if (!serverSupabase || !nisn) return false;
   try {
     const { error } = await serverSupabase.from('siswa').delete().eq('nisn', nisn);
     if (error) {
       recordSyncLog('siswa', 'delete', false, `Gagal hapus siswa NISN ${nisn}: ${error.message}`);
-    } else {
-      recordSyncLog('siswa', 'delete', true, `Siswa NISN ${nisn} dihapus dari Supabase.`);
+      return false;
     }
+    recordSyncLog('siswa', 'delete', true, `Siswa NISN ${nisn} dihapus dari Supabase.`);
+    return true;
   } catch (err) {
     recordSyncLog('siswa', 'delete', false, err instanceof Error ? err.message : 'Network error');
+    return false;
   }
 }
 
-export async function deleteStudentsBulkFromSupabase(nisns: string[]): Promise<void> {
-  if (!serverSupabase || nisns.length === 0) return;
+export async function deleteStudentsBulkFromSupabase(nisns: string[]): Promise<boolean> {
+  if (!serverSupabase || nisns.length === 0) return false;
   const cleaned = Array.from(new Set(nisns.map((n) => n.trim()).filter(Boolean)));
-  if (cleaned.length === 0) return;
+  if (cleaned.length === 0) return false;
 
   try {
     const CHUNK = 100;
@@ -1055,18 +1283,20 @@ export async function deleteStudentsBulkFromSupabase(nisns: string[]): Promise<v
           false,
           `Gagal hapus masal ${batch.length} siswa di Supabase: ${error.message}`
         );
-        return;
+        return false;
       }
       deletedCount += batch.length;
     }
     recordSyncLog('siswa', 'delete', true, `${deletedCount} siswa dihapus masal dari Supabase.`);
+    return true;
   } catch (err) {
     recordSyncLog('siswa', 'delete', false, err instanceof Error ? err.message : 'Network error');
+    return false;
   }
 }
 
-export async function syncAnnouncementToSupabase(announcementId: number): Promise<void> {
-  if (!serverSupabase) return;
+export async function syncAnnouncementToSupabase(announcementId: number): Promise<boolean> {
+  if (!serverSupabase) return false;
   try {
     const row = db
       .prepare(
@@ -1084,7 +1314,7 @@ export async function syncAnnouncementToSupabase(announcementId: number): Promis
           created_by_name: string;
         }
       | undefined;
-    if (!row) return;
+    if (!row) return false;
 
     const { error } = await serverSupabase
       .from('pengumuman')
@@ -1104,35 +1334,41 @@ export async function syncAnnouncementToSupabase(announcementId: number): Promis
 
     if (error) {
       recordSyncLog('pengumuman', 'upsert', false, `Gagal sinkron pengumuman: ${error.message}`);
-    } else {
-      recordSyncLog('pengumuman', 'upsert', true, `Pengumuman "${row.title.slice(0, 40)}" tersinkron ke Supabase.`);
+      return false;
     }
+
+    db.prepare('UPDATE announcements SET synced_to_supabase = 1 WHERE id = ?').run(announcementId);
+    recordSyncLog('pengumuman', 'upsert', true, `Pengumuman "${row.title.slice(0, 40)}" tersinkron ke Supabase.`);
+    return true;
   } catch (err) {
     recordSyncLog('pengumuman', 'upsert', false, err instanceof Error ? err.message : 'Network error');
+    return false;
   }
 }
 
-export async function deleteAnnouncementFromSupabase(announcementId: number): Promise<void> {
-  if (!serverSupabase) return;
+export async function deleteAnnouncementFromSupabase(announcementId: number): Promise<boolean> {
+  if (!serverSupabase) return false;
   try {
     const { error } = await serverSupabase.from('pengumuman').delete().eq('id', announcementId);
     if (error) {
       recordSyncLog('pengumuman', 'delete', false, `Gagal hapus pengumuman #${announcementId}: ${error.message}`);
-    } else {
-      recordSyncLog('pengumuman', 'delete', true, `Pengumuman #${announcementId} dihapus dari Supabase.`);
+      return false;
     }
+    recordSyncLog('pengumuman', 'delete', true, `Pengumuman #${announcementId} dihapus dari Supabase.`);
+    return true;
   } catch (err) {
     recordSyncLog('pengumuman', 'delete', false, err instanceof Error ? err.message : 'Network error');
+    return false;
   }
 }
 
-export async function syncHolidayToSupabase(holidayId: number): Promise<void> {
-  if (!serverSupabase) return;
+export async function syncHolidayToSupabase(holidayId: number): Promise<boolean> {
+  if (!serverSupabase) return false;
   try {
     const row = db
       .prepare('SELECT date, name, category FROM holidays WHERE id = ?')
       .get(holidayId) as { date: string; name: string; category: string } | undefined;
-    if (!row) return;
+    if (!row) return false;
 
     const { error } = await serverSupabase
       .from('hari_libur')
@@ -1150,56 +1386,92 @@ export async function syncHolidayToSupabase(holidayId: number): Promise<void> {
       if (error.code !== 'PGRST205') {
         recordSyncLog('hari_libur', 'upsert', false, `Gagal sinkron hari libur: ${error.message}`);
       }
-    } else {
-      recordSyncLog('hari_libur', 'upsert', true, `Hari libur ${row.date} (${row.name}) tersinkron ke Supabase.`);
+      return false;
     }
+
+    db.prepare('UPDATE holidays SET synced_to_supabase = 1 WHERE id = ?').run(holidayId);
+    recordSyncLog('hari_libur', 'upsert', true, `Hari libur ${row.date} (${row.name}) tersinkron ke Supabase.`);
+    return true;
   } catch {
-    // non-blocking
+    return false;
   }
 }
 
-export async function deleteHolidayFromSupabase(date: string): Promise<void> {
-  if (!serverSupabase || !date) return;
+export async function deleteHolidayFromSupabase(date: string): Promise<boolean> {
+  if (!serverSupabase || !date) return false;
   try {
     const { error } = await serverSupabase.from('hari_libur').delete().eq('tanggal', date);
     if (!error) {
       recordSyncLog('hari_libur', 'delete', true, `Hari libur ${date} dihapus dari Supabase.`);
+      return true;
     }
+    return false;
   } catch {
-    // non-blocking
+    return false;
   }
 }
 
-export async function syncSettingsToSupabase(): Promise<void> {
-  if (!serverSupabase) return;
+export async function syncSettingsToSupabase(): Promise<boolean> {
+  if (!serverSupabase) return false;
   try {
     const row = db
-      .prepare('SELECT school_name, check_in_limit, check_out_start, school_days FROM settings WHERE id = 1')
-      .get() as
-      | { school_name: string; check_in_limit: string; check_out_start: string; school_days: string }
-      | undefined;
-    if (!row) return;
-
-    const { error } = await serverSupabase
-      .from('pengaturan')
-      .upsert(
-        {
-          id: 1,
-          nama_sekolah: row.school_name,
-          batas_jam_masuk: row.check_in_limit,
-          mulai_jam_pulang: row.check_out_start,
-          hari_sekolah: row.school_days || '[1,2,3,4,5]',
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'id' }
+      .prepare(
+        'SELECT school_name, school_address, created_by, check_in_limit, check_out_start, school_days FROM settings WHERE id = 1'
       )
+      .get() as
+      | {
+          school_name: string;
+          school_address: string;
+          created_by: string;
+          check_in_limit: string;
+          check_out_start: string;
+          school_days: string;
+        }
+      | undefined;
+    if (!row) return false;
+
+    const basePayload = {
+      id: 1,
+      nama_sekolah: row.school_name,
+      batas_jam_masuk: row.check_in_limit,
+      mulai_jam_pulang: row.check_out_start,
+      hari_sekolah: row.school_days || '[1,2,3,4,5]',
+      updated_at: new Date().toISOString(),
+    };
+
+    const fullPayload = supportsExtendedSettingsCols
+      ? {
+          ...basePayload,
+          alamat_sekolah: row.school_address || '',
+          created_by: row.created_by || 'Tim IT Sekolah',
+        }
+      : basePayload;
+
+    let res = await serverSupabase
+      .from('pengaturan')
+      .upsert(fullPayload, { onConflict: 'id' })
       .select('id');
 
-    if (!error) {
-      recordSyncLog('pengaturan', 'upsert', true, 'Pengaturan jadwal sekolah tersinkron ke Supabase.');
+    if (res.error && supportsExtendedSettingsCols && isExtendedSettingsColError(res.error)) {
+      supportsExtendedSettingsCols = false;
+      res = await serverSupabase
+        .from('pengaturan')
+        .upsert(basePayload, { onConflict: 'id' })
+        .select('id');
     }
+
+    if (res.error) {
+      if (res.error.code !== 'PGRST205') {
+        recordSyncLog('pengaturan', 'upsert', false, `Gagal sinkron pengaturan: ${res.error.message}`);
+      }
+      return false;
+    }
+
+    db.prepare('UPDATE settings SET synced_to_supabase = 1 WHERE id = 1').run();
+    recordSyncLog('pengaturan', 'upsert', true, 'Pengaturan sekolah & jadwal tersinkron ke Supabase.');
+    return true;
   } catch {
-    // non-blocking
+    return false;
   }
 }
 
@@ -1216,8 +1488,8 @@ export async function mirrorAbsensiToSupabase(record: {
   status: string;
   card_issue_reason?: string;
   keterangan?: string;
-}): Promise<void> {
-  if (!serverSupabase) return;
+}): Promise<boolean> {
+  if (!serverSupabase) return false;
   try {
     let targetNisn = record.nisn?.trim() || '';
     if (!targetNisn) {
@@ -1237,7 +1509,6 @@ export async function mirrorAbsensiToSupabase(record: {
       if (typeof sbStu?.id === 'number') {
         supabaseSiswaId = sbStu.id;
       } else {
-        // Auto-create student in Supabase first so FK constraint succeeds
         supabaseSiswaId = await syncStudentToSupabase(record.siswa_id);
       }
     }
@@ -1249,7 +1520,7 @@ export async function mirrorAbsensiToSupabase(record: {
         false,
         `Gagal memetakan siswa NISN ${targetNisn || record.siswa_id} di Supabase.`
       );
-      return;
+      return false;
     }
 
     const payloadFull: Record<string, unknown> = {
@@ -1283,17 +1554,932 @@ export async function mirrorAbsensiToSupabase(record: {
 
     if (result.error) {
       recordSyncLog('absensi', 'upsert', false, `Gagal sinkron absensi ${record.tanggal}: ${result.error.message}`);
-    } else {
-      recordSyncLog(
-        'absensi',
-        'upsert',
-        true,
-        `Absensi NISN ${targetNisn} (${record.tanggal}, ${record.status}) tersinkron ke Supabase.`
-      );
+      return false;
     }
+
+    db.prepare('UPDATE attendance_logs SET synced_to_supabase = 1 WHERE student_id = ? AND date = ?').run(
+      record.siswa_id,
+      record.tanggal
+    );
+    recordSyncLog(
+      'absensi',
+      'upsert',
+      true,
+      `Absensi NISN ${targetNisn} (${record.tanggal}, ${record.status}) tersinkron ke Supabase.`
+    );
+    return true;
   } catch (err) {
     recordSyncLog('absensi', 'upsert', false, err instanceof Error ? err.message : 'Network error');
+    return false;
   }
+}
+
+/**
+ * Flush any local SQLite records marked synced_to_supabase = 0 up to Supabase.
+ */
+export async function pushPendingLocalChangesToSupabase(): Promise<{ pushed: number; failed: number }> {
+  if (!serverSupabase) return { pushed: 0, failed: 0 };
+  let pushed = 0;
+  let failed = 0;
+
+  try {
+    const dirtyUsers = db
+      .prepare('SELECT id FROM users WHERE synced_to_supabase = 0 ORDER BY id ASC')
+      .all() as Array<{ id: number }>;
+    for (const u of dirtyUsers) {
+      if (await syncUserToSupabase(u.id)) pushed++;
+      else failed++;
+    }
+
+    const dirtyClasses = db
+      .prepare('SELECT id FROM classes WHERE synced_to_supabase = 0 ORDER BY id ASC')
+      .all() as Array<{ id: number }>;
+    for (const c of dirtyClasses) {
+      if (await syncClassToSupabase(c.id)) pushed++;
+      else failed++;
+    }
+
+    const dirtyStudents = db
+      .prepare(
+        `SELECT s.id, s.nisn, s.username, s.full_name, s.gender,
+                COALESCE(c.class_name, 'Belum Ada Kelas') as class_name,
+                s.rfid_uid, s.parent_phone, s.password_hash,
+                s.pending_password_hash, s.pending_password_requested_at,
+                s.password_verified_at, s.first_login_at,
+                s.is_active, s.missed_card_count, s.deactivated_reason
+         FROM students s
+         LEFT JOIN classes c ON c.id = s.class_id
+         WHERE s.synced_to_supabase = 0
+         ORDER BY s.id ASC`
+      )
+      .all() as unknown as LocalStudentSyncRow[];
+
+    const CHUNK = 150;
+    const markStuStmt = db.prepare('UPDATE students SET synced_to_supabase = 1 WHERE id = ?');
+    for (let i = 0; i < dirtyStudents.length; i += CHUNK) {
+      const batch = dirtyStudents.slice(i, i + CHUNK);
+      const res = await upsertStudentBatchToSupabase(batch, 'id, nisn');
+      if (res.error) {
+        failed += batch.length;
+      } else {
+        for (const s of batch) {
+          markStuStmt.run(s.id);
+        }
+        pushed += batch.length;
+      }
+    }
+
+    const dirtyAtt = db
+      .prepare(
+        `SELECT al.student_id, s.nisn, al.date, al.check_in_time, al.check_out_time, al.status, al.card_issue_reason, al.notes
+         FROM attendance_logs al
+         JOIN students s ON s.id = al.student_id
+         WHERE al.synced_to_supabase = 0
+         ORDER BY al.date DESC`
+      )
+      .all() as Array<{
+      student_id: number;
+      nisn: string;
+      date: string;
+      check_in_time: string | null;
+      check_out_time: string | null;
+      status: string;
+      card_issue_reason: string;
+      notes: string;
+    }>;
+
+    for (const row of dirtyAtt) {
+      const ok = await mirrorAbsensiToSupabase({
+        siswa_id: row.student_id,
+        nisn: row.nisn,
+        tanggal: row.date,
+        jam_masuk: row.check_in_time,
+        jam_pulang: row.check_out_time,
+        status: row.status,
+        card_issue_reason: row.card_issue_reason,
+        keterangan: row.notes,
+      });
+      if (ok) pushed++;
+      else failed++;
+    }
+
+    const dirtyAnn = db
+      .prepare('SELECT id FROM announcements WHERE synced_to_supabase = 0 ORDER BY id ASC')
+      .all() as Array<{ id: number }>;
+    for (const a of dirtyAnn) {
+      if (await syncAnnouncementToSupabase(a.id)) pushed++;
+      else failed++;
+    }
+
+    const dirtyHol = db
+      .prepare('SELECT id FROM holidays WHERE synced_to_supabase = 0 ORDER BY id ASC')
+      .all() as Array<{ id: number }>;
+    for (const h of dirtyHol) {
+      if (await syncHolidayToSupabase(h.id)) pushed++;
+      else failed++;
+    }
+
+    const dirtySettings = db
+      .prepare('SELECT id FROM settings WHERE id = 1 AND synced_to_supabase = 0')
+      .get() as { id: number } | undefined;
+    if (dirtySettings) {
+      if (await syncSettingsToSupabase()) pushed++;
+      else failed++;
+    }
+  } catch (err) {
+    console.error('[Supabase Flush Error]', err);
+  }
+
+  return { pushed, failed };
+}
+
+export interface SupabasePullResult {
+  ok: boolean;
+  skipped?: boolean;
+  pushed: number;
+  pulled: {
+    users: number;
+    kelas: number;
+    siswa: number;
+    absensi: number;
+    hari_libur: number;
+    pengumuman: number;
+    pengaturan: number;
+  };
+  error?: string;
+}
+
+let lastPullAt = 0;
+let inflightPullPromise: Promise<SupabasePullResult> | null = null;
+
+async function fetchAllRowsPaginated<T>(
+  table: string,
+  columns: string,
+  orderBy: string,
+  pageSize = 1000,
+  maxRows = 25000
+): Promise<{ ok: boolean; rows: T[]; missingTable?: boolean; errorCode?: string; errorMessage?: string }> {
+  if (!serverSupabase) return { ok: false, rows: [] };
+  const allRows: T[] = [];
+  for (let from = 0; from < maxRows; from += pageSize) {
+    const { data, error } = await serverSupabase
+      .from(table)
+      .select(columns)
+      .order(orderBy, { ascending: true })
+      .range(from, from + pageSize - 1);
+
+    if (error) {
+      return {
+        ok: false,
+        rows: allRows,
+        missingTable: error.code === 'PGRST205' || error.code === '42P01',
+        errorCode: error.code,
+        errorMessage: error.message,
+      };
+    }
+    const batch = (data || []) as T[];
+    allRows.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+  return { ok: true, rows: allRows };
+}
+
+async function runBidirectionalSyncCycle(isForced: boolean): Promise<SupabasePullResult> {
+  const emptyCounts = {
+    users: 0,
+    kelas: 0,
+    siswa: 0,
+    absensi: 0,
+    hari_libur: 0,
+    pengumuman: 0,
+    pengaturan: 0,
+  };
+
+  if (!serverSupabase) {
+    return { ok: false, skipped: true, pushed: 0, pulled: emptyCounts };
+  }
+
+  try {
+    // 1. Push any local dirty changes FIRST so offline edits are never lost
+    const { pushed } = await pushPendingLocalChangesToSupabase();
+
+    // 2. Fetch current authoritative state from Supabase
+    const [usersRes, kelasRes, holRes, annRes, setRes] = await Promise.all([
+      fetchAllRowsPaginated<{
+        id: number;
+        name: string;
+        email: string;
+        password_hash: string;
+        role: string;
+        phone?: string | null;
+      }>('users', 'id, name, email, password_hash, role, phone', 'id', 500, 5000),
+      fetchAllRowsPaginated<{
+        id: number;
+        nama_kelas: string;
+        wali_kelas_email?: string | null;
+      }>('kelas', 'id, nama_kelas, wali_kelas_email', 'id', 500, 5000),
+      fetchAllRowsPaginated<{
+        id: number;
+        tanggal: string;
+        nama: string;
+        kategori?: string | null;
+      }>('hari_libur', 'id, tanggal, nama, kategori', 'id', 500, 5000),
+      fetchAllRowsPaginated<{
+        id: number;
+        judul: string;
+        isi: string;
+        kategori?: string | null;
+        aktif?: boolean | null;
+        dibuat_oleh?: string | null;
+        created_at?: string | null;
+        updated_at?: string | null;
+      }>('pengumuman', 'id, judul, isi, kategori, aktif, dibuat_oleh, created_at, updated_at', 'id', 500, 5000),
+      supportsExtendedSettingsCols
+        ? serverSupabase
+            .from('pengaturan')
+            .select('id, nama_sekolah, alamat_sekolah, created_by, batas_jam_masuk, mulai_jam_pulang, hari_sekolah')
+            .eq('id', 1)
+            .maybeSingle()
+        : serverSupabase
+            .from('pengaturan')
+            .select('id, nama_sekolah, batas_jam_masuk, mulai_jam_pulang, hari_sekolah')
+            .eq('id', 1)
+            .maybeSingle(),
+    ]);
+
+    let effectiveSetRes = setRes as {
+      data: {
+        nama_sekolah?: string;
+        alamat_sekolah?: string;
+        created_by?: string;
+        batas_jam_masuk?: string;
+        mulai_jam_pulang?: string;
+        hari_sekolah?: string;
+      } | null;
+      error: { code?: string; message?: string } | null;
+    };
+
+    if (
+      effectiveSetRes.error &&
+      supportsExtendedSettingsCols &&
+      isExtendedSettingsColError(effectiveSetRes.error)
+    ) {
+      supportsExtendedSettingsCols = false;
+      effectiveSetRes = (await serverSupabase
+        .from('pengaturan')
+        .select('id, nama_sekolah, batas_jam_masuk, mulai_jam_pulang, hari_sekolah')
+        .eq('id', 1)
+        .maybeSingle()) as typeof effectiveSetRes;
+    }
+
+    // Fetch siswa with progressive fallback if extended password columns or password_hash are not in Supabase yet
+    type SbStudentRow = {
+      id: number;
+      nisn: string;
+      username?: string | null;
+      nama: string;
+      jenis_kelamin?: string | null;
+      kelas?: string | null;
+      rfid_uid?: string | null;
+      no_hp_ortu?: string | null;
+      password_hash?: string | null;
+      pending_password_hash?: string | null;
+      pending_password_requested_at?: string | null;
+      password_verified_at?: string | null;
+      first_login_at?: string | null;
+      aktif?: boolean | null;
+      kartu_ketinggalan_count?: number | null;
+      alasan_nonaktif?: string | null;
+    };
+
+    let pulledExtendedCols = supportsExtendedStudentCols;
+    let pulledPasswordHash = supportsPasswordHashCol;
+
+    const fullStudentCols =
+      'id, nisn, username, nama, jenis_kelamin, kelas, rfid_uid, no_hp_ortu, password_hash, pending_password_hash, pending_password_requested_at, password_verified_at, first_login_at, aktif, kartu_ketinggalan_count, alasan_nonaktif';
+    const baseWithHashCols =
+      'id, nisn, username, nama, jenis_kelamin, kelas, rfid_uid, no_hp_ortu, password_hash, aktif, kartu_ketinggalan_count, alasan_nonaktif';
+    const minimalStudentCols =
+      'id, nisn, username, nama, jenis_kelamin, kelas, rfid_uid, no_hp_ortu, aktif, kartu_ketinggalan_count, alasan_nonaktif';
+
+    let siswaRes = await fetchAllRowsPaginated<SbStudentRow>(
+      'siswa',
+      pulledExtendedCols ? fullStudentCols : pulledPasswordHash ? baseWithHashCols : minimalStudentCols,
+      'id'
+    );
+
+    if (
+      !siswaRes.ok &&
+      pulledExtendedCols &&
+      isExtendedStudentColError({ code: siswaRes.errorCode, message: siswaRes.errorMessage })
+    ) {
+      supportsExtendedStudentCols = false;
+      pulledExtendedCols = false;
+      siswaRes = await fetchAllRowsPaginated<SbStudentRow>(
+        'siswa',
+        pulledPasswordHash ? baseWithHashCols : minimalStudentCols,
+        'id'
+      );
+    }
+
+    if (
+      !siswaRes.ok &&
+      pulledPasswordHash &&
+      isPasswordHashColError({ code: siswaRes.errorCode, message: siswaRes.errorMessage })
+    ) {
+      supportsPasswordHashCol = false;
+      pulledPasswordHash = false;
+      siswaRes = await fetchAllRowsPaginated<SbStudentRow>('siswa', minimalStudentCols, 'id');
+    }
+
+    // Fetch absensi with progressive fallback for keterangan_kartu
+    type SbAbsensiRow = {
+      id: number;
+      siswa_id: number;
+      tanggal: string;
+      jam_masuk?: string | null;
+      jam_pulang?: string | null;
+      status: string;
+      keterangan_kartu?: string | null;
+      keterangan?: string | null;
+    };
+
+    let absensiRes = await fetchAllRowsPaginated<SbAbsensiRow>(
+      'absensi',
+      'id, siswa_id, tanggal, jam_masuk, jam_pulang, status, keterangan_kartu, keterangan',
+      'id'
+    );
+    if (
+      !absensiRes.ok &&
+      (absensiRes.errorCode === 'PGRST204' ||
+        absensiRes.errorCode === '42703' ||
+        String(absensiRes.errorMessage || '').includes('keterangan_kartu'))
+    ) {
+      absensiRes = await fetchAllRowsPaginated<SbAbsensiRow>(
+        'absensi',
+        'id, siswa_id, tanggal, jam_masuk, jam_pulang, status, keterangan',
+        'id'
+      );
+    }
+
+    const pulled = { ...emptyCounts };
+    let settingsOrHolidaysMutated = false;
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // A. Users
+      const emailToLocalUserId = new Map<string, number>();
+      if (usersRes.ok) {
+        const localUsers = db
+          .prepare('SELECT id, email, name, role, phone, synced_to_supabase FROM users')
+          .all() as Array<{
+          id: number;
+          email: string;
+          name: string;
+          role: string;
+          phone: string;
+          synced_to_supabase: number;
+        }>;
+        const localByEmail = new Map(localUsers.map((u) => [u.email.trim().toLowerCase(), u]));
+        const sbEmailSet = new Set<string>();
+
+        const insertUserStmt = db.prepare(
+          'INSERT INTO users (name, email, password_hash, role, phone, synced_to_supabase) VALUES (?, ?, ?, ?, ?, 1)'
+        );
+        const updateUserStmt = db.prepare(
+          'UPDATE users SET name = ?, email = ?, password_hash = ?, role = ?, phone = ?, synced_to_supabase = 1 WHERE id = ?'
+        );
+
+        for (const su of usersRes.rows) {
+          const cleanEmail = String(su.email || '').trim().toLowerCase();
+          if (!cleanEmail || typeof su.password_hash !== 'string' || !su.password_hash) continue;
+          sbEmailSet.add(cleanEmail);
+          const role = su.role === 'admin' || su.role === 'piket' ? su.role : 'teacher';
+          const name = String(su.name || cleanEmail);
+          const phone = String(su.phone || '');
+
+          const existing = localByEmail.get(cleanEmail);
+          if (!existing) {
+            const info = insertUserStmt.run(name, cleanEmail, su.password_hash, role, phone);
+            emailToLocalUserId.set(cleanEmail, Number(info.lastInsertRowid));
+            pulled.users++;
+          } else {
+            emailToLocalUserId.set(cleanEmail, existing.id);
+            if (existing.synced_to_supabase === 1) {
+              updateUserStmt.run(name, cleanEmail, su.password_hash, role, phone, existing.id);
+            }
+          }
+        }
+
+        // Prune ONLY synced users that were deleted remotely (only if Supabase actually has >= 1 user)
+        if (usersRes.rows.length > 0) {
+          const delUserStmt = db.prepare('DELETE FROM users WHERE id = ? AND synced_to_supabase = 1');
+          for (const lu of localUsers) {
+            if (lu.synced_to_supabase === 1 && !sbEmailSet.has(lu.email.trim().toLowerCase())) {
+              delUserStmt.run(lu.id);
+            }
+          }
+        }
+      } else {
+        const localUsers = db.prepare('SELECT id, email FROM users').all() as Array<{ id: number; email: string }>;
+        for (const lu of localUsers) {
+          emailToLocalUserId.set(lu.email.trim().toLowerCase(), lu.id);
+        }
+      }
+
+      // B. Settings (pengaturan)
+      if (!effectiveSetRes.error && effectiveSetRes.data) {
+        const sbSet = effectiveSetRes.data;
+        const localSet = db
+          .prepare(
+            'SELECT school_name, school_address, created_by, check_in_limit, check_out_start, school_days, synced_to_supabase FROM settings WHERE id = 1'
+          )
+          .get() as
+          | {
+              school_name: string;
+              school_address: string;
+              created_by: string;
+              check_in_limit: string;
+              check_out_start: string;
+              school_days: string;
+              synced_to_supabase: number;
+            }
+          | undefined;
+
+        if (localSet && localSet.synced_to_supabase === 1) {
+          const nextName = String(sbSet.nama_sekolah || localSet.school_name);
+          const nextAddress =
+            typeof sbSet.alamat_sekolah === 'string' && sbSet.alamat_sekolah.trim().length > 0
+              ? sbSet.alamat_sekolah.trim()
+              : localSet.school_address;
+          const nextCreatedBy =
+            typeof sbSet.created_by === 'string' && sbSet.created_by.trim().length > 0
+              ? sbSet.created_by.trim()
+              : localSet.created_by;
+          const nextIn = String(sbSet.batas_jam_masuk || localSet.check_in_limit);
+          const nextOut = String(sbSet.mulai_jam_pulang || localSet.check_out_start);
+          const nextDays = String(sbSet.hari_sekolah || localSet.school_days || '[1,2,3,4,5]');
+          if (
+            nextName !== localSet.school_name ||
+            nextAddress !== localSet.school_address ||
+            nextCreatedBy !== localSet.created_by ||
+            nextIn !== localSet.check_in_limit ||
+            nextOut !== localSet.check_out_start ||
+            nextDays !== localSet.school_days
+          ) {
+            db.prepare(
+              'UPDATE settings SET school_name = ?, school_address = ?, created_by = ?, check_in_limit = ?, check_out_start = ?, school_days = ?, synced_to_supabase = 1 WHERE id = 1'
+            ).run(nextName, nextAddress, nextCreatedBy, nextIn, nextOut, nextDays);
+            pulled.pengaturan = 1;
+            settingsOrHolidaysMutated = true;
+          }
+        }
+      }
+
+      // C. Classes (kelas)
+      const classLowerToLocalId = new Map<string, number>();
+      if (kelasRes.ok) {
+        const localClasses = db
+          .prepare('SELECT id, class_name, homeroom_teacher_id, synced_to_supabase FROM classes')
+          .all() as Array<{
+          id: number;
+          class_name: string;
+          homeroom_teacher_id: number | null;
+          synced_to_supabase: number;
+        }>;
+        const localByLower = new Map(localClasses.map((c) => [c.class_name.trim().toLowerCase(), c]));
+        const sbClassSet = new Set<string>();
+
+        const insertClsStmt = db.prepare(
+          'INSERT INTO classes (class_name, homeroom_teacher_id, synced_to_supabase) VALUES (?, ?, 1)'
+        );
+        const updateClsStmt = db.prepare(
+          'UPDATE classes SET class_name = ?, homeroom_teacher_id = ?, synced_to_supabase = 1 WHERE id = ?'
+        );
+
+        for (const sc of kelasRes.rows) {
+          const clsName = String(sc.nama_kelas || '').trim();
+          if (!clsName) continue;
+          const lower = clsName.toLowerCase();
+          sbClassSet.add(lower);
+
+          const waliEmail = sc.wali_kelas_email ? String(sc.wali_kelas_email).trim().toLowerCase() : '';
+          const teacherId = waliEmail ? (emailToLocalUserId.get(waliEmail) ?? null) : null;
+
+          const existing = localByLower.get(lower);
+          if (!existing) {
+            const info = insertClsStmt.run(clsName, teacherId);
+            classLowerToLocalId.set(lower, Number(info.lastInsertRowid));
+            pulled.kelas++;
+          } else {
+            classLowerToLocalId.set(lower, existing.id);
+            if (existing.synced_to_supabase === 1) {
+              updateClsStmt.run(clsName, teacherId, existing.id);
+            }
+          }
+        }
+
+        const delClsStmt = db.prepare('DELETE FROM classes WHERE id = ? AND synced_to_supabase = 1');
+        for (const lc of localClasses) {
+          if (lc.synced_to_supabase === 1 && !sbClassSet.has(lc.class_name.trim().toLowerCase())) {
+            delClsStmt.run(lc.id);
+          }
+        }
+      } else {
+        const localClasses = db.prepare('SELECT id, class_name FROM classes').all() as Array<{
+          id: number;
+          class_name: string;
+        }>;
+        for (const lc of localClasses) {
+          classLowerToLocalId.set(lc.class_name.trim().toLowerCase(), lc.id);
+        }
+      }
+
+      // D. Students (siswa)
+      const sbSiswaIdToLocalId = new Map<number, number>();
+      if (siswaRes.ok) {
+        const localStudents = db
+          .prepare('SELECT id, nisn, username, rfid_uid, synced_to_supabase FROM students')
+          .all() as Array<{
+          id: number;
+          nisn: string;
+          username: string | null;
+          rfid_uid: string | null;
+          synced_to_supabase: number;
+        }>;
+        const localByNisn = new Map(localStudents.map((s) => [s.nisn.trim(), s]));
+        const sbNisnSet = new Set<string>();
+
+        const insertStuStmt = db.prepare(
+          `INSERT INTO students (
+             nisn, username, full_name, gender, class_id, rfid_uid, parent_phone,
+             password_hash, pending_password_hash, pending_password_requested_at,
+             password_verified_at, first_login_at, is_active, missed_card_count,
+             deactivated_reason, synced_to_supabase
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+        );
+        const clearDupRfidStmt = db.prepare(
+          'UPDATE students SET rfid_uid = NULL WHERE UPPER(rfid_uid) = ? AND id != ?'
+        );
+        const clearDupUsernameStmt = db.prepare(
+          'UPDATE students SET username = nisn WHERE LOWER(username) = ? AND id != ?'
+        );
+        const insertMissingClsStmt = db.prepare(
+          'INSERT INTO classes (class_name, homeroom_teacher_id, synced_to_supabase) VALUES (?, NULL, 0)'
+        );
+
+        for (const ss of siswaRes.rows) {
+          const nisn = String(ss.nisn || '').trim();
+          if (!nisn) continue;
+          sbNisnSet.add(nisn);
+
+          const username = String(ss.username || '').trim() || nisn;
+          const fullName = String(ss.nama || nisn).trim();
+          const gender = String(ss.jenis_kelamin || '').toUpperCase() === 'P' ? 'P' : 'L';
+          const kelasName = String(ss.kelas || '').trim();
+          let classId: number | null = null;
+          if (kelasName && kelasName.toLowerCase() !== 'belum ada kelas') {
+            classId = classLowerToLocalId.get(kelasName.toLowerCase()) ?? null;
+            if (!classId) {
+              const createdCls = insertMissingClsStmt.run(kelasName);
+              classId = Number(createdCls.lastInsertRowid);
+              classLowerToLocalId.set(kelasName.toLowerCase(), classId);
+            }
+          }
+
+          const rawRfid = ss.rfid_uid ? String(ss.rfid_uid).trim().toUpperCase() : '';
+          const rfidUid = rawRfid.length > 0 ? rawRfid : null;
+          const parentPhone = String(ss.no_hp_ortu || '');
+          const isActive = ss.aktif === false ? 0 : 1;
+          const missedCount = Number(ss.kartu_ketinggalan_count ?? 0);
+          const deactivatedReason = String(ss.alasan_nonaktif || '');
+
+          const existing = localByNisn.get(nisn);
+          const excludeId = existing ? existing.id : -1;
+
+          // Clear stale RFID / username uniqueness collisions cleanly before writing
+          if (rfidUid) {
+            clearDupRfidStmt.run(rfidUid, excludeId);
+          }
+          clearDupUsernameStmt.run(username.toLowerCase(), excludeId);
+
+          if (!existing) {
+            const info = insertStuStmt.run(
+              nisn,
+              username,
+              fullName,
+              gender,
+              classId,
+              rfidUid,
+              parentPhone,
+              pulledPasswordHash ? (ss.password_hash ?? null) : null,
+              pulledExtendedCols ? (ss.pending_password_hash ?? null) : null,
+              pulledExtendedCols ? (ss.pending_password_requested_at ?? null) : null,
+              pulledExtendedCols ? (ss.password_verified_at ?? null) : null,
+              pulledExtendedCols ? (ss.first_login_at ?? null) : null,
+              isActive,
+              missedCount,
+              deactivatedReason
+            );
+            sbSiswaIdToLocalId.set(ss.id, Number(info.lastInsertRowid));
+            pulled.siswa++;
+          } else {
+            sbSiswaIdToLocalId.set(ss.id, existing.id);
+            if (existing.synced_to_supabase === 1) {
+              const setClauses = [
+                'username = ?',
+                'full_name = ?',
+                'gender = ?',
+                'class_id = ?',
+                'rfid_uid = ?',
+                'parent_phone = ?',
+                'is_active = ?',
+                'missed_card_count = ?',
+                'deactivated_reason = ?',
+                'synced_to_supabase = 1',
+              ];
+              const setParams: Array<string | number | null> = [
+                username,
+                fullName,
+                gender,
+                classId,
+                rfidUid,
+                parentPhone,
+                isActive,
+                missedCount,
+                deactivatedReason,
+              ];
+
+              if (pulledPasswordHash) {
+                setClauses.push('password_hash = ?');
+                setParams.push(ss.password_hash ?? null);
+              }
+              if (pulledExtendedCols) {
+                setClauses.push(
+                  'pending_password_hash = ?',
+                  'pending_password_requested_at = ?',
+                  'password_verified_at = ?',
+                  'first_login_at = ?'
+                );
+                setParams.push(
+                  ss.pending_password_hash ?? null,
+                  ss.pending_password_requested_at ?? null,
+                  ss.password_verified_at ?? null,
+                  ss.first_login_at ?? null
+                );
+              }
+
+              setParams.push(existing.id);
+              db.prepare(`UPDATE students SET ${setClauses.join(', ')} WHERE id = ?`).run(...setParams);
+            }
+          }
+        }
+
+        // Prune ONLY students previously synced with Supabase that were deleted remotely
+        const delStuStmt = db.prepare('DELETE FROM students WHERE id = ? AND synced_to_supabase = 1');
+        for (const ls of localStudents) {
+          if (ls.synced_to_supabase === 1 && !sbNisnSet.has(ls.nisn.trim())) {
+            delStuStmt.run(ls.id);
+          }
+        }
+      }
+
+      // E. Attendance Logs (absensi)
+      if (absensiRes.ok && sbSiswaIdToLocalId.size > 0) {
+        const localAttRows = db
+          .prepare('SELECT id, student_id, date, synced_to_supabase FROM attendance_logs')
+          .all() as Array<{ id: number; student_id: number; date: string; synced_to_supabase: number }>;
+        const localAttMap = new Map(localAttRows.map((a) => [`${a.student_id}:${a.date}`, a]));
+        const sbAttKeys = new Set<string>();
+
+        const insertAttStmt = db.prepare(
+          `INSERT INTO attendance_logs (
+             student_id, date, check_in_time, check_out_time, status,
+             card_issue_reason, notes, is_locked, synced_to_supabase, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, datetime('now'))`
+        );
+        const updateAttStmt = db.prepare(
+          `UPDATE attendance_logs
+           SET check_in_time = ?, check_out_time = ?, status = ?,
+               card_issue_reason = ?, notes = ?, synced_to_supabase = 1
+           WHERE id = ? AND synced_to_supabase = 1`
+        );
+
+        const validStatuses = new Set(['hadir', 'terlambat', 'izin', 'sakit', 'alpa']);
+
+        for (const sa of absensiRes.rows) {
+          const localStudentId = sbSiswaIdToLocalId.get(Number(sa.siswa_id));
+          if (!localStudentId) continue;
+          const tanggal = String(sa.tanggal || '').trim();
+          const status = String(sa.status || '').trim();
+          if (!tanggal || !validStatuses.has(status)) continue;
+
+          const key = `${localStudentId}:${tanggal}`;
+          sbAttKeys.add(key);
+
+          const checkIn = sa.jam_masuk ? String(sa.jam_masuk) : null;
+          const checkOut = sa.jam_pulang ? String(sa.jam_pulang) : null;
+          const cardIssueReason =
+            sa.keterangan_kartu === 'kartu_hilang' || sa.keterangan_kartu === 'kartu_ketinggalan'
+              ? sa.keterangan_kartu
+              : '';
+          const notes = String(sa.keterangan || '');
+
+          const existing = localAttMap.get(key);
+          if (!existing) {
+            insertAttStmt.run(localStudentId, tanggal, checkIn, checkOut, status, cardIssueReason, notes);
+            pulled.absensi++;
+          } else if (existing.synced_to_supabase === 1) {
+            updateAttStmt.run(checkIn, checkOut, status, cardIssueReason, notes, existing.id);
+          }
+        }
+
+        const delAttStmt = db.prepare('DELETE FROM attendance_logs WHERE id = ? AND synced_to_supabase = 1');
+        for (const la of localAttRows) {
+          if (la.synced_to_supabase === 1 && !sbAttKeys.has(`${la.student_id}:${la.date}`)) {
+            delAttStmt.run(la.id);
+          }
+        }
+      }
+
+      // F. Holidays (hari_libur)
+      if (holRes.ok) {
+        const localHol = db
+          .prepare('SELECT id, date, synced_to_supabase FROM holidays')
+          .all() as Array<{ id: number; date: string; synced_to_supabase: number }>;
+        const localByDate = new Map(localHol.map((h) => [h.date, h]));
+        const sbDateSet = new Set<string>();
+
+        const insertHolStmt = db.prepare(
+          'INSERT INTO holidays (date, name, category, synced_to_supabase) VALUES (?, ?, ?, 1)'
+        );
+        const updateHolStmt = db.prepare(
+          'UPDATE holidays SET name = ?, category = ?, synced_to_supabase = 1 WHERE id = ? AND synced_to_supabase = 1'
+        );
+
+        for (const sh of holRes.rows) {
+          const dt = String(sh.tanggal || '').trim();
+          const nm = String(sh.nama || '').trim();
+          if (!dt || !nm) continue;
+          sbDateSet.add(dt);
+          const cat =
+            sh.kategori === 'nasional' || sh.kategori === 'sekolah' || sh.kategori === 'dapodik'
+              ? sh.kategori
+              : 'dapodik';
+
+          const existing = localByDate.get(dt);
+          if (!existing) {
+            insertHolStmt.run(dt, nm, cat);
+            pulled.hari_libur++;
+            settingsOrHolidaysMutated = true;
+          } else if (existing.synced_to_supabase === 1) {
+            updateHolStmt.run(nm, cat, existing.id);
+            settingsOrHolidaysMutated = true;
+          }
+        }
+
+        const delHolStmt = db.prepare('DELETE FROM holidays WHERE id = ? AND synced_to_supabase = 1');
+        for (const lh of localHol) {
+          if (lh.synced_to_supabase === 1 && !sbDateSet.has(lh.date)) {
+            delHolStmt.run(lh.id);
+            settingsOrHolidaysMutated = true;
+          }
+        }
+      }
+
+      // G. Announcements (pengumuman)
+      if (annRes.ok) {
+        const localAnn = db
+          .prepare('SELECT id, synced_to_supabase FROM announcements')
+          .all() as Array<{ id: number; synced_to_supabase: number }>;
+        const localById = new Map(localAnn.map((a) => [a.id, a]));
+        const sbIdSet = new Set<number>();
+
+        const insertAnnStmt = db.prepare(
+          `INSERT INTO announcements (
+             id, title, content, category, is_active, created_by_name, created_at, updated_at, synced_to_supabase
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
+        );
+        const updateAnnStmt = db.prepare(
+          `UPDATE announcements
+           SET title = ?, content = ?, category = ?, is_active = ?, created_by_name = ?, synced_to_supabase = 1
+           WHERE id = ? AND synced_to_supabase = 1`
+        );
+
+        const nowInfo = getJakartaDateTime();
+        const fallbackStamp = `${nowInfo.date} ${nowInfo.time}`;
+
+        for (const sa of annRes.rows) {
+          const id = Number(sa.id);
+          if (!Number.isInteger(id) || id <= 0) continue;
+          sbIdSet.add(id);
+
+          const title = String(sa.judul || '').trim();
+          const content = String(sa.isi || '').trim();
+          if (!title || !content) continue;
+          const category = ['umum', 'penting', 'akademik', 'kegiatan'].includes(String(sa.kategori || ''))
+            ? String(sa.kategori)
+            : 'umum';
+          const isActive = sa.aktif === false ? 0 : 1;
+          const author = String(sa.dibuat_oleh || 'Administrator');
+          const createdAt = sa.created_at ? String(sa.created_at) : fallbackStamp;
+          const updatedAt = sa.updated_at ? String(sa.updated_at) : createdAt;
+
+          const existing = localById.get(id);
+          if (!existing) {
+            insertAnnStmt.run(id, title, content, category, isActive, author, createdAt, updatedAt);
+            pulled.pengumuman++;
+          } else if (existing.synced_to_supabase === 1) {
+            updateAnnStmt.run(title, content, category, isActive, author, existing.id);
+          }
+        }
+
+        const delAnnStmt = db.prepare('DELETE FROM announcements WHERE id = ? AND synced_to_supabase = 1');
+        for (const la of localAnn) {
+          if (la.synced_to_supabase === 1 && !sbIdSet.has(la.id)) {
+            delAnnStmt.run(la.id);
+          }
+        }
+      }
+
+      db.exec('COMMIT');
+    } catch (txErr) {
+      db.exec('ROLLBACK');
+      throw txErr;
+    }
+
+    if (settingsOrHolidaysMutated) {
+      invalidateScheduleCache();
+    }
+
+    lastPullAt = Date.now();
+    const totalPulled =
+      pulled.users +
+      pulled.kelas +
+      pulled.siswa +
+      pulled.absensi +
+      pulled.hari_libur +
+      pulled.pengumuman +
+      pulled.pengaturan;
+
+    if (isForced || totalPulled > 0 || pushed > 0) {
+      recordSyncLog(
+        'all',
+        'pull',
+        true,
+        `Sinkron otomatis: ${totalPulled} data baru ditarik dari Supabase, ${pushed} perubahan lokal dikirim.`
+      );
+    }
+
+    return { ok: true, pushed, pulled };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Sync error';
+    recordSyncLog('all', 'pull', false, `Gagal sinkron otomatis dari Supabase: ${msg}`);
+    return { ok: false, pushed: 0, pulled: emptyCounts, error: msg };
+  }
+}
+
+/**
+ * Bidirectional sync: pushes any unsynced local changes to Supabase and pulls latest data into local SQLite.
+ * Safe to call repeatedly across startup, logins, and reads via built-in coalescing & throttling.
+ */
+export async function syncFromSupabaseToLocal(options?: {
+  force?: boolean;
+  throttleMs?: number;
+}): Promise<SupabasePullResult> {
+  const emptyCounts = {
+    users: 0,
+    kelas: 0,
+    siswa: 0,
+    absensi: 0,
+    hari_libur: 0,
+    pengumuman: 0,
+    pengaturan: 0,
+  };
+
+  if (!serverSupabase) {
+    return { ok: false, skipped: true, pushed: 0, pulled: emptyCounts };
+  }
+
+  const force = Boolean(options?.force);
+  const throttleMs = options?.throttleMs ?? 0;
+
+  if (!force && throttleMs > 0 && lastPullAt > 0 && Date.now() - lastPullAt < throttleMs) {
+    return { ok: true, skipped: true, pushed: 0, pulled: emptyCounts };
+  }
+
+  if (inflightPullPromise) {
+    const firstResult = await inflightPullPromise;
+    if (!force) {
+      return firstResult;
+    }
+  }
+
+  inflightPullPromise = runBidirectionalSyncCycle(force).finally(() => {
+    inflightPullPromise = null;
+  });
+
+  return inflightPullPromise;
 }
 
 export interface SupabaseMigrationOptions {
@@ -1361,8 +2547,9 @@ export async function migrateInitialDataToSupabase(
   // 1. Migrate Staff Users
   if (includeUsers) {
     const localUsers = db
-      .prepare('SELECT name, email, password_hash, role, phone FROM users ORDER BY id ASC')
+      .prepare('SELECT id, name, email, password_hash, role, phone FROM users ORDER BY id ASC')
       .all() as Array<{
+      id: number;
       name: string;
       email: string;
       password_hash: string;
@@ -1406,6 +2593,7 @@ export async function migrateInitialDataToSupabase(
         };
       }
 
+      db.exec('UPDATE users SET synced_to_supabase = 1');
       migrated.users = localUsers.length;
       for (const u of localUsers) {
         usersList.push({ name: u.name, email: u.email, role: u.role });
@@ -1417,12 +2605,12 @@ export async function migrateInitialDataToSupabase(
   if (includeClasses) {
     const localClasses = db
       .prepare(
-        `SELECT c.class_name, u.email as homeroom_email
+        `SELECT c.id, c.class_name, u.email as homeroom_email
          FROM classes c
          LEFT JOIN users u ON u.id = c.homeroom_teacher_id
          ORDER BY c.class_name ASC`
       )
-      .all() as Array<{ class_name: string; homeroom_email: string | null }>;
+      .all() as Array<{ id: number; class_name: string; homeroom_email: string | null }>;
 
     if (localClasses.length > 0) {
       const { error } = await serverSupabase
@@ -1443,6 +2631,7 @@ export async function migrateInitialDataToSupabase(
           warnings.push(`Migrasi tabel kelas gagal: ${error.message}`);
         }
       } else {
+        db.exec('UPDATE classes SET synced_to_supabase = 1');
         migrated.kelas = localClasses.length;
       }
     }
@@ -1456,52 +2645,20 @@ export async function migrateInitialDataToSupabase(
         `SELECT s.id, s.nisn, s.username, s.full_name, s.gender,
                 COALESCE(c.class_name, 'Belum Ada Kelas') as class_name,
                 s.rfid_uid, s.parent_phone, s.password_hash,
+                s.pending_password_hash, s.pending_password_requested_at,
+                s.password_verified_at, s.first_login_at,
                 s.is_active, s.missed_card_count, s.deactivated_reason
          FROM students s
          LEFT JOIN classes c ON c.id = s.class_id
          ORDER BY s.id ASC`
       )
-      .all() as Array<{
-      id: number;
-      nisn: string;
-      username: string | null;
-      full_name: string;
-      gender: string;
-      class_name: string;
-      rfid_uid: string | null;
-      parent_phone: string;
-      password_hash: string | null;
-      is_active: number;
-      missed_card_count: number;
-      deactivated_reason: string;
-    }>;
+      .all() as unknown as LocalStudentSyncRow[];
 
-    let supportsPasswordHash = true;
     const CHUNK = 150;
+    const markStuStmt = db.prepare('UPDATE students SET synced_to_supabase = 1 WHERE id = ?');
     for (let i = 0; i < localStudents.length; i += CHUNK) {
       const batch = localStudents.slice(i, i + CHUNK);
-      let res = await serverSupabase
-        .from('siswa')
-        .upsert(
-          batch.map((s) => buildSupabaseStudentPayload(s, supportsPasswordHash)),
-          { onConflict: 'nisn' }
-        )
-        .select('id, nisn');
-
-      if (
-        res.error &&
-        supportsPasswordHash &&
-        (res.error.code === 'PGRST204' || res.error.message.includes('password_hash'))
-      ) {
-        supportsPasswordHash = false;
-        res = await serverSupabase
-          .from('siswa')
-          .upsert(
-            batch.map((s) => buildSupabaseStudentPayload(s, false)),
-            { onConflict: 'nisn' }
-          )
-          .select('id, nisn');
-      }
+      const res = await upsertStudentBatchToSupabase(batch, 'id, nisn');
 
       if (res.error) {
         if (isMissingTableError(res.error.code)) {
@@ -1512,9 +2669,12 @@ export async function migrateInitialDataToSupabase(
         break;
       }
 
+      for (const s of batch) {
+        markStuStmt.run(s.id);
+      }
       migrated.siswa += batch.length;
       if (Array.isArray(res.data)) {
-        for (const row of res.data) {
+        for (const row of res.data as Array<{ id?: number; nisn?: string }>) {
           if (typeof row.id === 'number' && typeof row.nisn === 'string') {
             nisnToSupabaseId.set(row.nisn, row.id);
           }
@@ -1564,6 +2724,7 @@ export async function migrateInitialDataToSupabase(
           warnings.push(`Migrasi pengumuman gagal: ${error.message}`);
         }
       } else {
+        db.exec('UPDATE announcements SET synced_to_supabase = 1');
         migrated.pengumuman = localAnnouncements.length;
       }
     }
@@ -1573,13 +2734,14 @@ export async function migrateInitialDataToSupabase(
   if (includeAttendance) {
     const localLogs = db
       .prepare(
-        `SELECT s.nisn, al.date, al.check_in_time, al.check_out_time, al.status, al.notes, al.card_issue_reason
+        `SELECT al.id as log_id, s.nisn, al.date, al.check_in_time, al.check_out_time, al.status, al.notes, al.card_issue_reason
          FROM attendance_logs al
          JOIN students s ON s.id = al.student_id
          WHERE al.date >= date('now', '-31 days')
          ORDER BY al.date DESC`
       )
       .all() as Array<{
+      log_id: number;
       nisn: string;
       date: string;
       check_in_time: string | null;
@@ -1596,23 +2758,27 @@ export async function migrateInitialDataToSupabase(
         const supabaseSiswaId = nisnToSupabaseId.get(log.nisn);
         if (!supabaseSiswaId) return null;
         return {
-          siswa_id: supabaseSiswaId,
-          tanggal: log.date,
-          jam_masuk: log.check_in_time || null,
-          jam_pulang: log.check_out_time || null,
-          status: log.status,
-          keterangan_kartu: log.card_issue_reason || '',
-          keterangan: log.notes || '',
-          updated_at: new Date().toISOString(),
+          log_id: log.log_id,
+          payload: {
+            siswa_id: supabaseSiswaId,
+            tanggal: log.date,
+            jam_masuk: log.check_in_time || null,
+            jam_pulang: log.check_out_time || null,
+            status: log.status,
+            keterangan_kartu: log.card_issue_reason || '',
+            keterangan: log.notes || '',
+            updated_at: new Date().toISOString(),
+          },
         };
       })
       .filter((row): row is NonNullable<typeof row> => row !== null);
 
+    const markAttStmt = db.prepare('UPDATE attendance_logs SET synced_to_supabase = 1 WHERE id = ?');
     for (let i = 0; i < mappedFull.length; i += CHUNK) {
       const batch = mappedFull.slice(i, i + CHUNK);
       const payload = supportsCardCol
-        ? batch
-        : batch.map(({ keterangan_kartu: _drop, ...rest }) => rest);
+        ? batch.map((b) => b.payload)
+        : batch.map(({ payload: { keterangan_kartu: _drop, ...rest } }) => rest);
 
       let res = await serverSupabase
         .from('absensi')
@@ -1625,7 +2791,7 @@ export async function migrateInitialDataToSupabase(
         (res.error.code === 'PGRST204' || res.error.message.includes('keterangan_kartu'))
       ) {
         supportsCardCol = false;
-        const stripped = batch.map(({ keterangan_kartu: _drop, ...rest }) => rest);
+        const stripped = batch.map(({ payload: { keterangan_kartu: _drop, ...rest } }) => rest);
         res = await serverSupabase
           .from('absensi')
           .upsert(stripped, { onConflict: 'siswa_id,tanggal' })
@@ -1639,6 +2805,9 @@ export async function migrateInitialDataToSupabase(
           warnings.push(`Batch migrasi absensi gagal: ${res.error.message}`);
         }
         break;
+      }
+      for (const b of batch) {
+        markAttStmt.run(b.log_id);
       }
       migrated.absensi += batch.length;
     }
@@ -1670,6 +2839,7 @@ export async function migrateInitialDataToSupabase(
           warnings.push(`Migrasi hari libur gagal: ${error.message}`);
         }
       } else {
+        db.exec('UPDATE holidays SET synced_to_supabase = 1');
         migrated.hari_libur = localHol.length;
       }
     }
@@ -1678,34 +2848,58 @@ export async function migrateInitialDataToSupabase(
   // 7. Migrate Settings -> public.pengaturan
   if (includeSettings) {
     const localSet = db
-      .prepare('SELECT school_name, check_in_limit, check_out_start, school_days FROM settings WHERE id = 1')
+      .prepare(
+        'SELECT school_name, school_address, created_by, check_in_limit, check_out_start, school_days FROM settings WHERE id = 1'
+      )
       .get() as
-      | { school_name: string; check_in_limit: string; check_out_start: string; school_days: string }
+      | {
+          school_name: string;
+          school_address: string;
+          created_by: string;
+          check_in_limit: string;
+          check_out_start: string;
+          school_days: string;
+        }
       | undefined;
 
     if (localSet) {
-      const { error } = await serverSupabase
+      const baseSetPayload = {
+        id: 1,
+        nama_sekolah: localSet.school_name,
+        batas_jam_masuk: localSet.check_in_limit,
+        mulai_jam_pulang: localSet.check_out_start,
+        hari_sekolah: localSet.school_days || '[1,2,3,4,5]',
+        updated_at: new Date().toISOString(),
+      };
+      const fullSetPayload = supportsExtendedSettingsCols
+        ? {
+            ...baseSetPayload,
+            alamat_sekolah: localSet.school_address || '',
+            created_by: localSet.created_by || 'Tim IT Sekolah',
+          }
+        : baseSetPayload;
+
+      let res = await serverSupabase
         .from('pengaturan')
-        .upsert(
-          {
-            id: 1,
-            nama_sekolah: localSet.school_name,
-            batas_jam_masuk: localSet.check_in_limit,
-            mulai_jam_pulang: localSet.check_out_start,
-            hari_sekolah: localSet.school_days || '[1,2,3,4,5]',
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'id' }
-        )
+        .upsert(fullSetPayload, { onConflict: 'id' })
         .select('id');
 
-      if (error) {
-        if (isMissingTableError(error.code)) {
+      if (res.error && supportsExtendedSettingsCols && isExtendedSettingsColError(res.error)) {
+        supportsExtendedSettingsCols = false;
+        res = await serverSupabase
+          .from('pengaturan')
+          .upsert(baseSetPayload, { onConflict: 'id' })
+          .select('id');
+      }
+
+      if (res.error) {
+        if (isMissingTableError(res.error.code)) {
           warnings.push('Tabel "pengaturan" belum dibuat di Supabase — jalankan "Buat / Update Tabel Otomatis".');
         } else {
-          warnings.push(`Migrasi pengaturan gagal: ${error.message}`);
+          warnings.push(`Migrasi pengaturan gagal: ${res.error.message}`);
         }
       } else {
+        db.exec('UPDATE settings SET synced_to_supabase = 1 WHERE id = 1');
         migrated.pengaturan = 1;
       }
     }
@@ -1735,3 +2929,123 @@ export async function migrateInitialDataToSupabase(
     warnings,
   };
 }
+
+export interface ResetLogsAndHistoryOptions {
+  resetAttendanceLogs?: boolean;
+  resetTapEvents?: boolean;
+  resetSyncLogs?: boolean;
+  scope?: 'all' | 'today';
+}
+
+export interface ResetLogsAndHistoryResult {
+  ok: boolean;
+  message: string;
+  scope: 'all' | 'today';
+  deleted: {
+    localAttendanceLogs: number;
+    supabaseAbsensi: number;
+    localTapEvents: number;
+    syncActivityLogs: number;
+  };
+  warnings: string[];
+}
+
+export async function resetLogsAndHistoryInSupabase(
+  options: ResetLogsAndHistoryOptions
+): Promise<ResetLogsAndHistoryResult> {
+  const resetAttendanceLogs = Boolean(options.resetAttendanceLogs);
+  const resetTapEvents = Boolean(options.resetTapEvents);
+  const resetSyncLogs = Boolean(options.resetSyncLogs);
+  const scope: 'all' | 'today' = options.scope === 'today' ? 'today' : 'all';
+  const { date: todayDate } = getJakartaDateTime();
+
+  const deleted = {
+    localAttendanceLogs: 0,
+    supabaseAbsensi: 0,
+    localTapEvents: 0,
+    syncActivityLogs: 0,
+  };
+  const warnings: string[] = [];
+
+  if (resetAttendanceLogs) {
+    if (scope === 'today') {
+      const info = db.prepare('DELETE FROM attendance_logs WHERE date = ?').run(todayDate);
+      deleted.localAttendanceLogs = Number(info.changes) || 0;
+    } else {
+      const info = db.prepare('DELETE FROM attendance_logs').run();
+      deleted.localAttendanceLogs = Number(info.changes) || 0;
+    }
+
+    if (serverSupabase) {
+      try {
+        const query =
+          scope === 'today'
+            ? serverSupabase.from('absensi').delete({ count: 'exact' }).eq('tanggal', todayDate)
+            : serverSupabase.from('absensi').delete({ count: 'exact' }).gte('id', 0);
+        const { count, error } = await query;
+        if (error) {
+          if (error.code !== 'PGRST205' && error.code !== '42P01') {
+            warnings.push(`Gagal mereset tabel public.absensi di Supabase: ${error.message}`);
+          }
+        } else {
+          deleted.supabaseAbsensi = count ?? 0;
+        }
+      } catch (err) {
+        warnings.push(
+          `Koneksi ke Supabase gagal saat mereset public.absensi: ${err instanceof Error ? err.message : 'Unknown error'}`
+        );
+      }
+    }
+  }
+
+  if (resetTapEvents) {
+    if (scope === 'today') {
+      const info = db.prepare('DELETE FROM tap_events WHERE tap_date = ?').run(todayDate);
+      deleted.localTapEvents = Number(info.changes) || 0;
+    } else {
+      const info = db.prepare('DELETE FROM tap_events').run();
+      deleted.localTapEvents = Number(info.changes) || 0;
+    }
+  }
+
+  if (resetSyncLogs) {
+    deleted.syncActivityLogs = recentSyncLogs.length;
+    recentSyncLogs.length = 0;
+  } else if (resetAttendanceLogs || resetTapEvents) {
+    const scopeLabel = scope === 'today' ? `hari ini (${todayDate})` : 'seluruh periode';
+    recordSyncLog(
+      resetAttendanceLogs ? 'absensi' : 'tap_events',
+      'delete',
+      warnings.length === 0,
+      `Reset riwayat (${scopeLabel}): ${deleted.localAttendanceLogs} log absensi lokal, ${deleted.supabaseAbsensi} baris Supabase, ${deleted.localTapEvents} log tap RFID.`
+    );
+  }
+
+  const parts: string[] = [];
+  if (resetAttendanceLogs) {
+    parts.push(
+      `${deleted.localAttendanceLogs} riwayat absensi aplikasi & ${deleted.supabaseAbsensi} baris public.absensi Supabase`
+    );
+  }
+  if (resetTapEvents) {
+    parts.push(`${deleted.localTapEvents} log tap kartu RFID`);
+  }
+  if (resetSyncLogs) {
+    parts.push(`${deleted.syncActivityLogs} log aktivitas sinkronisasi`);
+  }
+
+  const scopeDesc = scope === 'today' ? `untuk hari ini (${todayDate})` : 'untuk seluruh periode';
+  const summaryMessage =
+    parts.length > 0
+      ? `Reset data log & riwayat berhasil ${scopeDesc}: ${parts.join(', ')} telah dibersihkan.`
+      : 'Tidak ada kategori log yang dipilih untuk direset.';
+
+  return {
+    ok: warnings.length === 0,
+    message: summaryMessage,
+    scope,
+    deleted,
+    warnings,
+  };
+}
+

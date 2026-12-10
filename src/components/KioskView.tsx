@@ -168,6 +168,7 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
     time?: string;
     attendance_status?: string;
     rfid_uid?: string;
+    late_detail?: string | null;
   } | null>(null);
 
   // Paginated absent students state
@@ -361,6 +362,7 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
         class_name?: string;
         time?: string;
         attendance_status?: string;
+        late_detail?: string | null;
       };
 
       setLastFeedback({ ...json, rfid_uid: cleaned });
@@ -496,6 +498,7 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
                 time: tap.tap_time,
                 attendance_status: tap.attendance_status,
                 rfid_uid: tap.rfid_uid,
+                late_detail: tap.late_detail ?? null,
               });
               if (clearFeedbackTimerRef.current) {
                 window.clearTimeout(clearFeedbackTimerRef.current);
@@ -823,7 +826,14 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
                         {lastFeedback.attendance_status &&
                           lastFeedback.attendance_status !== 'unknown' &&
                           lastFeedback.attendance_status !== 'libur' && (
-                            <StatusTag status={lastFeedback.attendance_status} />
+                            <StatusTag
+                              status={lastFeedback.attendance_status}
+                              lateDetail={
+                                lastFeedback.attendance_status === 'terlambat'
+                                  ? lastFeedback.late_detail
+                                  : null
+                              }
+                            />
                           )}
                         <button
                           type="button"
@@ -919,7 +929,12 @@ export function KioskView({ operator, onBackToDashboard, onLogout }: KioskViewPr
                             {ev.tap_time}
                           </span>
                           {ev.attendance_status !== 'unknown' && ev.attendance_status !== 'libur' && (
-                            <StatusTag status={ev.attendance_status} />
+                            <StatusTag
+                              status={ev.attendance_status}
+                              lateDetail={
+                                ev.attendance_status === 'terlambat' ? ev.late_detail : null
+                              }
+                            />
                           )}
                         </div>
                       </div>

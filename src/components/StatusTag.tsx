@@ -3,9 +3,10 @@ import { AlertTriangle, CheckCircle2, Clock, FileText, HeartPulse, XCircle } fro
 interface StatusTagProps {
   status: string;
   theme?: 'light' | 'dark';
+  lateDetail?: string | null;
 }
 
-export function StatusTag({ status, theme = 'light' }: StatusTagProps) {
+export function StatusTag({ status, theme = 'light', lateDetail }: StatusTagProps) {
   const normalized = status.toLowerCase();
   const isDark = theme === 'dark';
 
@@ -33,7 +34,7 @@ export function StatusTag({ status, theme = 'light' }: StatusTagProps) {
           }`}
         >
           <Clock className="h-3.5 w-3.5 shrink-0" />
-          Terlambat
+          <span>{lateDetail ? `Terlambat (${lateDetail})` : 'Terlambat'}</span>
         </span>
       );
     case 'izin':

@@ -5,8 +5,14 @@ import type { AppSettings, HolidayItem } from '../types';
 import { ConfirmModal } from './ConfirmModal';
 import { SettingsSkeleton } from './Skeleton';
 
+export interface SchoolSettingsMeta {
+  school_name: string;
+  school_address?: string;
+  created_by?: string;
+}
+
 interface SettingsViewProps {
-  onSettingsUpdated: (schoolName: string) => void;
+  onSettingsUpdated: (meta: SchoolSettingsMeta) => void;
 }
 
 const WEEKDAYS: Array<{ day: number; label: string }> = [
@@ -27,6 +33,10 @@ const CATEGORY_LABEL: Record<HolidayItem['category'], string> = {
 
 export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
   const [schoolName, setSchoolName] = useState('SMAN 1 Lumbung');
+  const [schoolAddress, setSchoolAddress] = useState(
+    'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258'
+  );
+  const [createdBy, setCreatedBy] = useState('Tim IT Sekolah');
   const [checkInLimit, setCheckInLimit] = useState('07:15');
   const [checkOutStart, setCheckOutStart] = useState('14:00');
   const [schoolDays, setSchoolDays] = useState<number[]>([1, 2, 3, 4, 5]);
@@ -55,6 +65,11 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
     try {
       const res = await apiFetch<AppSettings>('/api/settings');
       setSchoolName(res.school_name);
+      setSchoolAddress(
+        res.school_address ??
+          'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258'
+      );
+      setCreatedBy(res.created_by ?? 'Tim IT Sekolah');
       setCheckInLimit(res.check_in_limit);
       setCheckOutStart(res.check_out_start);
       setSchoolDays(Array.isArray(res.school_days) ? res.school_days : [1, 2, 3, 4, 5]);
@@ -88,13 +103,19 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
         method: 'PUT',
         body: JSON.stringify({
           school_name: schoolName.trim(),
+          school_address: schoolAddress.trim(),
+          created_by: createdBy.trim(),
           check_in_limit: checkInLimit,
           check_out_start: checkOutStart,
           school_days: schoolDays,
         }),
       });
-      onSettingsUpdated(res.school_name);
-      setMessage('Pengaturan jam absensi dan jadwal hari sekolah Dapodik berhasil disimpan.');
+      onSettingsUpdated({
+        school_name: res.school_name,
+        school_address: res.school_address,
+        created_by: res.created_by,
+      });
+      setMessage('Pengaturan identitas sekolah, jam absensi, dan jadwal Dapodik berhasil disimpan.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan.');
     } finally {
@@ -244,6 +265,42 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm text-slate-900 focus:border-sky-500 focus:outline-none"
               />
               <p className="mt-1 text-[11px] text-slate-500">Tap kedua setelah jam ini tercatat Jam Pulang.</p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="set-address">
+                Alamat Sekolah
+              </label>
+              <input
+                id="set-address"
+                type="text"
+                maxLength={300}
+                value={schoolAddress}
+                onChange={(e) => setSchoolAddress(e.target.value)}
+                placeholder="Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-slate-500">Ditampilkan pada judul dan footer halaman login.</p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="set-created-by">
+                Footer Login (Created by)
+              </label>
+              <input
+                id="set-created-by"
+                type="text"
+                maxLength={120}
+                value={createdBy}
+                onChange={(e) => setCreatedBy(e.target.value)}
+                placeholder="Misal: Tim IT Sekolah"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-slate-500">
+                Ditampilkan sebagai teks &ldquo;Created by ...&rdquo; pada footer halaman login.
+              </p>
             </div>
           </div>
         </div>

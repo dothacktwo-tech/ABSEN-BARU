@@ -12,24 +12,28 @@ import {
   type StaffRole,
 } from '../auth.ts';
 import {
+  buildAttendanceNotesWithLate,
+  computeLateDetail,
   countEffectiveSchoolDays,
   db,
   DEFAULT_MENU_CONFIG,
+  findAndDeactivateExpiredPasswordStudents,
+  getCheckInLimitSetting,
   getDayStatus,
   getJakartaDateTime,
   getSchoolDays,
   hashPassword,
   invalidateScheduleCache,
+  STUDENT_PASSWORD_DEADLINE_MS,
   verifyPassword,
+  withLateInfo,
   type MenuItemConfig,
 } from '../db.ts';
 import {
   checkRateLimit,
-  createCaptchaChallenge,
   createRateLimitMiddleware,
   getClientIp,
   resetRateLimit,
-  verifyCaptchaChallenge,
 } from '../security.ts';
 import {
   deleteAnnouncementFromSupabase,
@@ -44,9 +48,12 @@ import {
   migrateInitialDataToSupabase,
   mirrorAbsensiToSupabase,
   pingSupabaseHealth,
+  pushPendingLocalChangesToSupabase,
+  resetLogsAndHistoryInSupabase,
   serverSupabase,
   syncAnnouncementToSupabase,
   syncClassToSupabase,
+  syncFromSupabaseToLocal,
   syncHolidayToSupabase,
   syncSettingsToSupabase,
   syncStudentToSupabase,
@@ -56,6 +63,14 @@ import { broadcastEvent } from '../ws.ts';
 import { getActiveDeviceToken } from './rfid.ts';
 
 export const apiRouter = Router();
+
+function enforceExpiredPasswordDeadlinesWithSync(studentId?: number, force = false): number[] {
+  const deactivatedIds = findAndDeactivateExpiredPasswordStudents({ studentId, force });
+  for (const id of deactivatedIds) {
+    void syncStudentToSupabase(id);
+  }
+  return deactivatedIds;
+}
 
 // Lightweight keep-alive endpoint for cron-job health checks (Supabase SELECT id FROM siswa LIMIT 1)
 apiRouter.get('/health', async (_req, res) => {
@@ -139,15 +154,23 @@ function buildPaginationMeta(page: number, limit: number, total: number) {
 // ==========================================
 // 1. AUTH & FIRST-RUN BOOTSTRAP
 // ==========================================
-apiRouter.get('/auth/status', (_req, res) => {
-  const settings = db.prepare('SELECT school_name FROM settings WHERE id = 1').get() as
-    | { school_name: string }
-    | undefined;
+apiRouter.get('/auth/status', async (_req, res) => {
+  await Promise.race([
+    syncFromSupabaseToLocal({ throttleMs: 12_000 }).catch(() => {}),
+    new Promise((resolve) => setTimeout(resolve, 1500)),
+  ]);
+  const settings = db
+    .prepare('SELECT school_name, school_address, created_by FROM settings WHERE id = 1')
+    .get() as { school_name: string; school_address?: string; created_by?: string } | undefined;
   const isProduction = process.env.NODE_ENV === 'production';
   res.json({
     needsSetup: false,
     demoEnabled: !isProduction && process.env.ENABLE_DEMO_LOGIN === 'true',
     schoolName: settings?.school_name || 'SMAN 1 Lumbung',
+    schoolAddress:
+      settings?.school_address ||
+      'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258',
+    createdBy: settings?.created_by || 'Tim IT Sekolah',
   });
 });
 
@@ -157,83 +180,24 @@ apiRouter.post('/auth/refresh', requireAnyAuth, (req: AuthRequest, res) => {
     res.status(401).json({ error: 'Sesi tidak ditemukan.' });
     return;
   }
-  const token = signSessionToken(req.user);
-  res.json({ token, user: req.user });
-});
-
-apiRouter.post('/auth/demo', (req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  if (process.env.NODE_ENV === 'production' || process.env.ENABLE_DEMO_LOGIN !== 'true') {
-    res.status(403).json({ error: 'Mode demo dinonaktifkan oleh server.' });
-    return;
-  }
-
-  const rawRole = req.body?.role;
-  const targetRole: StaffRole =
-    rawRole === 'teacher' || rawRole === 'piket' ? rawRole : 'admin';
-
-  const demoProfiles: Record<StaffRole, { name: string; email: string; role: StaffRole; phone: string }> = {
-    admin: {
-      name: 'Admin Demo',
-      email: 'demo.admin@sman1lumbung.sch.id',
-      role: 'admin',
-      phone: '081223344550',
-    },
-    piket: {
-      name: 'Hendri Pratama, S.Pd (Guru Piket)',
-      email: 'demo.piket@sman1lumbung.sch.id',
-      role: 'piket',
-      phone: '081223344559',
-    },
-    teacher: {
-      name: 'Budi Santoso, S.Pd (Wali Kelas)',
-      email: 'demo.guru@sman1lumbung.sch.id',
-      role: 'teacher',
-      phone: '081223344551',
-    },
-  };
-
-  for (const key of ['admin', 'piket', 'teacher'] as const) {
-    const profile = demoProfiles[key];
-    const existing = db
-      .prepare('SELECT id, phone FROM users WHERE LOWER(email) = ?')
-      .get(profile.email) as { id: number; phone: string } | undefined;
-
-    if (!existing) {
-      const randomSecret = crypto.randomBytes(24).toString('hex');
-      const inserted = db
-        .prepare('INSERT INTO users (name, email, password_hash, role, phone) VALUES (?, ?, ?, ?, ?)')
-        .run(profile.name, profile.email, hashPassword(randomSecret), profile.role, profile.phone);
-
-      if (profile.role === 'teacher') {
-        db.prepare(
-          "UPDATE classes SET homeroom_teacher_id = ? WHERE class_name = 'X IPA 1' AND homeroom_teacher_id IS NULL"
-        ).run(Number(inserted.lastInsertRowid));
-      }
-    } else if (!existing.phone && profile.phone) {
-      db.prepare('UPDATE users SET phone = ? WHERE id = ?').run(profile.phone, existing.id);
+  if (req.user.role === 'student') {
+    enforceExpiredPasswordDeadlinesWithSync(req.user.id, true);
+    const stuRow = db
+      .prepare("SELECT is_active, COALESCE(deactivated_reason, '') AS deactivated_reason FROM students WHERE id = ?")
+      .get(req.user.id) as { is_active: number; deactivated_reason: string } | undefined;
+    if (!stuRow || stuRow.is_active === 0) {
+      res.status(403).json({
+        error:
+          stuRow?.deactivated_reason === 'auto_password_expired'
+            ? 'Akun siswa dinonaktifkan otomatis karena melewati batas 2x24 jam penggantian password awal. Hubungi Admin.'
+            : 'Akun siswa Anda sedang dinonaktifkan oleh admin.',
+        accountDeactivated: true,
+      });
+      return;
     }
   }
-
-  const activeProfile = demoProfiles[targetRole];
-  const userRow = db
-    .prepare('SELECT id, name, email, role FROM users WHERE LOWER(email) = ?')
-    .get(activeProfile.email) as unknown as AuthUser;
-
-  const token = signSessionToken(userRow);
-  res.json({ token, user: userRow });
-});
-
-const captchaIssueLimiter = createRateLimitMiddleware({
-  namespace: 'captcha-issue',
-  maxAttempts: 60,
-  windowMs: 10 * 60 * 1000,
-  message: 'Terlalu banyak permintaan kode captcha.',
-});
-
-apiRouter.get('/auth/captcha', captchaIssueLimiter, (_req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  res.json(createCaptchaChallenge());
+  const token = signSessionToken(req.user);
+  res.json({ token, user: req.user });
 });
 
 apiRouter.post('/auth/setup', authSetupLimiter, (_req, res) => {
@@ -245,15 +209,21 @@ apiRouter.post('/auth/setup', authSetupLimiter, (_req, res) => {
 
 apiRouter.post('/auth/login', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const rawLoginId =
+    typeof req.body?.username === 'string' && req.body.username.trim().length > 0
+      ? req.body.username.trim()
+      : typeof req.body?.email === 'string'
+        ? req.body.email.trim()
+        : '';
+  const loginId = rawLoginId.toLowerCase();
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-  if (!email || !password) {
-    res.status(400).json({ error: 'Email dan password wajib diisi.' });
+  if (!loginId || !password) {
+    res.status(400).json({ error: 'Username / email dan password wajib diisi.' });
     return;
   }
 
-  const rlKey = `${getClientIp(req)}:${email}`;
+  const rlKey = `${getClientIp(req)}:${loginId}`;
   const verdict = checkRateLimit('staff-login', rlKey, 15, 10 * 60 * 1000);
   if (!verdict.allowed) {
     res.setHeader('Retry-After', String(verdict.retryAfterSec));
@@ -263,47 +233,92 @@ apiRouter.post('/auth/login', async (req, res) => {
     return;
   }
 
-  const captchaCheck = verifyCaptchaChallenge(req.body?.captchaId, req.body?.captchaAnswer);
-  if (!captchaCheck.valid) {
-    res.status(400).json({ error: captchaCheck.error, captchaInvalid: true });
-    return;
-  }
+  await syncFromSupabaseToLocal({ throttleMs: 5_000 }).catch(() => {});
 
   let row = db
     .prepare('SELECT id, name, email, password_hash, role FROM users WHERE LOWER(email) = ?')
-    .get(email) as (AuthUser & { password_hash: string }) | undefined;
+    .get(loginId) as (AuthUser & { password_hash: string }) | undefined;
+
+  // Allow signing in without @domain when a unique account matches the local-part prefix
+  if (!row && !loginId.includes('@')) {
+    const prefixMatches = db
+      .prepare(
+        `SELECT id, name, email, password_hash, role
+         FROM users
+         WHERE LOWER(substr(email, 1, CASE WHEN instr(email, '@') > 0 THEN instr(email, '@') - 1 ELSE length(email) END)) = ?`
+      )
+      .all(loginId) as unknown as Array<AuthUser & { password_hash: string }>;
+    if (prefixMatches.length === 1) {
+      row = prefixMatches[0];
+    }
+  }
 
   // Keep user role/credentials aligned with Supabase `users` if edited directly in Supabase
   if (serverSupabase) {
     try {
-      const { data: sbUser } = await serverSupabase
-        .from('users')
-        .select('name, email, password_hash, role, phone')
-        .ilike('email', email)
-        .maybeSingle();
+      let sbUser: {
+        name: string;
+        email: string;
+        password_hash: string;
+        role: string;
+        phone: string | null;
+      } | null = null;
+
+      if (row) {
+        const { data } = await serverSupabase
+          .from('users')
+          .select('name, email, password_hash, role, phone')
+          .eq('email', row.email.toLowerCase())
+          .maybeSingle();
+        sbUser = data ?? null;
+      } else {
+        const { data: allSbUsers } = await serverSupabase
+          .from('users')
+          .select('name, email, password_hash, role, phone')
+          .limit(500);
+        if (Array.isArray(allSbUsers)) {
+          const exactSb = allSbUsers.find(
+            (u) => String(u.email || '').trim().toLowerCase() === loginId
+          );
+          if (exactSb) {
+            sbUser = exactSb;
+          } else if (!loginId.includes('@')) {
+            const prefixSb = allSbUsers.filter((u) => {
+              const e = String(u.email || '').trim().toLowerCase();
+              const atIdx = e.indexOf('@');
+              const localPart = atIdx > 0 ? e.slice(0, atIdx) : e;
+              return localPart === loginId;
+            });
+            if (prefixSb.length === 1) {
+              sbUser = prefixSb[0];
+            }
+          }
+        }
+      }
 
       if (sbUser && typeof sbUser.password_hash === 'string') {
         const sbRole: StaffRole =
           sbUser.role === 'admin' || sbUser.role === 'piket' ? sbUser.role : 'teacher';
+        const sbEmailClean = String(sbUser.email || loginId).trim().toLowerCase();
         if (!row) {
           const inserted = db
-            .prepare('INSERT INTO users (name, email, password_hash, role, phone) VALUES (?, ?, ?, ?, ?)')
+            .prepare('INSERT INTO users (name, email, password_hash, role, phone, synced_to_supabase) VALUES (?, ?, ?, ?, ?, 1)')
             .run(
-              String(sbUser.name || email),
-              String(sbUser.email || email).toLowerCase(),
+              String(sbUser.name || sbEmailClean),
+              sbEmailClean,
               sbUser.password_hash,
               sbRole,
               String(sbUser.phone || '')
             );
           row = {
             id: Number(inserted.lastInsertRowid),
-            name: String(sbUser.name || email),
-            email: String(sbUser.email || email).toLowerCase(),
+            name: String(sbUser.name || sbEmailClean),
+            email: sbEmailClean,
             password_hash: sbUser.password_hash,
             role: sbRole,
           };
         } else if (row.role !== sbRole) {
-          db.prepare('UPDATE users SET role = ? WHERE id = ?').run(sbRole, row.id);
+          db.prepare('UPDATE users SET role = ?, synced_to_supabase = 1 WHERE id = ?').run(sbRole, row.id);
           row = { ...row, role: sbRole };
         }
       }
@@ -313,7 +328,7 @@ apiRouter.post('/auth/login', async (req, res) => {
   }
 
   if (!row || !verifyPassword(password, row.password_hash)) {
-    res.status(401).json({ error: 'Email atau password salah.' });
+    res.status(401).json({ error: 'Username / email atau password salah.' });
     return;
   }
 
@@ -385,7 +400,7 @@ function getRunningPeriodRange(
   return { startDate: `${wy}-${wm}-${wd}`, endDate: todayStr, label: 'Minggu Berjalan' };
 }
 
-apiRouter.post('/auth/student-login', (req, res) => {
+apiRouter.post('/auth/student-login', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const rawLoginId =
     typeof req.body?.username === 'string' && req.body.username.trim().length > 0
@@ -410,17 +425,13 @@ apiRouter.post('/auth/student-login', (req, res) => {
     return;
   }
 
-  const captchaCheck = verifyCaptchaChallenge(req.body?.captchaId, req.body?.captchaAnswer);
-  if (!captchaCheck.valid) {
-    res.status(400).json({ error: captchaCheck.error, captchaInvalid: true });
-    return;
-  }
+  await syncFromSupabaseToLocal({ throttleMs: 5_000 }).catch(() => {});
 
   const row = db
     .prepare(
       `SELECT s.id, s.nisn, COALESCE(NULLIF(s.username, ''), s.nisn) AS username,
               s.full_name, s.gender, s.class_id, s.rfid_uid,
-              s.password_hash, s.pending_password_hash, s.is_active,
+              s.password_hash, s.pending_password_hash, s.first_login_at, s.is_active,
               COALESCE(s.deactivated_reason, '') AS deactivated_reason,
               COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name
        FROM students s
@@ -439,6 +450,7 @@ apiRouter.post('/auth/student-login', (req, res) => {
         rfid_uid: string | null;
         password_hash: string | null;
         pending_password_hash: string | null;
+        first_login_at: string | null;
         is_active: number;
         deactivated_reason: string;
         class_name: string;
@@ -450,11 +462,20 @@ apiRouter.post('/auth/student-login', (req, res) => {
     return;
   }
 
+  // Enforce 48h password change deadline before admitting login
+  const newlyExpired = enforceExpiredPasswordDeadlinesWithSync(row.id, true);
+  if (newlyExpired.length > 0) {
+    row.is_active = 0;
+    row.deactivated_reason = 'auto_password_expired';
+  }
+
   if (row.is_active === 0) {
     const msg =
       row.deactivated_reason === 'auto_missed_card'
         ? 'Akun siswa dinonaktifkan otomatis oleh sistem karena 3x tidak tap kartu RFID (kartu ketinggalan). Silakan hubungi admin untuk mengaktifkan kembali.'
-        : 'Akun siswa Anda sedang dinonaktifkan oleh admin. Silakan hubungi admin untuk mengaktifkan kembali.';
+        : row.deactivated_reason === 'auto_password_expired'
+          ? 'Akun siswa dinonaktifkan otomatis oleh sistem karena belum melakukan penggantian password awal dalam batas waktu 2x24 jam. Silakan hubungi admin untuk mengaktifkan kembali.'
+          : 'Akun siswa Anda sedang dinonaktifkan oleh admin. Silakan hubungi admin untuk mengaktifkan kembali.';
     res.status(403).json({ error: msg });
     return;
   }
@@ -476,6 +497,19 @@ apiRouter.post('/auth/student-login', (req, res) => {
   }
 
   resetRateLimit('student-login', rlKey);
+
+  // Record first login timestamp if still on default NISN password so 2x24h countdown starts
+  if (!row.password_hash && !row.pending_password_hash && !row.first_login_at) {
+    const firstLoginIso = new Date().toISOString();
+    db.prepare(
+      'UPDATE students SET first_login_at = ?, synced_to_supabase = 0 WHERE id = ? AND first_login_at IS NULL'
+    ).run(firstLoginIso, row.id);
+    row.first_login_at = firstLoginIso;
+    await Promise.race([
+      syncStudentToSupabase(row.id),
+      new Promise((resolve) => setTimeout(resolve, 2000)),
+    ]).catch(() => {});
+  }
 
   const user: AuthUser = {
     id: row.id,
@@ -649,7 +683,8 @@ const studentRankingCache = new Map<
   { versionKey: string; expiresAt: number; rankedList: CachedRankedStudent[] }
 >();
 
-apiRouter.get('/student/dashboard', requireStudent, (req: AuthRequest, res) => {
+apiRouter.get('/student/dashboard', requireStudent, async (req: AuthRequest, res) => {
+  await syncFromSupabaseToLocal({ throttleMs: 15_000 }).catch(() => {});
   const currentStudent = req.user!;
   const rawPeriod = typeof req.query.period === 'string' ? req.query.period : 'monthly';
   const period: 'daily' | 'weekly' | 'monthly' =
@@ -680,17 +715,50 @@ apiRouter.get('/student/dashboard', requireStudent, (req: AuthRequest, res) => {
     .get() as
     | { school_name: string; check_in_limit: string; check_out_start: string; school_days: string }
     | undefined;
+  enforceExpiredPasswordDeadlinesWithSync(currentStudent.id, true);
+
   const pwPendingRow = db
     .prepare(
-      'SELECT pending_password_hash, pending_password_requested_at, COALESCE(missed_card_count, 0) AS missed_card_count FROM students WHERE id = ?'
+      `SELECT password_hash, pending_password_hash, pending_password_requested_at,
+              first_login_at, is_active, COALESCE(deactivated_reason, '') AS deactivated_reason,
+              COALESCE(missed_card_count, 0) AS missed_card_count
+       FROM students WHERE id = ?`
     )
     .get(currentStudent.id) as
     | {
+        password_hash: string | null;
         pending_password_hash: string | null;
         pending_password_requested_at: string | null;
+        first_login_at: string | null;
+        is_active: number;
+        deactivated_reason: string;
         missed_card_count: number;
       }
     | undefined;
+
+  if (!pwPendingRow || pwPendingRow.is_active === 0) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(403).json({
+      error:
+        pwPendingRow?.deactivated_reason === 'auto_password_expired'
+          ? 'Akun siswa dinonaktifkan otomatis karena belum mengganti password awal dalam 2x24 jam. Hubungi Admin untuk mengaktifkan kembali.'
+          : 'Akun siswa Anda sedang dinonaktifkan oleh admin.',
+      accountDeactivated: true,
+      deactivatedReason: pwPendingRow?.deactivated_reason || '',
+    });
+    return;
+  }
+
+  // Ensure first_login_at is populated if student is on default password
+  if (!pwPendingRow.password_hash && !pwPendingRow.pending_password_hash && !pwPendingRow.first_login_at) {
+    const firstIso = new Date().toISOString();
+    db.prepare(
+      'UPDATE students SET first_login_at = ?, synced_to_supabase = 0 WHERE id = ? AND first_login_at IS NULL'
+    ).run(firstIso, currentStudent.id);
+    pwPendingRow.first_login_at = firstIso;
+    void syncStudentToSupabase(currentStudent.id);
+  }
+
   const annFp = db
     .prepare(
       `SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS last_upd
@@ -716,9 +784,11 @@ apiRouter.get('/student/dashboard', requireStudent, (req: AuthRequest, res) => {
     settingsFp?.school_name || '',
     settingsFp?.check_in_limit || '',
     settingsFp?.check_out_start || '',
-    pwPendingRow?.pending_password_hash ? '1' : '0',
-    pwPendingRow?.pending_password_requested_at || '',
-    Number(pwPendingRow?.missed_card_count ?? 0),
+    pwPendingRow.password_hash ? '1' : '0',
+    pwPendingRow.pending_password_hash ? '1' : '0',
+    pwPendingRow.pending_password_requested_at || '',
+    pwPendingRow.first_login_at || '',
+    Number(pwPendingRow.missed_card_count ?? 0),
     annFp.cnt,
     annFp.last_upd,
   ].join('|');
@@ -756,8 +826,10 @@ apiRouter.get('/student/dashboard', requireStudent, (req: AuthRequest, res) => {
     notes: string;
   }>;
 
-  const logByDate = new Map(myPeriodLogs.map((l) => [l.date, l]));
-  // Reuse today's log directly from myPeriodLogs (today is always inside [startDate, endDate])
+  const checkInLimit = settingsFp?.check_in_limit || '07:15';
+  const enrichedPeriodLogs = myPeriodLogs.map((l) => withLateInfo(l, checkInLimit));
+  const logByDate = new Map(enrichedPeriodLogs.map((l) => [l.date, l]));
+  // Reuse today's log directly from enrichedPeriodLogs (today is always inside [startDate, endDate])
   const todayLog = logByDate.get(today) ?? null;
 
   let myHadir = 0;
@@ -815,8 +887,10 @@ apiRouter.get('/student/dashboard', requireStudent, (req: AuthRequest, res) => {
   }
 
   // Return all running-period logs (<= 31 rows) when all=1 so client paginates in localStorage with 0 extra requests
-  const totalMyLogs = myPeriodLogs.length;
-  const responseLogs = returnAllLogs ? myPeriodLogs : myPeriodLogs.slice(offset, offset + limit);
+  const totalMyLogs = enrichedPeriodLogs.length;
+  const responseLogs = returnAllLogs
+    ? enrichedPeriodLogs
+    : enrichedPeriodLogs.slice(offset, offset + limit);
 
   // Shared server-side ranking cache so hundreds of concurrent students share 1 DB aggregation
   const rankingCacheKey = `${period}:${startDate}:${endDate}`;
@@ -946,9 +1020,16 @@ apiRouter.get('/student/dashboard', requireStudent, (req: AuthRequest, res) => {
       class_name: currentStudent.class_name || 'Belum Ada Kelas',
       gender: currentStudent.gender || 'L',
       rfid_uid: currentStudent.rfid_uid ?? null,
-      missed_card_count: Number(pwPendingRow?.missed_card_count ?? 0),
-      pending_password_change: Boolean(pwPendingRow?.pending_password_hash),
-      pending_password_requested_at: pwPendingRow?.pending_password_requested_at ?? null,
+      missed_card_count: Number(pwPendingRow.missed_card_count ?? 0),
+      pending_password_change: Boolean(pwPendingRow.pending_password_hash),
+      pending_password_requested_at: pwPendingRow.pending_password_requested_at ?? null,
+      password_change_required: !pwPendingRow.password_hash && !pwPendingRow.pending_password_hash,
+      first_login_at: pwPendingRow.first_login_at ?? null,
+      password_change_deadline_at:
+        !pwPendingRow.password_hash && !pwPendingRow.pending_password_hash && pwPendingRow.first_login_at
+          ? new Date(Date.parse(pwPendingRow.first_login_at) + STUDENT_PASSWORD_DEADLINE_MS).toISOString()
+          : null,
+      password_change_total_ms: STUDENT_PASSWORD_DEADLINE_MS,
     },
     period: {
       type: period,
@@ -1015,7 +1096,7 @@ function validateStrongStudentPassword(password: string): string | null {
   return null;
 }
 
-apiRouter.put('/student/password', requireStudent, studentPasswordLimiter, (req: AuthRequest, res) => {
+apiRouter.put('/student/password', requireStudent, studentPasswordLimiter, async (req: AuthRequest, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const currentStudent = req.user!;
   const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
@@ -1037,12 +1118,26 @@ apiRouter.put('/student/password', requireStudent, studentPasswordLimiter, (req:
     return;
   }
 
+  enforceExpiredPasswordDeadlinesWithSync(currentStudent.id, true);
+
   const row = db
-    .prepare('SELECT id, nisn, password_hash FROM students WHERE id = ?')
-    .get(currentStudent.id) as { id: number; nisn: string; password_hash: string | null } | undefined;
+    .prepare('SELECT id, nisn, password_hash, is_active, deactivated_reason FROM students WHERE id = ?')
+    .get(currentStudent.id) as
+    | { id: number; nisn: string; password_hash: string | null; is_active: number; deactivated_reason: string }
+    | undefined;
 
   if (!row) {
     res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+    return;
+  }
+
+  if (row.is_active === 0) {
+    res.status(403).json({
+      error:
+        row.deactivated_reason === 'auto_password_expired'
+          ? 'Akun siswa dinonaktifkan otomatis karena melewati batas waktu 2x24 jam penggantian password awal. Hubungi Admin.'
+          : 'Akun siswa Anda sedang dinonaktifkan oleh admin.',
+    });
     return;
   }
 
@@ -1060,8 +1155,10 @@ apiRouter.put('/student/password', requireStudent, studentPasswordLimiter, (req:
 
   // Store ONLY as hashed pending password until Admin verifies; active password_hash stays unchanged
   db.prepare(
-    'UPDATE students SET pending_password_hash = ?, pending_password_requested_at = ? WHERE id = ?'
+    'UPDATE students SET pending_password_hash = ?, pending_password_requested_at = ?, synced_to_supabase = 0 WHERE id = ?'
   ).run(hashPassword(newPassword), requestedAt, row.id);
+
+  await syncStudentToSupabase(row.id).catch(() => {});
 
   res.json({
     pending: true,
@@ -1074,7 +1171,8 @@ apiRouter.put('/student/password', requireStudent, studentPasswordLimiter, (req:
 // ==========================================
 // 1B. KIOSK STATUS & ABSENT LIST (ADMIN & GURU PIKET ONLY)
 // ==========================================
-apiRouter.get('/kiosk/status', requireAuth, requireRoles('admin', 'piket'), (_req, res) => {
+apiRouter.get('/kiosk/status', requireAuth, requireRoles('admin', 'piket'), async (_req, res) => {
+  await syncFromSupabaseToLocal({ throttleMs: 15_000 }).catch(() => {});
   const { date, time } = getJakartaDateTime();
   const settings = db
     .prepare('SELECT school_name, check_in_limit, check_out_start FROM settings WHERE id = 1')
@@ -1107,7 +1205,7 @@ apiRouter.get('/kiosk/status', requireAuth, requireRoles('admin', 'piket'), (_re
   const belumAbsen = Math.max(0, totalStudents - recordedCount);
 
   // Strictly latest 15 tap history entries for Kiosk display
-  const recentTaps = db
+  const rawRecentTaps = db
     .prepare(
       `SELECT id, student_name, class_name, action, status, attendance_status, message, tap_time
        FROM tap_events
@@ -1115,7 +1213,33 @@ apiRouter.get('/kiosk/status', requireAuth, requireRoles('admin', 'piket'), (_re
        ORDER BY id DESC
        LIMIT 15`
     )
-    .all(date);
+    .all(date) as Array<{
+    id: number;
+    student_name: string;
+    class_name: string;
+    action: string;
+    status: string;
+    attendance_status: string;
+    message: string;
+    tap_time: string;
+  }>;
+
+  const kioskCheckInLimit = settings?.check_in_limit || '07:15';
+  const recentTaps = rawRecentTaps.map((ev) => {
+    const lateInfo =
+      ev.action === 'check_in' && ev.attendance_status === 'terlambat'
+        ? computeLateDetail(ev.tap_time, kioskCheckInLimit)
+        : null;
+    return {
+      ...ev,
+      late_minutes: lateInfo?.lateMinutes ?? null,
+      late_detail: lateInfo?.lateDetail ?? null,
+      message:
+        lateInfo && !ev.message.includes(lateInfo.lateDetail) && !ev.message.includes('(')
+          ? `${ev.message} (${lateInfo.lateDetail})`
+          : ev.message,
+    };
+  });
 
   res.json({
     schoolName: settings?.school_name || 'SMAN 1 Lumbung',
@@ -1135,7 +1259,8 @@ apiRouter.get('/kiosk/status', requireAuth, requireRoles('admin', 'piket'), (_re
   });
 });
 
-apiRouter.get('/kiosk/absent', requireAuth, requireRoles('admin', 'piket'), (req, res) => {
+apiRouter.get('/kiosk/absent', requireAuth, requireRoles('admin', 'piket'), async (req, res) => {
+  await syncFromSupabaseToLocal({ throttleMs: 15_000 }).catch(() => {});
   const { date } = getJakartaDateTime();
   const classIdParam = typeof req.query.class_id === 'string' ? req.query.class_id.trim() : '';
   const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
@@ -1261,7 +1386,8 @@ apiRouter.get('/kiosk/absent', requireAuth, requireRoles('admin', 'piket'), (req
 // ==========================================
 // 2. DASHBOARD & LIVE MONITORING (PAGINATED)
 // ==========================================
-apiRouter.get('/dashboard', requireAuth, (req, res) => {
+apiRouter.get('/dashboard', requireAuth, async (req, res) => {
+  await syncFromSupabaseToLocal({ throttleMs: 15_000 }).catch(() => {});
   const { date, time } = getJakartaDateTime();
   const dayStatus = getDayStatus(date);
   const { page: logsPage, limit: logsLimit, offset: logsOffset } = parsePagination(
@@ -1302,7 +1428,12 @@ apiRouter.get('/dashboard', requireAuth, (req, res) => {
     countsMap.hadir + countsMap.terlambat + countsMap.izin + countsMap.sakit + countsMap.alpa;
   const belumAbsen = Math.max(0, totalStudents - checkedInCount);
 
-  const liveFeed = db
+  const settings = db
+    .prepare('SELECT school_name, check_in_limit, check_out_start FROM settings WHERE id = 1')
+    .get() as { school_name: string; check_in_limit: string; check_out_start: string } | undefined;
+  const checkInLimit = settings?.check_in_limit || '07:15';
+
+  const rawLiveFeed = db
     .prepare(
       `SELECT id, rfid_uid, student_id, student_name, class_name, action, status, attendance_status, message, tap_time
        FROM tap_events
@@ -1310,13 +1441,40 @@ apiRouter.get('/dashboard', requireAuth, (req, res) => {
        ORDER BY id DESC
        LIMIT 15`
     )
-    .all(date);
+    .all(date) as Array<{
+    id: number;
+    rfid_uid: string;
+    student_id: number | null;
+    student_name: string;
+    class_name: string;
+    action: string;
+    status: string;
+    attendance_status: string;
+    message: string;
+    tap_time: string;
+  }>;
+
+  const liveFeed = rawLiveFeed.map((ev) => {
+    const lateInfo =
+      ev.action === 'check_in' && ev.attendance_status === 'terlambat'
+        ? computeLateDetail(ev.tap_time, checkInLimit)
+        : null;
+    return {
+      ...ev,
+      late_minutes: lateInfo?.lateMinutes ?? null,
+      late_detail: lateInfo?.lateDetail ?? null,
+      message:
+        lateInfo && !ev.message.includes(lateInfo.lateDetail) && !ev.message.includes('(')
+          ? `${ev.message} (${lateInfo.lateDetail})`
+          : ev.message,
+    };
+  });
 
   const todayLogsTotal = (
     db.prepare('SELECT COUNT(*) AS count FROM attendance_logs WHERE date = ?').get(date) as { count: number }
   ).count;
 
-  const todayLogs = db
+  const rawTodayLogs = db
     .prepare(
       `SELECT a.id, a.student_id, s.nisn, s.full_name, COALESCE(c.class_name, '-') AS class_name,
               a.date, a.check_in_time, a.check_out_time, a.status, a.notes
@@ -1327,7 +1485,9 @@ apiRouter.get('/dashboard', requireAuth, (req, res) => {
        ORDER BY a.updated_at DESC, a.id DESC
        LIMIT ? OFFSET ?`
     )
-    .all(date, logsLimit, logsOffset);
+    .all(date, logsLimit, logsOffset) as Array<Record<string, unknown>>;
+
+  const todayLogs = rawTodayLogs.map((row) => withLateInfo(row, checkInLimit));
 
   // Lean 3-card sample for the simulator so Dashboard never has to fetch the full /api/students table
   const quickTestCards = db
@@ -1339,10 +1499,6 @@ apiRouter.get('/dashboard', requireAuth, (req, res) => {
        LIMIT 3`
     )
     .all();
-
-  const settings = db
-    .prepare('SELECT school_name, check_in_limit, check_out_start FROM settings WHERE id = 1')
-    .get();
 
   res.json({
     today: date,
@@ -1369,14 +1525,16 @@ apiRouter.get('/dashboard', requireAuth, (req, res) => {
 // ==========================================
 // 3. DATA KELAS (PAGINATED + LIGHTWEIGHT OPTIONS)
 // ==========================================
-apiRouter.get('/classes/options', requireAuth, (_req, res) => {
+apiRouter.get('/classes/options', requireAuth, async (_req, res) => {
+  await syncFromSupabaseToLocal({ throttleMs: 15_000 }).catch(() => {});
   const classes = db
     .prepare('SELECT id, class_name FROM classes ORDER BY class_name ASC')
     .all();
   res.json({ classes });
 });
 
-apiRouter.get('/classes', requireAuth, (req, res) => {
+apiRouter.get('/classes', requireAuth, async (req, res) => {
+  await syncFromSupabaseToLocal({ throttleMs: 15_000 }).catch(() => {});
   const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
   const { page, limit, offset } = parsePagination(req, 10, 100);
 
@@ -1429,7 +1587,7 @@ apiRouter.get('/classes', requireAuth, (req, res) => {
   });
 });
 
-apiRouter.post('/classes', requireAuth, requireAdmin, (req, res) => {
+apiRouter.post('/classes', requireAuth, requireAdmin, async (req, res) => {
   const className = typeof req.body?.class_name === 'string' ? req.body.class_name.trim() : '';
   const teacherId = req.body?.homeroom_teacher_id ? Number(req.body.homeroom_teacher_id) : null;
 
@@ -1440,17 +1598,17 @@ apiRouter.post('/classes', requireAuth, requireAdmin, (req, res) => {
 
   try {
     const result = db
-      .prepare('INSERT INTO classes (class_name, homeroom_teacher_id) VALUES (?, ?)')
+      .prepare('INSERT INTO classes (class_name, homeroom_teacher_id, synced_to_supabase) VALUES (?, ?, 0)')
       .run(className, teacherId);
     const newId = Number(result.lastInsertRowid);
-    void syncClassToSupabase(newId);
+    await syncClassToSupabase(newId).catch(() => {});
     res.status(201).json({ id: newId, class_name: className, homeroom_teacher_id: teacherId });
   } catch {
     res.status(409).json({ error: 'Nama kelas sudah ada.' });
   }
 });
 
-apiRouter.put('/classes/:id', requireAuth, requireAdmin, (req, res) => {
+apiRouter.put('/classes/:id', requireAuth, requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   const className = typeof req.body?.class_name === 'string' ? req.body.class_name.trim() : '';
   const teacherId = req.body?.homeroom_teacher_id ? Number(req.body.homeroom_teacher_id) : null;
@@ -1465,26 +1623,26 @@ apiRouter.put('/classes/:id', requireAuth, requireAdmin, (req, res) => {
     | undefined;
 
   try {
-    db.prepare('UPDATE classes SET class_name = ?, homeroom_teacher_id = ? WHERE id = ?').run(
+    db.prepare('UPDATE classes SET class_name = ?, homeroom_teacher_id = ?, synced_to_supabase = 0 WHERE id = ?').run(
       className,
       teacherId,
       id
     );
-    void syncClassToSupabase(id, prev?.class_name);
+    await syncClassToSupabase(id, prev?.class_name).catch(() => {});
     res.json({ id, class_name: className, homeroom_teacher_id: teacherId });
   } catch {
     res.status(409).json({ error: 'Nama kelas sudah digunakan.' });
   }
 });
 
-apiRouter.delete('/classes/:id', requireAuth, requireAdmin, (req, res) => {
+apiRouter.delete('/classes/:id', requireAuth, requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   const prev = db.prepare('SELECT class_name FROM classes WHERE id = ?').get(id) as
     | { class_name: string }
     | undefined;
   db.prepare('DELETE FROM classes WHERE id = ?').run(id);
   if (prev?.class_name) {
-    void deleteClassFromSupabase(prev.class_name);
+    await deleteClassFromSupabase(prev.class_name).catch(() => {});
   }
   res.json({ deleted: true });
 });
@@ -1564,6 +1722,8 @@ apiRouter.post(
   supabaseAdminActionLimiter,
   async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    await pushPendingLocalChangesToSupabase().catch(() => {});
+    const pullSummary = await syncFromSupabaseToLocal({ force: true }).catch(() => null);
     const summary = await migrateInitialDataToSupabase({
       includeUsers: true,
       includeClasses: true,
@@ -1585,8 +1745,24 @@ apiRouter.post(
     }
 
     const updatedStatus = await getSupabaseDetailedStatus();
+    const pulledCount = pullSummary
+      ? pullSummary.pulled.users +
+        pullSummary.pulled.kelas +
+        pullSummary.pulled.siswa +
+        pullSummary.pulled.absensi +
+        pullSummary.pulled.hari_libur +
+        pullSummary.pulled.pengumuman +
+        pullSummary.pulled.pengaturan
+      : 0;
+    const message =
+      pulledCount > 0
+        ? `Sinkronisasi dua arah selesai (${pulledCount} data ditarik dari Supabase & seluruh data aplikasi tersinkron).`
+        : summary.message;
+
     res.json({
       ...summary,
+      message,
+      pulled: pullSummary?.pulled,
       status: updatedStatus,
     });
   }
@@ -1668,12 +1844,52 @@ apiRouter.post(
   }
 );
 
+apiRouter.post(
+  '/supabase/reset-logs',
+  requireAuth,
+  requireAdmin,
+  supabaseAdminActionLimiter,
+  async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const resetAttendanceLogs = Boolean(req.body?.reset_attendance_logs);
+    const resetTapEvents = Boolean(req.body?.reset_tap_events);
+    const resetSyncLogs = Boolean(req.body?.reset_sync_logs);
+    const scope = req.body?.scope === 'today' ? 'today' : 'all';
+
+    if (!resetAttendanceLogs && !resetTapEvents && !resetSyncLogs) {
+      res.status(400).json({
+        error: 'Pilih minimal satu jenis log atau riwayat yang akan direset.',
+      });
+      return;
+    }
+
+    const result = await resetLogsAndHistoryInSupabase({
+      resetAttendanceLogs,
+      resetTapEvents,
+      resetSyncLogs,
+      scope,
+    });
+
+    if (resetAttendanceLogs || resetTapEvents) {
+      broadcastEvent({ type: 'attendance:updated', payload: { reset: true, scope } });
+    }
+
+    const updatedStatus = await getSupabaseDetailedStatus();
+    res.json({
+      ...result,
+      status: updatedStatus,
+    });
+  }
+);
+
 
 // ==========================================
 // 4. DATA SISWA & REGISTRASI KARTU RFID (PAGINATED)
 // ==========================================
-apiRouter.get('/students', requireAuth, (req, res) => {
+apiRouter.get('/students', requireAuth, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  await syncFromSupabaseToLocal({ throttleMs: 12_000 }).catch(() => {});
+  enforceExpiredPasswordDeadlinesWithSync();
   const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
   const classId = req.query.classId ? Number(req.query.classId) : null;
   const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
@@ -1765,8 +1981,39 @@ apiRouter.get('/students', requireAuth, (req, res) => {
   });
 });
 
-apiRouter.get('/students/password-requests', requireAuth, requireAdmin, (_req, res) => {
+apiRouter.get('/students/password-requests', requireAuth, requireAdmin, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  await syncFromSupabaseToLocal({ throttleMs: 12_000 }).catch(() => {});
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const { page, limit, offset } = parsePagination(req, 5, 100);
+
+  const totalPendingRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM students WHERE pending_password_hash IS NOT NULL')
+    .get() as { cnt: number };
+  const totalPending = Number(totalPendingRow.cnt || 0);
+
+  let whereClause = 'WHERE s.pending_password_hash IS NOT NULL';
+  const params: Array<string | number> = [];
+  if (search) {
+    whereClause +=
+      " AND (LOWER(s.full_name) LIKE ? OR LOWER(s.nisn) LIKE ? OR LOWER(COALESCE(s.username, '')) LIKE ? OR LOWER(COALESCE(c.class_name, '')) LIKE ?)";
+    const pat = `%${search}%`;
+    params.push(pat, pat, pat, pat);
+  }
+
+  const filteredCountRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.class_id
+       ${whereClause}`
+    )
+    .get(...params) as { cnt: number };
+  const filteredTotal = Number(filteredCountRow.cnt || 0);
+
+  const pagination = buildPaginationMeta(page, limit, filteredTotal);
+  const safeOffset = (pagination.page - 1) * pagination.limit;
+
   const requests = db
     .prepare(
       `SELECT s.id, s.nisn, COALESCE(NULLIF(s.username, ''), s.nisn) AS username, s.full_name,
@@ -1774,15 +2021,118 @@ apiRouter.get('/students/password-requests', requireAuth, requireAdmin, (_req, r
               COALESCE(s.pending_password_requested_at, '') AS pending_password_requested_at
        FROM students s
        LEFT JOIN classes c ON c.id = s.class_id
-       WHERE s.pending_password_hash IS NOT NULL
-       ORDER BY s.pending_password_requested_at ASC, s.full_name ASC`
+       ${whereClause}
+       ORDER BY s.pending_password_requested_at ASC, s.full_name ASC
+       LIMIT ? OFFSET ?`
     )
-    .all();
+    .all(...params, pagination.limit, safeOffset);
 
-  res.json({ requests });
+  res.json({
+    requests,
+    totalPending,
+    pagination,
+  });
 });
 
-apiRouter.post('/students/:id/password-verify', requireAuth, requireAdmin, (req, res) => {
+apiRouter.post('/students/password-verify-bulk', requireAuth, requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const mode = req.body?.mode === 'all' ? 'all' : 'selected';
+  const action = req.body?.action === 'reject' ? 'reject' : 'approve';
+  const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+
+  let targetIds: number[] = [];
+  if (mode === 'all') {
+    const rows = db
+      .prepare('SELECT id FROM students WHERE pending_password_hash IS NOT NULL')
+      .all() as Array<{ id: number }>;
+    targetIds = rows.map((r) => r.id);
+  } else {
+    targetIds = Array.from(
+      new Set<number>(
+        rawIds.map((v: unknown) => Number(v)).filter((n: number) => Number.isInteger(n) && n > 0)
+      )
+    );
+    if (targetIds.length === 0) {
+      res.status(400).json({ error: 'Pilih minimal 1 siswa untuk diproses.' });
+      return;
+    }
+    if (targetIds.length > 1000) {
+      res.status(400).json({ error: 'Maksimal 1000 siswa per satu kali proses masal.' });
+      return;
+    }
+  }
+
+  if (targetIds.length === 0) {
+    res.json({
+      processedCount: 0,
+      action,
+      message: 'Tidak ada permintaan ganti password siswa yang menunggu verifikasi.',
+    });
+    return;
+  }
+
+  const { date, time } = getJakartaDateTime();
+  const verifiedAt = `${date} ${time}`;
+  const nowIso = new Date().toISOString();
+
+  let processedCount = 0;
+  const CHUNK = 400;
+
+  db.exec('BEGIN TRANSACTION');
+  try {
+    for (let i = 0; i < targetIds.length; i += CHUNK) {
+      const batch = targetIds.slice(i, i + CHUNK);
+      const placeholders = batch.map(() => '?').join(',');
+      if (action === 'approve') {
+        const info = db
+          .prepare(
+            `UPDATE students
+             SET password_hash = pending_password_hash,
+                 pending_password_hash = NULL,
+                 pending_password_requested_at = NULL,
+                 password_verified_at = ?,
+                 synced_to_supabase = 0
+             WHERE id IN (${placeholders}) AND pending_password_hash IS NOT NULL`
+          )
+          .run(verifiedAt, ...batch);
+        processedCount += Number(info.changes || 0);
+      } else {
+        const info = db
+          .prepare(
+            `UPDATE students
+             SET pending_password_hash = NULL,
+                 pending_password_requested_at = NULL,
+                 first_login_at = CASE WHEN password_hash IS NULL THEN ? ELSE first_login_at END,
+                 synced_to_supabase = 0
+             WHERE id IN (${placeholders}) AND pending_password_hash IS NOT NULL`
+          )
+          .run(nowIso, ...batch);
+        processedCount += Number(info.changes || 0);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    console.error('Bulk password verify failed:', err);
+    res.status(500).json({ error: 'Gagal memproses verifikasi password siswa secara masal.' });
+    return;
+  }
+
+  if (processedCount > 0) {
+    await pushPendingLocalChangesToSupabase().catch(() => {});
+  }
+
+  res.json({
+    processedCount,
+    action,
+    message:
+      action === 'approve'
+        ? `${processedCount} permintaan ganti password siswa berhasil diverifikasi.`
+        : `${processedCount} permintaan ganti password siswa ditolak.`,
+  });
+});
+
+apiRouter.post('/students/:id/password-verify', requireAuth, requireAdmin, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const id = Number(req.params.id);
   const action = req.body?.action === 'reject' ? 'reject' : 'approve';
@@ -1793,8 +2143,10 @@ apiRouter.post('/students/:id/password-verify', requireAuth, requireAdmin, (req,
   }
 
   const student = db
-    .prepare('SELECT id, full_name, pending_password_hash FROM students WHERE id = ?')
-    .get(id) as { id: number; full_name: string; pending_password_hash: string | null } | undefined;
+    .prepare('SELECT id, full_name, pending_password_hash, password_hash FROM students WHERE id = ?')
+    .get(id) as
+    | { id: number; full_name: string; pending_password_hash: string | null; password_hash: string | null }
+    | undefined;
 
   if (!student) {
     res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
@@ -1814,11 +2166,12 @@ apiRouter.post('/students/:id/password-verify', requireAuth, requireAdmin, (req,
        SET password_hash = pending_password_hash,
            pending_password_hash = NULL,
            pending_password_requested_at = NULL,
-           password_verified_at = ?
+           password_verified_at = ?,
+           synced_to_supabase = 0
        WHERE id = ?`
     ).run(verifiedAt, id);
 
-    void syncStudentToSupabase(id);
+    await syncStudentToSupabase(id).catch(() => {});
 
     res.json({
       verified: true,
@@ -1829,12 +2182,17 @@ apiRouter.post('/students/:id/password-verify', requireAuth, requireAdmin, (req,
     return;
   }
 
+  const nowIso = new Date().toISOString();
   db.prepare(
     `UPDATE students
      SET pending_password_hash = NULL,
-         pending_password_requested_at = NULL
+         pending_password_requested_at = NULL,
+         first_login_at = CASE WHEN password_hash IS NULL THEN ? ELSE first_login_at END,
+         synced_to_supabase = 0
      WHERE id = ?`
-  ).run(id);
+  ).run(nowIso, id);
+
+  await syncStudentToSupabase(id).catch(() => {});
 
   res.json({
     verified: false,
@@ -2127,8 +2485,8 @@ apiRouter.get('/students/template', requireAuth, requireAdmin, (_req, res) => {
     'Nomor RFID',
   ];
   const sampleRows = [
-    ['0081234520', 'Contoh Siswa Satu', 'L', 'X IPA 1', 'siswa.satu', '', 'A1B2C3E1'],
-    ['0081234521', 'Contoh Siswi Dua', 'P', 'X IPS 1', '', 'Siswa@2026', ''],
+    ['0081234520', 'Contoh Siswa Satu', 'L', 'X-1', 'siswa.satu', '', 'A1B2C3E1'],
+    ['0081234521', 'Contoh Siswi Dua', 'P', 'X-2', '', 'Siswa@2026', ''],
   ];
 
   const lines = [
@@ -2164,7 +2522,7 @@ apiRouter.post('/students/bulk/validate', requireAuth, requireAdmin, (req, res) 
   });
 });
 
-apiRouter.post('/students/bulk', requireAuth, requireAdmin, (req, res) => {
+apiRouter.post('/students/bulk', requireAuth, requireAdmin, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const rows = Array.isArray(req.body?.rows) ? req.body.rows : null;
   const updateExisting = Boolean(req.body?.updateExisting);
@@ -2188,23 +2546,28 @@ apiRouter.post('/students/bulk', requireAuth, requireAdmin, (req, res) => {
   const errors: Array<{ row: number; nisn: string; reason: string }> = [];
 
   const findClassByName = db.prepare('SELECT id FROM classes WHERE LOWER(class_name) = LOWER(?)');
-  const insertClass = db.prepare('INSERT INTO classes (class_name, homeroom_teacher_id) VALUES (?, NULL)');
+  const insertClass = db.prepare(
+    'INSERT INTO classes (class_name, homeroom_teacher_id, synced_to_supabase) VALUES (?, NULL, 0)'
+  );
   const insertStudent = db.prepare(
-    `INSERT INTO students (nisn, username, full_name, gender, class_id, rfid_uid, password_hash, password_verified_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO students (nisn, username, full_name, gender, class_id, rfid_uid, password_hash, password_verified_at, synced_to_supabase)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
   );
   const updateStudentWithPw = db.prepare(
     `UPDATE students
      SET username = ?, full_name = ?, gender = ?, class_id = ?,
          rfid_uid = COALESCE(?, rfid_uid),
          password_hash = ?, pending_password_hash = NULL,
-         pending_password_requested_at = NULL, password_verified_at = ?
+         pending_password_requested_at = NULL, password_verified_at = ?,
+         first_login_at = CASE WHEN ? IS NULL THEN NULL ELSE first_login_at END,
+         synced_to_supabase = 0
      WHERE id = ?`
   );
   const updateStudentKeepPw = db.prepare(
     `UPDATE students
      SET username = ?, full_name = ?, gender = ?, class_id = ?,
-         rfid_uid = COALESCE(?, rfid_uid)
+         rfid_uid = COALESCE(?, rfid_uid),
+         synced_to_supabase = 0
      WHERE id = ?`
   );
 
@@ -2236,14 +2599,16 @@ apiRouter.post('/students/bulk', requireAuth, requireAdmin, (req, res) => {
       try {
         if (item.action === 'update' && item.existing_student_id) {
           if (item.password_mode === 'custom') {
+            const nextHash = hashPassword(item.rawPassword);
             updateStudentWithPw.run(
               item.username,
               item.full_name,
               item.gender,
               resolvedClassId,
               item.rfid_uid,
-              hashPassword(item.rawPassword),
+              nextHash,
               verifiedTimestamp,
+              nextHash,
               item.existing_student_id
             );
           } else if (item.password_mode === 'default_nisn') {
@@ -2253,6 +2618,7 @@ apiRouter.post('/students/bulk', requireAuth, requireAdmin, (req, res) => {
               item.gender,
               resolvedClassId,
               item.rfid_uid,
+              null,
               null,
               null,
               item.existing_student_id
@@ -2307,17 +2673,13 @@ apiRouter.post('/students/bulk', requireAuth, requireAdmin, (req, res) => {
   }
 
   if (created > 0 || updated > 0) {
-    void migrateInitialDataToSupabase({
-      includeUsers: false,
-      includeClasses: true,
-      includeStudents: true,
-    });
+    await pushPendingLocalChangesToSupabase().catch(() => {});
   }
 
   res.json({ created, updated, skipped, errors });
 });
 
-apiRouter.post('/students/bulk-delete', requireAuth, requireAdmin, (req, res) => {
+apiRouter.post('/students/bulk-delete', requireAuth, requireAdmin, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : null;
   if (!rawIds || rawIds.length === 0) {
@@ -2371,7 +2733,7 @@ apiRouter.post('/students/bulk-delete', requireAuth, requireAdmin, (req, res) =>
   }
 
   if (nisnsToDelete.length > 0) {
-    void deleteStudentsBulkFromSupabase(nisnsToDelete);
+    await deleteStudentsBulkFromSupabase(nisnsToDelete).catch(() => {});
   }
 
   res.json({
@@ -2380,7 +2742,7 @@ apiRouter.post('/students/bulk-delete', requireAuth, requireAdmin, (req, res) =>
   });
 });
 
-apiRouter.post('/students', requireAuth, requireRoles('admin', 'piket'), (req: AuthRequest, res) => {
+apiRouter.post('/students', requireAuth, requireRoles('admin', 'piket'), async (req: AuthRequest, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const nisn = typeof req.body?.nisn === 'string' ? req.body.nisn.trim() : '';
   const fullName = typeof req.body?.full_name === 'string' ? req.body.full_name.trim() : '';
@@ -2419,8 +2781,8 @@ apiRouter.post('/students', requireAuth, requireRoles('admin', 'piket'), (req: A
   try {
     const result = db
       .prepare(
-        `INSERT INTO students (nisn, username, full_name, gender, class_id, rfid_uid, parent_phone, password_hash, password_verified_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO students (nisn, username, full_name, gender, class_id, rfid_uid, parent_phone, password_hash, password_verified_at, synced_to_supabase)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
       )
       .run(
         nisn,
@@ -2434,7 +2796,7 @@ apiRouter.post('/students', requireAuth, requireRoles('admin', 'piket'), (req: A
         passwordVerifiedAt
       );
     const newStudentId = Number(result.lastInsertRowid);
-    void syncStudentToSupabase(newStudentId);
+    await syncStudentToSupabase(newStudentId).catch(() => {});
     res.status(201).json({
       id: newStudentId,
       nisn,
@@ -2460,7 +2822,7 @@ apiRouter.post('/students', requireAuth, requireRoles('admin', 'piket'), (req: A
   }
 });
 
-apiRouter.put('/students/:id', requireAuth, requireRoles('admin', 'piket'), (req: AuthRequest, res) => {
+apiRouter.put('/students/:id', requireAuth, requireRoles('admin', 'piket'), async (req: AuthRequest, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const id = Number(req.params.id);
   const nisn = typeof req.body?.nisn === 'string' ? req.body.nisn.trim() : '';
@@ -2513,18 +2875,31 @@ apiRouter.put('/students/:id', requireAuth, requireRoles('admin', 'piket'), (req
   try {
     // Update core fields (and username when Admin edits)
     db.prepare(
-      'UPDATE students SET nisn = ?, username = ?, full_name = ?, gender = ?, class_id = ?, rfid_uid = ?, parent_phone = ? WHERE id = ?'
+      'UPDATE students SET nisn = ?, username = ?, full_name = ?, gender = ?, class_id = ?, rfid_uid = ?, parent_phone = ?, synced_to_supabase = 0 WHERE id = ?'
     ).run(nisn, parsedUsername.value, fullName, gender, classId, rfidUid, parentPhone, id);
 
     // Strictly Admin-only account controls (status & password management)
     if (isAdmin && hasIsActive) {
       if (nextIsActive === 1) {
         db.prepare(
-          "UPDATE students SET is_active = 1, missed_card_count = 0, deactivated_reason = '' WHERE id = ?"
+          `UPDATE students
+           SET is_active = 1,
+               missed_card_count = 0,
+               deactivated_reason = '',
+               first_login_at = CASE WHEN password_hash IS NULL THEN NULL ELSE first_login_at END,
+               synced_to_supabase = 0
+           WHERE id = ?`
         ).run(id);
       } else {
         db.prepare(
-          "UPDATE students SET is_active = 0, deactivated_reason = CASE WHEN deactivated_reason = 'auto_missed_card' THEN 'auto_missed_card' ELSE 'manual_admin' END WHERE id = ?"
+          `UPDATE students
+           SET is_active = 0,
+               deactivated_reason = CASE
+                 WHEN deactivated_reason IN ('auto_missed_card', 'auto_password_expired') THEN deactivated_reason
+                 ELSE 'manual_admin'
+               END,
+               synced_to_supabase = 0
+           WHERE id = ?`
         ).run(id);
       }
     }
@@ -2532,13 +2907,18 @@ apiRouter.put('/students/:id', requireAuth, requireRoles('admin', 'piket'), (req
     if (isAdmin && newPasswordHash) {
       db.prepare(
         `UPDATE students
-         SET password_hash = ?, pending_password_hash = NULL, pending_password_requested_at = NULL, password_verified_at = ?
+         SET password_hash = ?, pending_password_hash = NULL, pending_password_requested_at = NULL, password_verified_at = ?, synced_to_supabase = 0
          WHERE id = ?`
       ).run(newPasswordHash, newVerifiedAt, id);
     } else if (isAdmin && resetPassword) {
       db.prepare(
         `UPDATE students
-         SET password_hash = NULL, pending_password_hash = NULL, pending_password_requested_at = NULL, password_verified_at = NULL
+         SET password_hash = NULL,
+             pending_password_hash = NULL,
+             pending_password_requested_at = NULL,
+             password_verified_at = NULL,
+             first_login_at = NULL,
+             synced_to_supabase = 0
          WHERE id = ?`
       ).run(id);
     }
@@ -2559,7 +2939,7 @@ apiRouter.put('/students/:id', requireAuth, requireRoles('admin', 'piket'), (req
         }
       | undefined;
 
-    void syncStudentToSupabase(id, existingStudent.nisn);
+    await syncStudentToSupabase(id, existingStudent.nisn).catch(() => {});
 
     res.json({
       id,
@@ -2589,7 +2969,7 @@ apiRouter.put('/students/:id', requireAuth, requireRoles('admin', 'piket'), (req
   }
 });
 
-apiRouter.patch('/students/:id/status', requireAuth, requireAdmin, (req, res) => {
+apiRouter.patch('/students/:id/status', requireAuth, requireAdmin, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0 || typeof req.body?.is_active !== 'boolean') {
@@ -2602,12 +2982,25 @@ apiRouter.patch('/students/:id/status', requireAuth, requireAdmin, (req, res) =>
     nextActive === 1
       ? db
           .prepare(
-            "UPDATE students SET is_active = 1, missed_card_count = 0, deactivated_reason = '' WHERE id = ?"
+            `UPDATE students
+             SET is_active = 1,
+                 missed_card_count = 0,
+                 deactivated_reason = '',
+                 first_login_at = CASE WHEN password_hash IS NULL THEN NULL ELSE first_login_at END,
+                 synced_to_supabase = 0
+             WHERE id = ?`
           )
           .run(id)
       : db
           .prepare(
-            "UPDATE students SET is_active = 0, deactivated_reason = CASE WHEN deactivated_reason = 'auto_missed_card' THEN 'auto_missed_card' ELSE 'manual_admin' END WHERE id = ?"
+            `UPDATE students
+             SET is_active = 0,
+                 deactivated_reason = CASE
+                   WHEN deactivated_reason IN ('auto_missed_card', 'auto_password_expired') THEN deactivated_reason
+                   ELSE 'manual_admin'
+                 END,
+                 synced_to_supabase = 0
+             WHERE id = ?`
           )
           .run(id);
 
@@ -2620,7 +3013,7 @@ apiRouter.patch('/students/:id/status', requireAuth, requireAdmin, (req, res) =>
     .prepare('SELECT is_active, missed_card_count, deactivated_reason FROM students WHERE id = ?')
     .get(id) as { is_active: number; missed_card_count: number; deactivated_reason: string } | undefined;
 
-  void syncStudentToSupabase(id);
+  await syncStudentToSupabase(id).catch(() => {});
 
   res.json({
     id,
@@ -2630,7 +3023,7 @@ apiRouter.patch('/students/:id/status', requireAuth, requireAdmin, (req, res) =>
   });
 });
 
-apiRouter.delete('/students/:id', requireAuth, requireAdmin, (req, res) => {
+apiRouter.delete('/students/:id', requireAuth, requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'ID siswa tidak valid.' });
@@ -2643,7 +3036,7 @@ apiRouter.delete('/students/:id', requireAuth, requireAdmin, (req, res) => {
     return;
   }
   if (prev?.nisn) {
-    void deleteStudentFromSupabase(prev.nisn);
+    await deleteStudentFromSupabase(prev.nisn).catch(() => {});
   }
   res.json({ deleted: true });
 });
@@ -2651,46 +3044,86 @@ apiRouter.delete('/students/:id', requireAuth, requireAdmin, (req, res) => {
 // ==========================================
 // 5. ABSENSI MANUAL & REKAP LAPORAN (PAGINATED)
 // ==========================================
-apiRouter.get('/attendance/roster', requireAuth, requireRoles('admin', 'piket'), (req, res) => {
+apiRouter.get('/attendance/roster', requireAuth, requireRoles('admin', 'piket'), async (req, res) => {
+  await syncFromSupabaseToLocal({ throttleMs: 15_000 }).catch(() => {});
   const { date: today } = getJakartaDateTime();
   const date = typeof req.query.date === 'string' && req.query.date ? req.query.date : today;
   const classId = req.query.classId ? Number(req.query.classId) : null;
   const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
   const { page, limit, offset } = parsePagination(req, 10, 100);
 
-  let whereClause = 'WHERE 1=1';
-  const filterParams: Array<string | number> = [];
+  let baseWhereClause = 'WHERE 1=1';
+  const baseFilterParams: Array<string | number> = [];
 
   if (classId) {
-    whereClause += ' AND s.class_id = ?';
-    filterParams.push(classId);
+    baseWhereClause += ' AND s.class_id = ?';
+    baseFilterParams.push(classId);
   }
   if (search) {
-    whereClause += ' AND (LOWER(s.full_name) LIKE ? OR LOWER(s.nisn) LIKE ?)';
+    baseWhereClause += ' AND (LOWER(s.full_name) LIKE ? OR LOWER(s.nisn) LIKE ?)';
     const pat = `%${search}%`;
-    filterParams.push(pat, pat);
+    baseFilterParams.push(pat, pat);
   }
 
-  // Single SQL aggregate query for counts across all matching students (not just current page)
+  let statusClause = '';
+  const statusParams: Array<string | number> = [];
+  if (rawStatus === 'belum') {
+    statusClause = ' AND a.id IS NULL';
+  } else if (rawStatus === 'sudah') {
+    statusClause = ' AND a.id IS NOT NULL';
+  } else if (['hadir', 'terlambat', 'sakit', 'izin', 'alpa'].includes(rawStatus)) {
+    statusClause = ' AND a.status = ?';
+    statusParams.push(rawStatus);
+  }
+
+  const filteredWhereClause = `${baseWhereClause}${statusClause}`;
+  const filteredParams = [...baseFilterParams, ...statusParams];
+
+  // Summary counts across all students matching date/class/search (independent of selected status tab)
   const countsRow = db
     .prepare(
       `SELECT COUNT(*) AS total,
-              SUM(CASE WHEN a.status IN ('hadir', 'terlambat') THEN 1 ELSE 0 END) AS hadir_count,
+              SUM(CASE WHEN a.id IS NOT NULL THEN 1 ELSE 0 END) AS sudah_count,
+              SUM(CASE WHEN a.status IN ('hadir', 'terlambat') THEN 1 ELSE 0 END) AS hadir_terlambat_count,
+              SUM(CASE WHEN a.status = 'hadir' THEN 1 ELSE 0 END) AS hadir_count,
+              SUM(CASE WHEN a.status = 'terlambat' THEN 1 ELSE 0 END) AS terlambat_count,
+              SUM(CASE WHEN a.status = 'sakit' THEN 1 ELSE 0 END) AS sakit_count,
+              SUM(CASE WHEN a.status = 'izin' THEN 1 ELSE 0 END) AS izin_count,
+              SUM(CASE WHEN a.status = 'alpa' THEN 1 ELSE 0 END) AS alpa_count,
               SUM(CASE WHEN a.status IN ('izin', 'sakit') THEN 1 ELSE 0 END) AS izin_sakit_count,
-              SUM(CASE WHEN a.status IS NULL THEN 1 ELSE 0 END) AS belum_count
+              SUM(CASE WHEN a.id IS NULL THEN 1 ELSE 0 END) AS belum_count
        FROM students s
        LEFT JOIN attendance_logs a ON a.student_id = s.id AND a.date = ?
-       ${whereClause}`
+       ${baseWhereClause}`
     )
-    .get(date, ...filterParams) as {
+    .get(date, ...baseFilterParams) as {
     total: number;
+    sudah_count: number | null;
+    hadir_terlambat_count: number | null;
     hadir_count: number | null;
+    terlambat_count: number | null;
+    sakit_count: number | null;
+    izin_count: number | null;
+    alpa_count: number | null;
     izin_sakit_count: number | null;
     belum_count: number | null;
   };
 
-  const total = countsRow.total || 0;
+  const filteredTotal = statusClause
+    ? (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS total
+             FROM students s
+             LEFT JOIN attendance_logs a ON a.student_id = s.id AND a.date = ?
+             ${filteredWhereClause}`
+          )
+          .get(date, ...filteredParams) as { total: number }
+      ).total || 0
+    : countsRow.total || 0;
 
+  // Always prioritize students who have NOT recorded attendance yet (a.id IS NULL) first
   const rawRoster = db
     .prepare(
       `SELECT s.id AS student_id, s.nisn, s.full_name, s.rfid_uid, s.class_id, s.is_active,
@@ -2699,23 +3132,31 @@ apiRouter.get('/attendance/roster', requireAuth, requireRoles('admin', 'piket'),
               COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name,
               a.id AS log_id, a.check_in_time, a.check_out_time, a.status,
               COALESCE(a.card_issue_reason, '') AS card_issue_reason,
-              COALESCE(a.notes, '') AS notes
+              COALESCE(a.notes, '') AS notes,
+              COALESCE(a.is_locked, 1) AS is_locked
        FROM students s
        LEFT JOIN classes c ON c.id = s.class_id
        LEFT JOIN attendance_logs a ON a.student_id = s.id AND a.date = ?
-       ${whereClause}
-       ORDER BY c.class_name ASC, s.full_name ASC
+       ${filteredWhereClause}
+       ORDER BY CASE WHEN a.id IS NULL THEN 0 ELSE 1 END ASC, c.class_name ASC, s.full_name ASC
        LIMIT ? OFFSET ?`
     )
-    .all(date, ...filterParams, limit, offset) as Array<Record<string, unknown>>;
+    .all(date, ...filteredParams, limit, offset) as Array<Record<string, unknown>>;
 
-  const roster = rawRoster.map((row) => ({
-    ...row,
-    is_active: Number(row.is_active ?? 1) === 1,
-    missed_card_count: Number(row.missed_card_count ?? 0),
-    deactivated_reason: String(row.deactivated_reason ?? ''),
-    card_issue_reason: String(row.card_issue_reason ?? ''),
-  }));
+  const checkInLimit = getCheckInLimitSetting();
+  const roster = rawRoster.map((row) =>
+    withLateInfo(
+      {
+        ...row,
+        is_active: Number(row.is_active ?? 1) === 1,
+        missed_card_count: Number(row.missed_card_count ?? 0),
+        deactivated_reason: String(row.deactivated_reason ?? ''),
+        card_issue_reason: String(row.card_issue_reason ?? ''),
+        is_locked: row.log_id != null ? Number(row.is_locked ?? 1) === 1 : false,
+      },
+      checkInLimit
+    )
+  );
 
   const dayStatus = getDayStatus(date);
 
@@ -2723,13 +3164,21 @@ apiRouter.get('/attendance/roster', requireAuth, requireRoles('admin', 'piket'),
     date,
     dayStatus,
     summary: {
-      total,
-      hadirCount: Number(countsRow.hadir_count || 0),
+      total: Number(countsRow.total || 0),
+      hadirCount: Number(countsRow.hadir_terlambat_count || 0),
       izinSakitCount: Number(countsRow.izin_sakit_count || 0),
       belumCount: Number(countsRow.belum_count || 0),
+      sudahCount: Number(countsRow.sudah_count || 0),
+      byStatus: {
+        hadir: Number(countsRow.hadir_count || 0),
+        terlambat: Number(countsRow.terlambat_count || 0),
+        sakit: Number(countsRow.sakit_count || 0),
+        izin: Number(countsRow.izin_count || 0),
+        alpa: Number(countsRow.alpa_count || 0),
+      },
     },
     roster,
-    pagination: buildPaginationMeta(page, limit, total),
+    pagination: buildPaginationMeta(page, limit, filteredTotal),
   });
 });
 
@@ -2740,7 +3189,7 @@ const CARD_ISSUE_LABELS: Record<'kartu_hilang' | 'kartu_ketinggalan', string> = 
 
 const MISSED_CARD_AUTO_DEACTIVATE_THRESHOLD = 3;
 
-apiRouter.post('/attendance/manual', requireAuth, requireRoles('admin', 'piket'), (req, res) => {
+apiRouter.post('/attendance/manual', requireAuth, requireRoles('admin', 'piket'), async (req, res) => {
   const studentId = Number(req.body?.student_id);
   const { date: today, time } = getJakartaDateTime();
   const rawDate = typeof req.body?.date === 'string' && req.body.date.trim() ? req.body.date.trim() : today;
@@ -2790,14 +3239,14 @@ apiRouter.post('/attendance/manual', requireAuth, requireRoles('admin', 'piket')
     return;
   }
 
-  // Normalize note so card issue reason is always clear in logs and reports
+  // Normalize note so card issue reason & lateness duration stay clean while keeping manual notes optional
   const cleanExtraNotes = rawNotes
     .replace(/^(Kartu hilang|Kartu ketinggalan)(\s*-\s*)?/i, '')
     .trim();
-  let finalNotes = rawNotes || 'Input Manual';
+  let baseManualNotes = rawNotes;
   if (cardIssueReason) {
     const label = CARD_ISSUE_LABELS[cardIssueReason];
-    finalNotes =
+    baseManualNotes =
       cleanExtraNotes && cleanExtraNotes.toLowerCase() !== 'input manual'
         ? `${label} - ${cleanExtraNotes}`
         : label;
@@ -2805,6 +3254,13 @@ apiRouter.post('/attendance/manual', requireAuth, requireRoles('admin', 'piket')
 
   const finalCheckIn =
     (status === 'hadir' || status === 'terlambat') && !checkInTime ? time : checkInTime;
+  const checkInLimit = getCheckInLimitSetting();
+  const lateInfo = status === 'terlambat' ? computeLateDetail(finalCheckIn, checkInLimit) : null;
+  const finalNotes = buildAttendanceNotesWithLate(
+    baseManualNotes,
+    status,
+    lateInfo?.lateDetail ?? null
+  );
 
   let nextMissedCount = Number(student.missed_card_count || 0);
   let nextIsActive = Number(student.is_active ?? 1);
@@ -2814,8 +3270,19 @@ apiRouter.post('/attendance/manual', requireAuth, requireRoles('admin', 'piket')
   db.exec('BEGIN TRANSACTION');
   try {
     const existingLog = db
-      .prepare('SELECT id, COALESCE(card_issue_reason, \'\') AS card_issue_reason FROM attendance_logs WHERE student_id = ? AND date = ?')
-      .get(studentId, date) as { id: number; card_issue_reason: string } | undefined;
+      .prepare(
+        'SELECT id, COALESCE(is_locked, 1) AS is_locked, COALESCE(card_issue_reason, \'\') AS card_issue_reason FROM attendance_logs WHERE student_id = ? AND date = ?'
+      )
+      .get(studentId, date) as { id: number; is_locked: number; card_issue_reason: string } | undefined;
+
+    if (existingLog && Number(existingLog.is_locked ?? 1) === 1) {
+      db.exec('ROLLBACK');
+      res.status(423).json({
+        error:
+          'Data absensi siswa ini sudah terkunci karena sudah melakukan absensi. Admin harus membuka kunci (Unlock) terlebih dahulu jika terjadi kekeliruan data.',
+      });
+      return;
+    }
 
     const prevReason = existingLog?.card_issue_reason ?? '';
     const wasMissed = prevReason === 'kartu_ketinggalan';
@@ -2836,14 +3303,16 @@ apiRouter.post('/attendance/manual', requireAuth, requireRoles('admin', 'piket')
     }
 
     db.prepare(
-      `INSERT INTO attendance_logs (student_id, date, check_in_time, check_out_time, status, card_issue_reason, notes, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+      `INSERT INTO attendance_logs (student_id, date, check_in_time, check_out_time, status, card_issue_reason, notes, is_locked, synced_to_supabase, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, datetime('now'))
        ON CONFLICT(student_id, date) DO UPDATE SET
          check_in_time = excluded.check_in_time,
          check_out_time = excluded.check_out_time,
          status = excluded.status,
          card_issue_reason = excluded.card_issue_reason,
          notes = excluded.notes,
+         is_locked = 1,
+         synced_to_supabase = 0,
          updated_at = datetime('now')`
     ).run(studentId, date, finalCheckIn, checkOutTime, status, cardIssueReason, finalNotes);
 
@@ -2853,7 +3322,7 @@ apiRouter.post('/attendance/manual', requireAuth, requireRoles('admin', 'piket')
       nextDeactivatedReason !== (student.deactivated_reason || '')
     ) {
       db.prepare(
-        'UPDATE students SET missed_card_count = ?, is_active = ?, deactivated_reason = ? WHERE id = ?'
+        'UPDATE students SET missed_card_count = ?, is_active = ?, deactivated_reason = ?, synced_to_supabase = 0 WHERE id = ?'
       ).run(nextMissedCount, nextIsActive, nextDeactivatedReason, studentId);
     }
 
@@ -2867,10 +3336,10 @@ apiRouter.post('/attendance/manual', requireAuth, requireRoles('admin', 'piket')
 
   broadcastEvent({
     type: 'attendance:updated',
-    payload: { studentId, date, status, cardIssueReason, autoDeactivated },
+    payload: { studentId, date, status, cardIssueReason, autoDeactivated, isLocked: true },
   });
 
-  void mirrorAbsensiToSupabase({
+  await mirrorAbsensiToSupabase({
     siswa_id: studentId,
     nisn: student.nisn,
     tanggal: date,
@@ -2879,12 +3348,12 @@ apiRouter.post('/attendance/manual', requireAuth, requireRoles('admin', 'piket')
     status,
     card_issue_reason: cardIssueReason,
     keterangan: finalNotes,
-  });
+  }).catch(() => {});
   if (
     nextMissedCount !== Number(student.missed_card_count || 0) ||
     nextIsActive !== Number(student.is_active ?? 1)
   ) {
-    void syncStudentToSupabase(studentId);
+    await syncStudentToSupabase(studentId).catch(() => {});
   }
 
   res.json({
@@ -2896,11 +3365,72 @@ apiRouter.post('/attendance/manual', requireAuth, requireRoles('admin', 'piket')
     notes: finalNotes,
     check_in_time: finalCheckIn,
     check_out_time: checkOutTime,
+    is_locked: true,
     missed_card_count: nextMissedCount,
     is_active: nextIsActive === 1,
     auto_deactivated: autoDeactivated,
     deactivated_reason: nextDeactivatedReason,
+    late_minutes: lateInfo?.lateMinutes ?? null,
+    late_detail: lateInfo?.lateDetail ?? null,
   });
+});
+
+apiRouter.post('/attendance/manual/unlock', requireAuth, requireAdmin, (req, res) => {
+  const studentId = Number(req.body?.student_id);
+  const { date: today } = getJakartaDateTime();
+  const rawDate = typeof req.body?.date === 'string' && req.body.date.trim() ? req.body.date.trim() : today;
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : today;
+
+  if (!Number.isInteger(studentId) || studentId <= 0) {
+    res.status(400).json({ error: 'Student ID tidak valid.' });
+    return;
+  }
+
+  const existing = db
+    .prepare('SELECT id FROM attendance_logs WHERE student_id = ? AND date = ?')
+    .get(studentId, date) as { id: number } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Data absensi siswa pada tanggal tersebut belum ada.' });
+    return;
+  }
+
+  db.prepare("UPDATE attendance_logs SET is_locked = 0, updated_at = datetime('now') WHERE id = ?").run(existing.id);
+
+  broadcastEvent({
+    type: 'attendance:updated',
+    payload: { studentId, date, isLocked: false },
+  });
+
+  res.json({ unlocked: true, student_id: studentId, date, is_locked: false });
+});
+
+apiRouter.post('/attendance/manual/lock', requireAuth, requireAdmin, (req, res) => {
+  const studentId = Number(req.body?.student_id);
+  const { date: today } = getJakartaDateTime();
+  const rawDate = typeof req.body?.date === 'string' && req.body.date.trim() ? req.body.date.trim() : today;
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : today;
+
+  if (!Number.isInteger(studentId) || studentId <= 0) {
+    res.status(400).json({ error: 'Student ID tidak valid.' });
+    return;
+  }
+
+  const existing = db
+    .prepare('SELECT id FROM attendance_logs WHERE student_id = ? AND date = ?')
+    .get(studentId, date) as { id: number } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Data absensi siswa pada tanggal tersebut belum ada.' });
+    return;
+  }
+
+  db.prepare("UPDATE attendance_logs SET is_locked = 1, updated_at = datetime('now') WHERE id = ?").run(existing.id);
+
+  broadcastEvent({
+    type: 'attendance:updated',
+    payload: { studentId, date, isLocked: true },
+  });
+
+  res.json({ locked: true, student_id: studentId, date, is_locked: true });
 });
 
 apiRouter.get('/attendance/reports', requireAuth, (req, res) => {
@@ -2953,7 +3483,7 @@ apiRouter.get('/attendance/reports', requireAuth, (req, res) => {
 
   const total = statsRow.total || 0;
 
-  const records = db
+  const rawRecords = db
     .prepare(
       `SELECT a.id, a.date, a.check_in_time, a.check_out_time, a.status, a.notes,
               s.nisn, s.full_name, COALESCE(c.class_name, '-') AS class_name
@@ -2964,7 +3494,10 @@ apiRouter.get('/attendance/reports', requireAuth, (req, res) => {
        ORDER BY a.date DESC, c.class_name ASC, s.full_name ASC
        LIMIT ? OFFSET ?`
     )
-    .all(...params, limit, offset);
+    .all(...params, limit, offset) as Array<Record<string, unknown>>;
+
+  const checkInLimit = getCheckInLimitSetting();
+  const records = rawRecords.map((row) => withLateInfo(row, checkInLimit));
 
   res.json({
     startDate,
@@ -3202,11 +3735,24 @@ apiRouter.get('/attendance/export', requireAuth, (req, res) => {
   query += ' ORDER BY a.date DESC, c.class_name ASC, s.full_name ASC';
 
   const rows = db.prepare(query).all(...params) as Array<Record<string, unknown>>;
+  const checkInLimit = getCheckInLimitSetting();
 
   const headers = ['Tanggal', 'NISN', 'Nama Siswa', 'Kelas', 'RFID UID', 'Jam Masuk', 'Jam Pulang', 'Status', 'Keterangan'];
   const lines = [headers.map(csvSafeCell).join(',')];
 
   for (const row of rows) {
+    const statusStr = String(row.status || '');
+    const checkInStr = typeof row.check_in_time === 'string' && row.check_in_time !== '-' ? row.check_in_time : null;
+    const lateInfo = statusStr === 'terlambat' ? computeLateDetail(checkInStr, checkInLimit) : null;
+    const statusDisplay =
+      statusStr === 'terlambat' && lateInfo
+        ? `TERLAMBAT (${lateInfo.lateDetail})`
+        : statusStr.toUpperCase();
+    const notesDisplay = buildAttendanceNotesWithLate(
+      String(row.notes || ''),
+      statusStr,
+      lateInfo?.lateDetail ?? null
+    );
     lines.push(
       [
         row.date,
@@ -3216,8 +3762,8 @@ apiRouter.get('/attendance/export', requireAuth, (req, res) => {
         row.rfid_uid,
         row.check_in_time,
         row.check_out_time,
-        String(row.status || '').toUpperCase(),
-        row.notes,
+        statusDisplay,
+        notesDisplay,
       ]
         .map(csvSafeCell)
         .join(',')
@@ -3227,6 +3773,296 @@ apiRouter.get('/attendance/export', requireAuth, (req, res) => {
   const csvContent = '\uFEFF' + lines.join('\r\n');
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="rekap-absensi-${startDate}-sd-${endDate}.csv"`);
+  res.send(csvContent);
+});
+
+function buildStudentReportFilters(query: Request['query']) {
+  const classId = query.classId ? Number(query.classId) : null;
+  const status = typeof query.status === 'string' ? query.status.trim().toLowerCase() : '';
+  const passwordStatus = typeof query.passwordStatus === 'string' ? query.passwordStatus.trim().toLowerCase() : '';
+  const search = typeof query.search === 'string' ? query.search.trim().toLowerCase() : '';
+
+  let whereClause = 'WHERE 1=1';
+  const params: Array<string | number> = [];
+
+  if (classId && Number.isInteger(classId) && classId > 0) {
+    whereClause += ' AND s.class_id = ?';
+    params.push(classId);
+  }
+
+  if (status === 'active') {
+    whereClause += ' AND s.is_active = 1';
+  } else if (status === 'inactive') {
+    whereClause += ' AND s.is_active = 0';
+  }
+
+  if (passwordStatus === 'default') {
+    whereClause += ' AND s.password_hash IS NULL';
+  } else if (passwordStatus === 'custom') {
+    whereClause += ' AND s.password_hash IS NOT NULL';
+  }
+
+  if (search) {
+    whereClause +=
+      " AND (LOWER(s.full_name) LIKE ? OR LOWER(s.nisn) LIKE ? OR LOWER(COALESCE(s.username, '')) LIKE ? OR LOWER(COALESCE(s.rfid_uid, '')) LIKE ?)";
+    const pattern = `%${search}%`;
+    params.push(pattern, pattern, pattern, pattern);
+  }
+
+  return { whereClause, params, classId, status, passwordStatus, search };
+}
+
+apiRouter.get('/reports/students', requireAuth, requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await syncFromSupabaseToLocal({ throttleMs: 12_000 }).catch(() => {});
+  enforceExpiredPasswordDeadlinesWithSync();
+  const { whereClause, params } = buildStudentReportFilters(req.query);
+  const isPrintAll = req.query.printAll === '1';
+  const { page, limit, offset } = isPrintAll
+    ? { page: 1, limit: 3000, offset: 0 }
+    : parsePagination(req, 15, 100);
+
+  const statsRow = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+              SUM(CASE WHEN s.is_active = 1 THEN 1 ELSE 0 END) AS active_count,
+              SUM(CASE WHEN s.is_active = 0 THEN 1 ELSE 0 END) AS inactive_count,
+              SUM(CASE WHEN s.password_hash IS NULL THEN 1 ELSE 0 END) AS default_pw_count,
+              SUM(CASE WHEN s.password_hash IS NOT NULL THEN 1 ELSE 0 END) AS custom_pw_count,
+              SUM(CASE WHEN s.rfid_uid IS NOT NULL AND s.rfid_uid != '' THEN 1 ELSE 0 END) AS rfid_count
+       FROM students s
+       ${whereClause}`
+    )
+    .get(...params) as {
+    total: number;
+    active_count: number | null;
+    inactive_count: number | null;
+    default_pw_count: number | null;
+    custom_pw_count: number | null;
+    rfid_count: number | null;
+  };
+
+  const total = statsRow.total || 0;
+
+  const rawRows = db
+    .prepare(
+      `SELECT s.id, s.nisn,
+              COALESCE(NULLIF(s.username, ''), s.nisn) AS username,
+              s.full_name, s.gender, s.class_id,
+              COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name,
+              s.rfid_uid, s.parent_phone, s.is_active,
+              CASE WHEN s.password_hash IS NOT NULL THEN 1 ELSE 0 END AS has_custom_password,
+              CASE WHEN s.pending_password_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pending_password,
+              s.password_verified_at
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.class_id
+       ${whereClause}
+       ORDER BY COALESCE(c.class_name, 'ZZZ') ASC, s.full_name ASC
+       LIMIT ? OFFSET ?`
+    )
+    .all(...params, limit, offset) as Array<{
+    id: number;
+    nisn: string;
+    username: string;
+    full_name: string;
+    gender: 'L' | 'P';
+    class_id: number | null;
+    class_name: string;
+    rfid_uid: string | null;
+    parent_phone: string;
+    is_active: number;
+    has_custom_password: number;
+    has_pending_password: number;
+    password_verified_at: string | null;
+  }>;
+
+  const students = rawRows.map((row) => {
+    const isCustom = Number(row.has_custom_password) === 1;
+    return {
+      id: row.id,
+      nisn: row.nisn,
+      username: String(row.username || row.nisn),
+      full_name: row.full_name,
+      gender: row.gender === 'P' ? ('P' as const) : ('L' as const),
+      class_id: row.class_id,
+      class_name: row.class_name,
+      rfid_uid: row.rfid_uid,
+      parent_phone: row.parent_phone || '',
+      is_active: Number(row.is_active) === 1,
+      has_custom_password: isCustom,
+      has_pending_password: Number(row.has_pending_password) === 1,
+      password_verified_at: row.password_verified_at,
+      password_type: isCustom ? ('custom_encrypted' as const) : ('default_nisn' as const),
+      account_password: isCustom ? null : row.nisn,
+    };
+  });
+
+  res.json({
+    stats: {
+      total,
+      activeCount: Number(statsRow.active_count || 0),
+      inactiveCount: Number(statsRow.inactive_count || 0),
+      defaultPasswordCount: Number(statsRow.default_pw_count || 0),
+      customPasswordCount: Number(statsRow.custom_pw_count || 0),
+      registeredRfidCount: Number(statsRow.rfid_count || 0),
+    },
+    students,
+    pagination: buildPaginationMeta(page, limit, total),
+  });
+});
+
+apiRouter.post('/reports/students/reset-passwords', requireAuth, requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawIds = Array.isArray(req.body?.studentIds) ? req.body.studentIds : null;
+  const classId = req.body?.classId ? Number(req.body.classId) : null;
+  const status = typeof req.body?.status === 'string' ? req.body.status.trim().toLowerCase() : '';
+
+  let updated = 0;
+
+  if (rawIds && rawIds.length > 0) {
+    const ids = Array.from(
+      new Set<number>(
+        rawIds
+          .map((v: unknown) => Number(v))
+          .filter((n: number) => Number.isInteger(n) && n > 0)
+      )
+    );
+    if (ids.length === 0 || ids.length > 1000) {
+      res.status(400).json({ error: 'Daftar ID siswa tidak valid.' });
+      return;
+    }
+
+    const placeholders = ids.map(() => '?').join(',');
+    const info = db
+      .prepare(
+        `UPDATE students
+         SET password_hash = NULL,
+             pending_password_hash = NULL,
+             pending_password_requested_at = NULL,
+             password_verified_at = NULL,
+             first_login_at = NULL,
+             synced_to_supabase = 0
+         WHERE id IN (${placeholders}) AND (password_hash IS NOT NULL OR pending_password_hash IS NOT NULL OR first_login_at IS NOT NULL)`
+      )
+      .run(...ids);
+    updated = Number(info.changes || 0);
+  } else {
+    let whereClause = 'WHERE (password_hash IS NOT NULL OR pending_password_hash IS NOT NULL OR first_login_at IS NOT NULL)';
+    const params: Array<string | number> = [];
+
+    if (classId && Number.isInteger(classId) && classId > 0) {
+      whereClause += ' AND class_id = ?';
+      params.push(classId);
+    }
+    if (status === 'active') {
+      whereClause += ' AND is_active = 1';
+    } else if (status === 'inactive') {
+      whereClause += ' AND is_active = 0';
+    }
+
+    const info = db
+      .prepare(
+        `UPDATE students
+         SET password_hash = NULL,
+             pending_password_hash = NULL,
+             pending_password_requested_at = NULL,
+             password_verified_at = NULL,
+             first_login_at = NULL,
+             synced_to_supabase = 0
+         ${whereClause}`
+      )
+      .run(...params);
+    updated = Number(info.changes || 0);
+  }
+
+  if (updated > 0) {
+    await pushPendingLocalChangesToSupabase().catch(() => {});
+  }
+
+  res.json({
+    resetCount: updated,
+    message:
+      updated > 0
+        ? `${updated} akun siswa berhasil direset ke password default (NISN) dan siap dicetak.`
+        : 'Seluruh akun siswa pada filter ini sudah menggunakan password default (NISN).',
+  });
+});
+
+apiRouter.get('/reports/students/export', requireAuth, requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const { whereClause, params } = buildStudentReportFilters(req.query);
+  const includeCredentials = req.query.includeCredentials !== '0';
+
+  const rows = db
+    .prepare(
+      `SELECT s.nisn,
+              COALESCE(NULLIF(s.username, ''), s.nisn) AS username,
+              s.full_name, s.gender,
+              COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name,
+              COALESCE(s.rfid_uid, '-') AS rfid_uid,
+              COALESCE(s.parent_phone, '') AS parent_phone,
+              s.is_active,
+              CASE WHEN s.password_hash IS NOT NULL THEN 1 ELSE 0 END AS has_custom_password
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.class_id
+       ${whereClause}
+       ORDER BY COALESCE(c.class_name, 'ZZZ') ASC, s.full_name ASC`
+    )
+    .all(...params) as Array<{
+    nisn: string;
+    username: string;
+    full_name: string;
+    gender: string;
+    class_name: string;
+    rfid_uid: string;
+    parent_phone: string;
+    is_active: number;
+    has_custom_password: number;
+  }>;
+
+  const headers = [
+    'No',
+    'NISN',
+    'Nama Lengkap',
+    'Jenis Kelamin',
+    'Kelas',
+    'Nomor RFID',
+    'No. Telepon Orang Tua',
+    'Status Akun',
+    ...(includeCredentials ? ['Username Login', 'Password Login', 'Keterangan Password'] : []),
+  ];
+
+  const lines = [headers.map(csvSafeCell).join(',')];
+
+  rows.forEach((row, index) => {
+    const isCustom = Number(row.has_custom_password) === 1;
+    const baseCols = [
+      index + 1,
+      row.nisn,
+      row.full_name,
+      row.gender === 'P' ? 'Perempuan' : 'Laki-laki',
+      row.class_name,
+      row.rfid_uid || '-',
+      row.parent_phone || '-',
+      Number(row.is_active) === 1 ? 'Aktif' : 'Nonaktif',
+    ];
+    const credCols = includeCredentials
+      ? [
+          row.username || row.nisn,
+          isCustom ? 'Password Kustom (Terenkripsi)' : row.nisn,
+          isCustom ? 'Password Kustom' : 'Default (NISN)',
+        ]
+      : [];
+    lines.push([...baseCols, ...credCols].map(csvSafeCell).join(','));
+  });
+
+  const { date } = getJakartaDateTime();
+  const csvContent = '\uFEFF' + lines.join('\r\n');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="laporan-data-siswa-${includeCredentials ? 'dan-akun-' : ''}${date}.csv"`
+  );
   res.send(csvContent);
 });
 
@@ -3291,8 +4127,9 @@ apiRouter.get('/analytics', requireAuth, (_req, res) => {
 // ==========================================
 // 7. DATA USER (ADMIN ONLY, PAGINATED)
 // ==========================================
-apiRouter.get('/users', requireAuth, requireAdmin, (req, res) => {
+apiRouter.get('/users', requireAuth, requireAdmin, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  await syncFromSupabaseToLocal({ throttleMs: 12_000 }).catch(() => {});
   const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
   const { page, limit, offset } = parsePagination(req, 10, 100);
 
@@ -3334,7 +4171,7 @@ function sanitizePhone(raw: unknown): string {
   return raw.replace(/[^\d+\-\s]/g, '').trim().slice(0, 24);
 }
 
-apiRouter.post('/users', requireAuth, requireAdmin, (req, res) => {
+apiRouter.post('/users', requireAuth, requireAdmin, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
   const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
@@ -3343,23 +4180,23 @@ apiRouter.post('/users', requireAuth, requireAdmin, (req, res) => {
   const phone = sanitizePhone(req.body?.phone);
 
   if (!name || !email || password.length < 6) {
-    res.status(400).json({ error: 'Nama, email, dan password minimal 6 karakter wajib diisi.' });
+    res.status(400).json({ error: 'Nama, username / email, dan password minimal 6 karakter wajib diisi.' });
     return;
   }
 
   try {
     const result = db
-      .prepare('INSERT INTO users (name, email, password_hash, role, phone) VALUES (?, ?, ?, ?, ?)')
+      .prepare('INSERT INTO users (name, email, password_hash, role, phone, synced_to_supabase) VALUES (?, ?, ?, ?, ?, 0)')
       .run(name, email, hashPassword(password), role, phone);
     const newUserId = Number(result.lastInsertRowid);
-    void syncUserToSupabase(newUserId);
+    await syncUserToSupabase(newUserId).catch(() => {});
     res.status(201).json({ id: newUserId, name, email, role, phone });
   } catch {
-    res.status(409).json({ error: 'Email sudah terdaftar.' });
+    res.status(409).json({ error: 'Username atau email sudah terdaftar.' });
   }
 });
 
-apiRouter.put('/users/:id', requireAuth, requireAdmin, (req, res) => {
+apiRouter.put('/users/:id', requireAuth, requireAdmin, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const id = Number(req.params.id);
   const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
@@ -3369,7 +4206,7 @@ apiRouter.put('/users/:id', requireAuth, requireAdmin, (req, res) => {
   const phone = sanitizePhone(req.body?.phone);
 
   if (!Number.isInteger(id) || id <= 0 || !name || !email) {
-    res.status(400).json({ error: 'Nama dan email wajib diisi.' });
+    res.status(400).json({ error: 'Nama dan username / email wajib diisi.' });
     return;
   }
 
@@ -3398,7 +4235,7 @@ apiRouter.put('/users/:id', requireAuth, requireAdmin, (req, res) => {
         res.status(400).json({ error: 'Password baru minimal 6 karakter.' });
         return;
       }
-      db.prepare('UPDATE users SET name = ?, email = ?, role = ?, phone = ?, password_hash = ? WHERE id = ?').run(
+      db.prepare('UPDATE users SET name = ?, email = ?, role = ?, phone = ?, password_hash = ?, synced_to_supabase = 0 WHERE id = ?').run(
         name,
         email,
         role,
@@ -3407,7 +4244,7 @@ apiRouter.put('/users/:id', requireAuth, requireAdmin, (req, res) => {
         id
       );
     } else {
-      db.prepare('UPDATE users SET name = ?, email = ?, role = ?, phone = ? WHERE id = ?').run(
+      db.prepare('UPDATE users SET name = ?, email = ?, role = ?, phone = ?, synced_to_supabase = 0 WHERE id = ?').run(
         name,
         email,
         role,
@@ -3415,14 +4252,14 @@ apiRouter.put('/users/:id', requireAuth, requireAdmin, (req, res) => {
         id
       );
     }
-    void syncUserToSupabase(id, targetUser.email);
+    await syncUserToSupabase(id, targetUser.email).catch(() => {});
     res.json({ id, name, email, role, phone });
   } catch {
     res.status(409).json({ error: 'Email bentrok dengan user lain.' });
   }
 });
 
-apiRouter.delete('/users/:id', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+apiRouter.delete('/users/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'ID user tidak valid.' });
@@ -3435,7 +4272,7 @@ apiRouter.delete('/users/:id', requireAuth, requireAdmin, (req: AuthRequest, res
   const prev = db.prepare('SELECT email FROM users WHERE id = ?').get(id) as { email: string } | undefined;
   db.prepare('DELETE FROM users WHERE id = ?').run(id);
   if (prev?.email) {
-    void deleteUserFromSupabase(prev.email);
+    await deleteUserFromSupabase(prev.email).catch(() => {});
   }
   res.json({ deleted: true });
 });
@@ -3443,11 +4280,20 @@ apiRouter.delete('/users/:id', requireAuth, requireAdmin, (req: AuthRequest, res
 // ==========================================
 // 8. PENGATURAN ABSENSI & KELOLA MENU
 // ==========================================
-apiRouter.get('/settings', requireAuth, (req: AuthRequest, res) => {
+apiRouter.get('/settings', requireAuth, async (req: AuthRequest, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  await syncFromSupabaseToLocal({ throttleMs: 12_000 }).catch(() => {});
   const settings = db
-    .prepare('SELECT school_name, check_in_limit, check_out_start FROM settings WHERE id = 1')
-    .get() as { school_name: string; check_in_limit: string; check_out_start: string };
+    .prepare(
+      'SELECT school_name, school_address, created_by, check_in_limit, check_out_start FROM settings WHERE id = 1'
+    )
+    .get() as {
+    school_name: string;
+    school_address: string;
+    created_by: string;
+    check_in_limit: string;
+    check_out_start: string;
+  };
   const schoolDays = getSchoolDays();
   const holidays = db
     .prepare('SELECT id, date, name, category FROM holidays ORDER BY date ASC')
@@ -3467,8 +4313,20 @@ apiRouter.get('/settings', requireAuth, (req: AuthRequest, res) => {
   res.json({ ...settings, school_days: schoolDays, holidays });
 });
 
-apiRouter.put('/settings', requireAuth, requireAdmin, (req, res) => {
+apiRouter.put('/settings', requireAuth, requireAdmin, async (req, res) => {
+  const existing = db
+    .prepare('SELECT school_address, created_by FROM settings WHERE id = 1')
+    .get() as { school_address?: string; created_by?: string } | undefined;
+
   const schoolName = typeof req.body?.school_name === 'string' ? req.body.school_name.trim() : '';
+  const schoolAddress =
+    typeof req.body?.school_address === 'string'
+      ? req.body.school_address.trim()
+      : existing?.school_address || 'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258';
+  const createdBy =
+    typeof req.body?.created_by === 'string'
+      ? req.body.created_by.trim()
+      : existing?.created_by || 'Tim IT Sekolah';
   const checkInLimit = typeof req.body?.check_in_limit === 'string' ? req.body.check_in_limit.trim() : '';
   const checkOutStart = typeof req.body?.check_out_start === 'string' ? req.body.check_out_start.trim() : '';
   const rawSchoolDays = Array.isArray(req.body?.school_days)
@@ -3480,23 +4338,36 @@ apiRouter.put('/settings', requireAuth, requireAdmin, (req, res) => {
     res.status(400).json({ error: 'Format jam harus HH:MM (misal 07:15) dan nama sekolah wajib diisi.' });
     return;
   }
+  if (schoolName.length > 120 || schoolAddress.length > 300 || createdBy.length > 120) {
+    res.status(400).json({ error: 'Panjang nama sekolah, alamat, atau footer melebihi batas karakter.' });
+    return;
+  }
 
   db.prepare(
-    'UPDATE settings SET school_name = ?, check_in_limit = ?, check_out_start = ?, school_days = ? WHERE id = 1'
-  ).run(schoolName, checkInLimit, checkOutStart, JSON.stringify(rawSchoolDays));
+    'UPDATE settings SET school_name = ?, school_address = ?, created_by = ?, check_in_limit = ?, check_out_start = ?, school_days = ?, synced_to_supabase = 0 WHERE id = 1'
+  ).run(
+    schoolName,
+    schoolAddress,
+    createdBy || 'Tim IT Sekolah',
+    checkInLimit,
+    checkOutStart,
+    JSON.stringify(rawSchoolDays)
+  );
 
   invalidateScheduleCache();
-  void syncSettingsToSupabase();
+  await syncSettingsToSupabase().catch(() => {});
 
   res.json({
     school_name: schoolName,
+    school_address: schoolAddress,
+    created_by: createdBy || 'Tim IT Sekolah',
     check_in_limit: checkInLimit,
     check_out_start: checkOutStart,
     school_days: rawSchoolDays,
   });
 });
 
-apiRouter.post('/holidays', requireAuth, requireAdmin, (req, res) => {
+apiRouter.post('/holidays', requireAuth, requireAdmin, async (req, res) => {
   const date = typeof req.body?.date === 'string' ? req.body.date.trim() : '';
   const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
   const category = ['nasional', 'sekolah', 'dapodik'].includes(req.body?.category)
@@ -3510,17 +4381,17 @@ apiRouter.post('/holidays', requireAuth, requireAdmin, (req, res) => {
 
   try {
     const result = db
-      .prepare('INSERT INTO holidays (date, name, category) VALUES (?, ?, ?)')
+      .prepare('INSERT INTO holidays (date, name, category, synced_to_supabase) VALUES (?, ?, ?, 0)')
       .run(date, name, category);
     const newHolId = Number(result.lastInsertRowid);
-    void syncHolidayToSupabase(newHolId);
+    await syncHolidayToSupabase(newHolId).catch(() => {});
     res.status(201).json({ id: newHolId, date, name, category });
   } catch {
     res.status(409).json({ error: 'Tanggal libur ini sudah terdaftar.' });
   }
 });
 
-apiRouter.delete('/holidays/:id', requireAuth, requireAdmin, (req, res) => {
+apiRouter.delete('/holidays/:id', requireAuth, requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'ID hari libur tidak valid.' });
@@ -3529,7 +4400,7 @@ apiRouter.delete('/holidays/:id', requireAuth, requireAdmin, (req, res) => {
   const prev = db.prepare('SELECT date FROM holidays WHERE id = ?').get(id) as { date: string } | undefined;
   db.prepare('DELETE FROM holidays WHERE id = ?').run(id);
   if (prev?.date) {
-    void deleteHolidayFromSupabase(prev.date);
+    await deleteHolidayFromSupabase(prev.date).catch(() => {});
   }
   res.json({ deleted: true });
 });
@@ -3592,8 +4463,9 @@ function parseAnnouncementCategory(raw: unknown): AnnouncementCategory {
   return 'umum';
 }
 
-apiRouter.get('/announcements', requireAuth, requireAdmin, (req, res) => {
+apiRouter.get('/announcements', requireAuth, requireAdmin, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  await syncFromSupabaseToLocal({ throttleMs: 12_000 }).catch(() => {});
   const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
   const status = typeof req.query.status === 'string' ? req.query.status : 'all';
 
@@ -3683,8 +4555,8 @@ apiRouter.post('/announcements', requireAuth, requireAdmin, async (req: AuthRequ
 
   const result = db
     .prepare(
-      `INSERT INTO announcements (title, content, category, is_active, created_by, created_by_name, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO announcements (title, content, category, is_active, created_by, created_by_name, created_at, updated_at, synced_to_supabase)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
     )
     .run(title, content, category, isActive, authorId, authorName, nowStamp, nowStamp);
 
@@ -3749,7 +4621,7 @@ apiRouter.put('/announcements/:id', requireAuth, requireAdmin, async (req, res) 
 
   db.prepare(
     `UPDATE announcements
-     SET title = ?, content = ?, category = ?, is_active = ?, updated_at = ?
+     SET title = ?, content = ?, category = ?, is_active = ?, updated_at = ?, synced_to_supabase = 0
      WHERE id = ?`
   ).run(title, content, category, isActive, nowStamp, id);
 

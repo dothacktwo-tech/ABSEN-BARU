@@ -60,6 +60,8 @@ export interface TapEvent {
   message: string;
   tap_time: string;
   tap_date?: string;
+  late_minutes?: number | null;
+  late_detail?: string | null;
 }
 
 export interface AttendanceRecord {
@@ -74,6 +76,8 @@ export interface AttendanceRecord {
   check_out_time: string | null;
   status: 'hadir' | 'terlambat' | 'izin' | 'sakit' | 'alpa';
   notes: string;
+  late_minutes?: number | null;
+  late_detail?: string | null;
 }
 
 export interface StudentAttendanceSummary {
@@ -148,16 +152,23 @@ export interface ManualRosterItem {
   status: 'hadir' | 'terlambat' | 'izin' | 'sakit' | 'alpa' | null;
   card_issue_reason: CardIssueReason;
   notes: string;
+  is_locked: boolean;
+  late_minutes?: number | null;
+  late_detail?: string | null;
 }
 
 export interface AppSettings {
   school_name: string;
+  school_address?: string;
+  created_by?: string;
   check_in_limit: string;
   check_out_start: string;
   school_days?: number[];
   holidays?: HolidayItem[];
   device_token?: string;
   token_from_env?: boolean;
+  student_login_token?: string;
+  student_login_token_date?: string;
 }
 
 export interface UserItem {
@@ -225,6 +236,8 @@ export interface StudentLogItem {
   check_out_time: string | null;
   status: 'hadir' | 'terlambat' | 'izin' | 'sakit' | 'alpa';
   notes: string;
+  late_minutes?: number | null;
+  late_detail?: string | null;
 }
 
 export interface StudentLeaderboardItem {
@@ -271,6 +284,10 @@ export interface StudentDashboardResponse {
     missed_card_count?: number;
     pending_password_change?: boolean;
     pending_password_requested_at?: string | null;
+    password_change_required?: boolean;
+    first_login_at?: string | null;
+    password_change_deadline_at?: string | null;
+    password_change_total_ms?: number;
   };
   period: {
     type: StudentPeriodType;
@@ -311,5 +328,33 @@ export interface StudentDashboardResponse {
   };
   announcements?: AnnouncementItem[];
 }
+
+export interface StudentReportStats {
+  total: number;
+  activeCount: number;
+  inactiveCount: number;
+  defaultPasswordCount: number;
+  customPasswordCount: number;
+  registeredRfidCount: number;
+}
+
+export interface StudentReportRow {
+  id: number;
+  nisn: string;
+  username: string;
+  full_name: string;
+  gender: StudentGender;
+  class_id: number | null;
+  class_name: string;
+  rfid_uid: string | null;
+  parent_phone: string;
+  is_active: boolean;
+  has_custom_password: boolean;
+  has_pending_password: boolean;
+  password_verified_at: string | null;
+  password_type: 'default_nisn' | 'custom_encrypted';
+  account_password: string | null;
+}
+
 
 

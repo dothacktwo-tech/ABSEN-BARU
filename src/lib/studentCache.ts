@@ -171,6 +171,7 @@ export function updateCachedStudentPendingPassword(studentId: number, requestedA
         ...existing.data.student,
         pending_password_change: true,
         pending_password_requested_at: requestedAt,
+        password_change_required: false,
       },
     });
   }

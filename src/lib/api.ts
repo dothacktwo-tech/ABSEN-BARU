@@ -164,3 +164,31 @@ export async function downloadStudentsTemplate(): Promise<void> {
   link.remove();
   URL.revokeObjectURL(objectUrl);
 }
+
+export async function downloadStudentReportCsv(params: URLSearchParams): Promise<void> {
+  const headers = new Headers();
+  if (inMemoryToken) {
+    headers.set('Authorization', `Bearer ${inMemoryToken}`);
+  }
+  const res = await fetch(`/api/reports/students/export?${params.toString()}`, { headers });
+  if (!res.ok) {
+    throw new Error('Gagal mengunduh laporan data siswa (CSV).');
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  const includeCredentials = params.get('includeCredentials') !== '0';
+  const today = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+  link.download = `laporan-data-siswa-${includeCredentials ? 'dan-akun-' : ''}${today}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+

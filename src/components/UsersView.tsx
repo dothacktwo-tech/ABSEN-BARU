@@ -159,7 +159,7 @@ export function UsersView({ currentUser }: UsersViewProps) {
           type="text"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Cari nama atau email..."
+          placeholder="Cari nama, username, atau email..."
           className="w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 py-2 text-xs text-slate-900 focus:border-sky-500 focus:outline-none"
         />
       </div>
@@ -183,7 +183,7 @@ export function UsersView({ currentUser }: UsersViewProps) {
               <tr className="border-b border-slate-100 bg-slate-50/70 text-[11.5px] font-semibold text-slate-500">
                 <th className="py-3 px-3 w-12 text-center">No</th>
                 <th className="py-3 px-4">Nama Lengkap</th>
-                <th className="py-3 px-4">Email</th>
+                <th className="py-3 px-4">Username / Email</th>
                 <th className="py-3 px-4">No. WhatsApp</th>
                 <th className="py-3 px-4">Peran</th>
                 <th className="py-3 px-4 text-right">Aksi</th>
@@ -323,17 +323,21 @@ export function UsersView({ currentUser }: UsersViewProps) {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="user-email">
-                  Email
+                  Username / Email
                 </label>
                 <input
                   id="user-email"
-                  type="email"
+                  type="text"
                   required
+                  spellCheck={false}
                   value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="guru@sman1lumbung.sch.id"
+                  onChange={(e) => setEmail(e.target.value.replace(/\s+/g, ''))}
+                  placeholder="Contoh: admin atau guru@sman1lumbung.sch.id"
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none"
                 />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Dapat diisi username singkat tanpa domain email (contoh: <span className="font-mono">admin</span>) atau alamat email lengkap.
+                </p>
               </div>
 
               <div>
