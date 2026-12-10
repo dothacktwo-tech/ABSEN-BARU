@@ -43,7 +43,7 @@ interface StudentsViewProps {
 
 export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStudentReport }: StudentsViewProps) {
   const isAdmin = currentUser.role === 'admin';
-  const canEditStudent = currentUser.role === 'admin' || currentUser.role === 'piket';
+  const canEditStudent = currentUser.role === 'admin';
   const [students, setStudents] = useState<StudentItem[]>([]);
   const [classes, setClasses] = useState<ClassOption[]>([]);
   const [totalRegisteredCards, setTotalRegisteredCards] = useState(0);

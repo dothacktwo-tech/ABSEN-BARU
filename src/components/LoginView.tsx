@@ -352,7 +352,7 @@ export function LoginView({
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       className="w-full rounded-xl border border-slate-200 bg-white pl-10 pr-3.5 py-2.5 text-sm text-slate-900 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
-                      placeholder="Contoh: admin, virga, atau gurupiket"
+                      placeholder="Masukkan Username"
                     />
                   </div>
                 </div>

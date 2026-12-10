@@ -2830,7 +2830,7 @@ apiRouter.post('/students', requireAuth, requireRoles('admin', 'piket'), async (
   }
 });
 
-apiRouter.put('/students/:id', requireAuth, requireRoles('admin', 'piket'), async (req: AuthRequest, res) => {
+apiRouter.put('/students/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const id = Number(req.params.id);
   const nisn = typeof req.body?.nisn === 'string' ? req.body.nisn.trim() : '';

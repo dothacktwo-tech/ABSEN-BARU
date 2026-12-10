@@ -334,7 +334,7 @@ export function UsersView({ currentUser }: UsersViewProps) {
                   spellCheck={false}
                   value={email}
                   onChange={(e) => setEmail(e.target.value.replace(/\s+/g, ''))}
-                  placeholder="Contoh: admin, virga, atau gurupiket"
+                  placeholder="Masukkan Username"
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none"
                 />
                 <p className="mt-1 text-[11px] text-slate-500">
