@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CalendarCheck,
@@ -11,6 +11,7 @@ import {
   LogOut,
   Search,
   Unlock,
+  Users,
 } from 'lucide-react';
 import { apiFetch, fetchClassOptions } from '../lib/api';
 import { useSearchDebounce } from '../lib/useDebounce';
@@ -25,6 +26,10 @@ import type {
 import { Pagination } from './Pagination';
 import { TableSkeletonRows } from './Skeleton';
 import { StatusTag } from './StatusTag';
+
+const BulkManualCheckInModal = lazy(() =>
+  import('./BulkManualCheckInModal').then((m) => ({ default: m.BulkManualCheckInModal }))
+);
 
 const STATUS_OPTIONS: Array<{
   value: 'hadir' | 'terlambat' | 'izin' | 'sakit' | 'alpa';
@@ -51,6 +56,99 @@ function getTodayJakarta(): string {
     month: '2-digit',
     day: '2-digit',
   }).format(new Date());
+}
+
+interface RowVisualStyle {
+  cardClass: string;
+  tableRowClass: string;
+  tableAccentClass: string;
+  numBadgeClass: string;
+}
+
+function getRowVisualStyle(item: ManualRosterItem, idx: number): RowVisualStyle {
+  const isOdd = idx % 2 === 1;
+
+  if (!item.is_active) {
+    return {
+      cardClass: isOdd
+        ? 'border-rose-200 border-l-rose-500 bg-rose-100/55'
+        : 'border-rose-200/90 border-l-rose-500 bg-rose-50/75',
+      tableRowClass: isOdd
+        ? 'bg-rose-100/50 hover:bg-rose-100/80'
+        : 'bg-rose-50/55 hover:bg-rose-100/60',
+      tableAccentClass: 'border-l-4 border-l-rose-500',
+      numBadgeClass: 'bg-rose-100 text-rose-700',
+    };
+  }
+
+  switch (item.status) {
+    case 'hadir':
+      return {
+        cardClass: isOdd
+          ? 'border-emerald-200 border-l-emerald-600 bg-emerald-50/80'
+          : 'border-emerald-200/90 border-l-emerald-500 bg-emerald-50/40',
+        tableRowClass: isOdd
+          ? 'bg-emerald-50/75 hover:bg-emerald-100/70'
+          : 'bg-emerald-50/35 hover:bg-emerald-50/80',
+        tableAccentClass: isOdd ? 'border-l-4 border-l-emerald-600' : 'border-l-4 border-l-emerald-500',
+        numBadgeClass: 'bg-emerald-100 text-emerald-800',
+      };
+    case 'terlambat':
+      return {
+        cardClass: isOdd
+          ? 'border-amber-200 border-l-amber-600 bg-amber-50/80'
+          : 'border-amber-200/90 border-l-amber-500 bg-amber-50/40',
+        tableRowClass: isOdd
+          ? 'bg-amber-50/75 hover:bg-amber-100/70'
+          : 'bg-amber-50/35 hover:bg-amber-50/80',
+        tableAccentClass: isOdd ? 'border-l-4 border-l-amber-600' : 'border-l-4 border-l-amber-500',
+        numBadgeClass: 'bg-amber-100 text-amber-800',
+      };
+    case 'izin':
+      return {
+        cardClass: isOdd
+          ? 'border-sky-200 border-l-sky-600 bg-sky-50/80'
+          : 'border-sky-200/90 border-l-sky-500 bg-sky-50/40',
+        tableRowClass: isOdd
+          ? 'bg-sky-50/75 hover:bg-sky-100/70'
+          : 'bg-sky-50/35 hover:bg-sky-50/80',
+        tableAccentClass: isOdd ? 'border-l-4 border-l-sky-600' : 'border-l-4 border-l-sky-500',
+        numBadgeClass: 'bg-sky-100 text-sky-800',
+      };
+    case 'sakit':
+      return {
+        cardClass: isOdd
+          ? 'border-indigo-200 border-l-indigo-600 bg-indigo-50/80'
+          : 'border-indigo-200/90 border-l-indigo-500 bg-indigo-50/40',
+        tableRowClass: isOdd
+          ? 'bg-indigo-50/75 hover:bg-indigo-100/70'
+          : 'bg-indigo-50/35 hover:bg-indigo-50/80',
+        tableAccentClass: isOdd ? 'border-l-4 border-l-indigo-600' : 'border-l-4 border-l-indigo-500',
+        numBadgeClass: 'bg-indigo-100 text-indigo-800',
+      };
+    case 'alpa':
+      return {
+        cardClass: isOdd
+          ? 'border-rose-200 border-l-rose-600 bg-rose-50/80'
+          : 'border-rose-200/90 border-l-rose-500 bg-rose-50/40',
+        tableRowClass: isOdd
+          ? 'bg-rose-50/75 hover:bg-rose-100/70'
+          : 'bg-rose-50/35 hover:bg-rose-50/80',
+        tableAccentClass: isOdd ? 'border-l-4 border-l-rose-600' : 'border-l-4 border-l-rose-500',
+        numBadgeClass: 'bg-rose-100 text-rose-800',
+      };
+    default:
+      return {
+        cardClass: isOdd
+          ? 'border-sky-200/80 border-l-sky-400 bg-sky-50/35'
+          : 'border-slate-200 border-l-slate-300 bg-white',
+        tableRowClass: isOdd
+          ? 'bg-slate-100/75 hover:bg-sky-50/60'
+          : 'bg-white hover:bg-sky-50/45',
+        tableAccentClass: isOdd ? 'border-l-4 border-l-sky-300' : 'border-l-4 border-l-slate-200',
+        numBadgeClass: isOdd ? 'bg-sky-100/80 text-sky-700' : 'bg-slate-100 text-slate-600',
+      };
+  }
 }
 
 interface ManualSaveResponse {
@@ -142,6 +240,8 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
   const [checkingOutId, setCheckingOutId] = useState<number | null>(null);
   const [bulkCheckOutLoading, setBulkCheckOutLoading] = useState(false);
   const [confirmBulkCheckOut, setConfirmBulkCheckOut] = useState(false);
+  const [bulkCheckInModalOpen, setBulkCheckInModalOpen] = useState(false);
+  const [selectedStudentIds, setSelectedStudentIds] = useState<Set<number>>(new Set());
   const [togglingLockId, setTogglingLockId] = useState<number | null>(null);
   const [feedback, setFeedback] = useState<{
     tone: 'success' | 'warning' | 'danger';
@@ -157,7 +257,43 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
 
   useEffect(() => {
     setPage(1);
+    setSelectedStudentIds(new Set());
   }, [date, classId, debouncedSearch, statusFilter]);
+
+  const selectableOnPage = useMemo(
+    () => roster.filter((item) => item.log_id === null),
+    [roster]
+  );
+
+  const allSelectableOnPageChecked =
+    selectableOnPage.length > 0 &&
+    selectableOnPage.every((item) => selectedStudentIds.has(item.student_id));
+
+  const selectedRosterItems = useMemo(
+    () => roster.filter((item) => selectedStudentIds.has(item.student_id)),
+    [roster, selectedStudentIds]
+  );
+
+  function toggleSelectStudent(studentId: number) {
+    setSelectedStudentIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(studentId)) next.delete(studentId);
+      else next.add(studentId);
+      return next;
+    });
+  }
+
+  function toggleSelectAllOnPage() {
+    setSelectedStudentIds((prev) => {
+      const next = new Set(prev);
+      if (allSelectableOnPageChecked) {
+        selectableOnPage.forEach((item) => next.delete(item.student_id));
+      } else {
+        selectableOnPage.forEach((item) => next.add(item.student_id));
+      }
+      return next;
+    });
+  }
 
   const loadRoster = useCallback(async () => {
     setLoading(true);
@@ -481,27 +617,27 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="relative">
+        <div className="w-full lg:w-auto grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
+          <div className="relative col-span-2 sm:w-44">
             <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Cari siswa..."
-              className="w-44 rounded-lg border border-slate-200 bg-white pl-8 pr-3 py-2 text-xs text-slate-800 focus:border-sky-500 focus:outline-none"
+              className="w-full rounded-lg border border-slate-200 bg-white pl-8 pr-3 py-2 text-xs text-slate-800 focus:border-sky-500 focus:outline-none"
             />
           </div>
           <input
             type="date"
             value={date}
             onChange={(e) => setDate(e.target.value)}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 focus:border-sky-500 focus:outline-none"
+            className="w-full sm:w-auto rounded-lg border border-slate-200 bg-white px-2.5 sm:px-3 py-2 text-xs font-medium text-slate-800 focus:border-sky-500 focus:outline-none"
           />
           <select
             value={classId}
             onChange={(e) => setClassId(e.target.value)}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 focus:border-sky-500 focus:outline-none"
+            className="w-full sm:w-auto rounded-lg border border-slate-200 bg-white px-2.5 sm:px-3 py-2 text-xs font-medium text-slate-800 focus:border-sky-500 focus:outline-none"
           >
             <option value="">Semua Kelas</option>
             {classes.map((cls) => (
@@ -510,6 +646,16 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
               </option>
             ))}
           </select>
+          <button
+            type="button"
+            onClick={() => setBulkCheckInModalOpen(true)}
+            className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition-colors whitespace-nowrap shrink-0"
+          >
+            <Users className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              Bulk Absen Masuk{summary.belumCount > 0 ? ` (${summary.belumCount})` : ''}
+            </span>
+          </button>
         </div>
       </div>
 
@@ -675,11 +821,384 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
         </span>
       </div>
 
+      {/* Quick Selection Bar when students are checked */}
+      {selectedStudentIds.size > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-200 bg-sky-50/85 px-4 py-2.5 text-xs">
+          <div className="font-semibold text-sky-950">
+            {selectedStudentIds.size} siswa belum absen dipilih di halaman ini.
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setBulkCheckInModalOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+            >
+              <CalendarCheck className="h-3.5 w-3.5" />
+              <span>Catat Bulk Absen Masuk ({selectedStudentIds.size})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedStudentIds(new Set())}
+              className="rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-600"
+            >
+              Batal Pilih
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-        <div className="overflow-x-auto">
+        {/* Mobile Only Card Layout (< md, zero horizontal scroll) */}
+        <div className="md:hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
+            <label className="inline-flex items-center gap-2 font-semibold text-slate-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={allSelectableOnPageChecked}
+                disabled={loading || selectableOnPage.length === 0}
+                onChange={toggleSelectAllOnPage}
+                aria-label="Pilih semua siswa belum absen di halaman ini"
+                className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500 cursor-pointer disabled:opacity-40"
+              />
+              <span>Pilih belum absen ({selectableOnPage.length})</span>
+            </label>
+            <span className="text-[11px] font-medium text-slate-500 tabular-nums">
+              {loading ? 'Memuat...' : `${roster.length} siswa`}
+            </span>
+          </div>
+
+          {loading ? (
+            <div className="bg-slate-100/75 p-2.5 space-y-2.5">
+              {Array.from({ length: 5 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-3 animate-pulse"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      <div className="h-4 w-4 rounded bg-slate-200 mt-0.5 shrink-0" />
+                      <div className="space-y-1.5 flex-1">
+                        <div className="h-4 w-40 rounded bg-slate-200" />
+                        <div className="h-3 w-28 rounded bg-slate-100" />
+                      </div>
+                    </div>
+                    <div className="h-5 w-20 rounded-md bg-slate-200 shrink-0" />
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {Array.from({ length: 5 }).map((__, bIdx) => (
+                      <div key={bIdx} className="h-8 rounded-lg bg-slate-100" />
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-1 gap-2">
+                    <div className="h-8 rounded-lg bg-slate-100" />
+                    <div className="h-8 rounded-lg bg-slate-100" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : roster.length === 0 ? (
+            <div className="py-10 px-4 text-center">
+              <CalendarCheck className="h-7 w-7 text-slate-300 mx-auto mb-2" />
+              <p className="text-sm font-medium text-slate-700">Tidak ada siswa yang sesuai</p>
+            </div>
+          ) : (
+            <div className="bg-slate-100/75 p-2.5 space-y-2.5">
+              {roster.map((item, idx) => {
+                const selectedReason = cardReasonDraft[item.student_id] ?? '';
+                const isAutoDeactivated = !item.is_active && item.deactivated_reason === 'auto_missed_card';
+                const hasExistingAttendance = item.log_id !== null;
+                const isLocked = hasExistingAttendance && item.is_locked;
+                const isPresent = item.status === 'hadir' || item.status === 'terlambat';
+                const canRecordCheckOut = isPresent && !item.check_out_time;
+                const isRowBusy =
+                  savingId === item.student_id ||
+                  togglingLockId === item.student_id ||
+                  checkingOutId === item.student_id;
+                const hasPendingMetaEdit =
+                  !isLocked &&
+                  Boolean(item.status) &&
+                  (selectedReason !== (item.card_issue_reason || '') ||
+                    (notesDraft[item.student_id] ?? '') !== (item.notes || ''));
+                const rowNumber = (pagination.page - 1) * pagination.limit + idx + 1;
+                const rowStyle = getRowVisualStyle(item, idx);
+
+                return (
+                  <div
+                    key={item.student_id}
+                    className={`rounded-xl border border-l-4 p-3.5 space-y-3 shadow-2xs transition-colors ${rowStyle.cardClass}`}
+                  >
+                    {/* Header: Checkbox + Name + Class/NISN + Current Status */}
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          disabled={hasExistingAttendance}
+                          checked={!hasExistingAttendance && selectedStudentIds.has(item.student_id)}
+                          onChange={() => toggleSelectStudent(item.student_id)}
+                          aria-label={`Pilih ${item.full_name} untuk bulk absen masuk`}
+                          className="mt-1 h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span
+                              className={`inline-flex items-center justify-center rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold tabular-nums ${rowStyle.numBadgeClass}`}
+                            >
+                              #{rowNumber}
+                            </span>
+                            <span className="text-sm font-semibold text-slate-900 leading-snug break-words">
+                              {item.full_name}
+                            </span>
+                            {isLocked && (
+                              <Lock
+                                className="h-3.5 w-3.5 text-slate-400 shrink-0"
+                                aria-label="Absensi terkunci"
+                              />
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-slate-500 tabular-nums">
+                            <span className="font-semibold text-slate-700">{item.class_name}</span>
+                            <span aria-hidden="true" className="text-slate-300">·</span>
+                            <span className="font-mono">{item.nisn}</span>
+                            {item.check_in_time && (
+                              <>
+                                <span aria-hidden="true" className="text-slate-300">·</span>
+                                <span className="font-mono">Masuk {item.check_in_time}</span>
+                              </>
+                            )}
+                            {item.check_out_time && (
+                              <>
+                                <span aria-hidden="true" className="text-slate-300">·</span>
+                                <span className="font-mono font-semibold text-emerald-700">
+                                  Pulang {item.check_out_time}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col items-end gap-1 shrink-0">
+                        {item.status ? (
+                          <StatusTag status={item.status} lateDetail={item.late_detail} />
+                        ) : (
+                          <span className="text-[11.5px] font-medium text-slate-400">Belum Absen</span>
+                        )}
+                        {hasExistingAttendance && (
+                          <span
+                            className={`text-[10.5px] font-medium inline-flex items-center gap-1 ${
+                              isLocked ? 'text-slate-500' : 'text-amber-700'
+                            }`}
+                          >
+                            {isLocked ? (
+                              <>
+                                <Lock className="h-2.5 w-2.5 shrink-0" />
+                                <span>Terkunci</span>
+                              </>
+                            ) : (
+                              <>
+                                <Unlock className="h-2.5 w-2.5 shrink-0" />
+                                <span>Terbuka</span>
+                              </>
+                            )}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Contextual alerts & attendance info (inactive, missed card, checkout state) */}
+                    {(!item.is_active ||
+                      item.missed_card_count > 0 ||
+                      item.card_issue_reason ||
+                      (isPresent && !item.check_out_time)) && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] pl-6">
+                        {!item.is_active ? (
+                          <span className="font-semibold text-rose-600">
+                            {isAutoDeactivated
+                              ? 'Nonaktif otomatis (3/3 kartu ketinggalan) · Hubungi admin'
+                              : 'Nonaktif (oleh admin)'}
+                          </span>
+                        ) : item.missed_card_count > 0 ? (
+                          <span className="font-semibold text-amber-700">
+                            Ketinggalan kartu: {item.missed_card_count}/3
+                          </span>
+                        ) : null}
+                        {item.card_issue_reason && (
+                          <span
+                            className={`inline-flex items-center gap-1 font-medium ${
+                              item.card_issue_reason === 'kartu_ketinggalan'
+                                ? 'text-amber-700'
+                                : 'text-rose-700'
+                            }`}
+                          >
+                            <CreditCard className="h-3 w-3 shrink-0" />
+                            <span>{CARD_REASON_LABELS[item.card_issue_reason]}</span>
+                          </span>
+                        )}
+                        {isPresent && !item.check_out_time && (
+                          <span className="inline-flex items-center gap-1 font-medium text-slate-500 tabular-nums">
+                            <LogOut className="h-3 w-3 shrink-0" />
+                            <span>Belum pulang (≥ {checkOutStart})</span>
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Direct-Tap Status Picker (No horizontal scroll) */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-500">
+                          Pilih Status Kehadiran
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {hasExistingAttendance && isLocked && isAdmin && (
+                            <button
+                              type="button"
+                              disabled={isRowBusy}
+                              onClick={() => void toggleRowLock(item, true)}
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-60 px-2 py-0.5 text-[11px] font-semibold text-amber-800 transition-colors"
+                              title="Buka kunci agar Admin dapat mengoreksi absensi siswa ini"
+                            >
+                              <Unlock className="h-3 w-3 shrink-0" />
+                              <span>{togglingLockId === item.student_id ? '...' : 'Unlock'}</span>
+                            </button>
+                          )}
+                          {hasExistingAttendance && !isLocked && isAdmin && (
+                            <button
+                              type="button"
+                              disabled={isRowBusy}
+                              onClick={() => void toggleRowLock(item, false)}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 px-2 py-0.5 text-[11px] font-semibold text-slate-700 transition-colors"
+                              title="Kunci kembali baris absensi ini"
+                            >
+                              <Lock className="h-3 w-3 shrink-0" />
+                              <span>Kunci</span>
+                            </button>
+                          )}
+                          {hasExistingAttendance && isLocked && !isAdmin && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400">
+                              <Lock className="h-3 w-3 shrink-0" />
+                              <span>Khusus Admin</span>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
+                        {STATUS_OPTIONS.map((opt) => {
+                          const isSelected = item.status === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              disabled={isLocked || isRowBusy}
+                              onClick={() => void updateStatus(item, opt.value)}
+                              className={`rounded-lg border px-2 py-2 text-xs font-semibold text-center transition-colors disabled:cursor-not-allowed ${
+                                isSelected
+                                  ? `${opt.activeClass} disabled:opacity-85`
+                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 active:bg-slate-100 disabled:opacity-45 disabled:hover:bg-white'
+                              }`}
+                            >
+                              {savingId === item.student_id && isSelected ? '...' : opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {(canRecordCheckOut || (hasPendingMetaEdit && item.status)) && (
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          {canRecordCheckOut && (
+                            <button
+                              type="button"
+                              disabled={!isCheckOutOpen || isRowBusy}
+                              onClick={() => void recordCheckOut(item)}
+                              title={
+                                isCheckOutOpen
+                                  ? `Catat absen pulang untuk ${item.full_name}`
+                                  : `Absen pulang baru dibuka mulai pukul ${checkOutStart} WIB`
+                              }
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-teal-300 bg-teal-50 hover:bg-teal-100 disabled:border-slate-200 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed px-3 py-2 text-xs font-semibold text-teal-800 transition-colors"
+                            >
+                              <LogOut className="h-3.5 w-3.5 shrink-0" />
+                              <span>
+                                {checkingOutId === item.student_id
+                                  ? 'Menyimpan...'
+                                  : isCheckOutOpen
+                                    ? 'Catat Absen Pulang'
+                                    : `Pulang Dibuka ≥ ${checkOutStart}`}
+                              </span>
+                            </button>
+                          )}
+                          {hasPendingMetaEdit && item.status && (
+                            <button
+                              type="button"
+                              disabled={isRowBusy}
+                              onClick={() => void updateStatus(item, item.status!)}
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-60 px-3 py-2 text-xs font-semibold text-white transition-colors"
+                            >
+                              <Check className="h-3.5 w-3.5 shrink-0" />
+                              <span>Simpan Keterangan</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* RFID Card Reason & Optional Notes Inputs */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5">
+                      <select
+                        aria-label={`Keterangan kartu RFID untuk ${item.full_name}`}
+                        disabled={isLocked || isRowBusy}
+                        value={selectedReason}
+                        onChange={(e) => {
+                          const val = e.target.value as CardIssueReason;
+                          setCardReasonDraft((prev) => ({ ...prev, [item.student_id]: val }));
+                        }}
+                        className={`w-full rounded-lg border px-2.5 py-2 text-xs font-medium focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60 ${
+                          selectedReason === 'kartu_ketinggalan'
+                            ? 'border-amber-300 bg-amber-50/70 text-amber-900'
+                            : selectedReason === 'kartu_hilang'
+                              ? 'border-rose-300 bg-rose-50/70 text-rose-900'
+                              : 'border-slate-200 bg-white text-slate-700'
+                        }`}
+                      >
+                        <option value="">Keterangan RFID: Normal</option>
+                        <option value="kartu_ketinggalan">Kartu ketinggalan</option>
+                        <option value="kartu_hilang">Kartu hilang</option>
+                      </select>
+
+                      <input
+                        type="text"
+                        disabled={isLocked || isRowBusy}
+                        value={notesDraft[item.student_id] ?? ''}
+                        onChange={(e) =>
+                          setNotesDraft((prev) => ({ ...prev, [item.student_id]: e.target.value }))
+                        }
+                        placeholder="Catatan tambahan (opsional)..."
+                        className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-800 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:opacity-70"
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Tablet & Desktop Table Layout (md+) */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-100 bg-slate-50/70 text-[11.5px] font-semibold text-slate-500">
+              <tr className="border-b border-slate-200 bg-slate-100/90 text-[11.5px] font-semibold text-slate-600">
+                <th className="py-3 px-3 w-10 text-center">
+                  <input
+                    type="checkbox"
+                    checked={allSelectableOnPageChecked}
+                    disabled={loading || selectableOnPage.length === 0}
+                    onChange={toggleSelectAllOnPage}
+                    aria-label="Pilih semua siswa belum absen di halaman ini"
+                    className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500 cursor-pointer disabled:opacity-40"
+                  />
+                </th>
                 <th className="py-3 px-3 w-12 text-center">No</th>
                 <th className="py-3 px-4">Siswa</th>
                 <th className="py-3 px-4">Kelas</th>
@@ -689,12 +1208,12 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
                 <th className="py-3 px-4">Pilih Status & Kunci</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 text-[13px]">
+            <tbody className="divide-y divide-slate-200/80 text-[13px]">
               {loading ? (
-                <TableSkeletonRows rows={6} columns={7} />
+                <TableSkeletonRows rows={6} columns={8} />
               ) : roster.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-10 text-center">
+                  <td colSpan={8} className="py-10 text-center">
                     <CalendarCheck className="h-7 w-7 text-slate-300 mx-auto mb-2" />
                     <p className="text-sm font-medium text-slate-700">Tidak ada siswa yang sesuai</p>
                   </td>
@@ -716,20 +1235,29 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
                     Boolean(item.status) &&
                     (selectedReason !== (item.card_issue_reason || '') ||
                       (notesDraft[item.student_id] ?? '') !== (item.notes || ''));
+                  const rowStyle = getRowVisualStyle(item, idx);
 
                   return (
                     <tr
                       key={item.student_id}
-                      className={`transition-colors ${
-                        !item.is_active
-                          ? 'bg-rose-50/30 hover:bg-rose-50/50'
-                          : isLocked
-                            ? 'bg-slate-50/60 hover:bg-slate-100/50'
-                            : 'hover:bg-slate-50/80'
-                      }`}
+                      className={`transition-colors ${rowStyle.tableRowClass}`}
                     >
-                      <td className="py-3 px-3 text-center font-mono text-xs font-semibold text-slate-400 tabular-nums whitespace-nowrap">
-                        {(pagination.page - 1) * pagination.limit + idx + 1}
+                      <td className={`py-3 px-3 text-center ${rowStyle.tableAccentClass}`}>
+                        <input
+                          type="checkbox"
+                          disabled={hasExistingAttendance}
+                          checked={!hasExistingAttendance && selectedStudentIds.has(item.student_id)}
+                          onChange={() => toggleSelectStudent(item.student_id)}
+                          aria-label={`Pilih ${item.full_name} untuk bulk absen masuk`}
+                          className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                        />
+                      </td>
+                      <td className="py-3 px-3 text-center whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center justify-center rounded px-1.5 py-0.5 font-mono text-[11px] font-bold tabular-nums ${rowStyle.numBadgeClass}`}
+                        >
+                          {(pagination.page - 1) * pagination.limit + idx + 1}
+                        </span>
                       </td>
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-1.5 font-semibold text-slate-900">
@@ -967,6 +1495,30 @@ export function ManualAttendanceView({ currentUser }: ManualAttendanceViewProps)
           }}
         />
       </div>
+
+      {bulkCheckInModalOpen && (
+        <Suspense fallback={null}>
+          <BulkManualCheckInModal
+            open={bulkCheckInModalOpen}
+            date={date}
+            classes={classes}
+            initialClassId={classId}
+            selectedStudents={selectedRosterItems}
+            onClose={() => setBulkCheckInModalOpen(false)}
+            onCompleted={({ saved, skipped, status: savedStatus, scopeLabel, autoDeactivated }) => {
+              setSelectedStudentIds(new Set());
+              setFeedback({
+                tone: autoDeactivated > 0 ? 'warning' : saved > 0 ? 'success' : 'warning',
+                message:
+                  saved > 0
+                    ? `Bulk absen masuk (${savedStatus.toUpperCase()}) berhasil dicatat untuk ${saved} siswa (${scopeLabel})${skipped > 0 ? `, ${skipped} sudah absen dilewati` : ''}${autoDeactivated > 0 ? `. ${autoDeactivated} siswa dinonaktifkan otomatis (3x kartu ketinggalan).` : '.'}`
+                    : `Tidak ada data baru yang dicatat (${skipped} siswa sudah memiliki catatan absensi).`,
+              });
+              void loadRoster();
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

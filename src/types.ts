@@ -1,6 +1,7 @@
 export type UserRole = 'admin' | 'teacher' | 'piket';
 export type AuthRole = UserRole | 'student';
 export type StudentGender = 'L' | 'P';
+export type AttendanceStatus = 'hadir' | 'terlambat' | 'izin' | 'sakit' | 'alpa';
 
 export interface AuthUser {
   id: number;

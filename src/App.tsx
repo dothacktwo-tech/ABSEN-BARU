@@ -263,17 +263,20 @@ export default function App() {
           student_idle_timeout_minutes?: number;
         }>('/api/settings'),
       ]);
+      const currentMeta = readCachedSchoolMeta();
       setMenuItems(menuRes.items);
-      const nextSchoolName = settingsRes.school_name || schoolName;
+      const nextSchoolName = settingsRes.school_name || currentMeta.schoolName;
       const nextSchoolAddress =
-        typeof settingsRes.school_address === 'string' ? settingsRes.school_address : schoolAddress;
+        typeof settingsRes.school_address === 'string'
+          ? settingsRes.school_address
+          : currentMeta.schoolAddress;
       const nextCreatedBy =
-        typeof settingsRes.created_by === 'string' ? settingsRes.created_by : createdBy;
+        typeof settingsRes.created_by === 'string' ? settingsRes.created_by : currentMeta.createdBy;
       const nextIdleMinutes =
         typeof settingsRes.student_idle_timeout_minutes === 'number' &&
         Number.isFinite(settingsRes.student_idle_timeout_minutes)
           ? settingsRes.student_idle_timeout_minutes
-          : studentIdleTimeoutMinutes;
+          : currentMeta.studentIdleTimeoutMinutes;
 
       if (settingsRes.school_name) setSchoolName(settingsRes.school_name);
       if (typeof settingsRes.school_address === 'string') setSchoolAddress(settingsRes.school_address);
@@ -286,9 +289,13 @@ export default function App() {
         studentIdleTimeoutMinutes: nextIdleMinutes,
       });
     } catch (err) {
+      const status = (err as Error & { status?: number })?.status;
+      if (status === 401 || status === 403) {
+        return;
+      }
       console.error('Failed to load workspace metadata:', err);
     }
-  }, [createdBy, schoolAddress, schoolName, studentIdleTimeoutMinutes]);
+  }, []);
 
   const handleSelectPage = useCallback((pageId: string) => {
     setActivePage(pageId);
@@ -297,7 +304,7 @@ export default function App() {
 
   const handleLogout = useCallback(
     (reason: 'manual' | 'idle' = 'manual', idleDurationMinutes?: number) => {
-      const wasStudent = user?.role === 'student' || initialSession?.user.role === 'student';
+      const wasStudent = user?.role === 'student';
       clearPersistedSession();
       setAuthToken(null);
       clearStudentSessionProfile();
@@ -318,8 +325,12 @@ export default function App() {
       }
       void fetchAuthStatus();
     },
-    [fetchAuthStatus, initialSession, studentIdleTimeoutMinutes, user?.role]
+    [fetchAuthStatus, studentIdleTimeoutMinutes, user?.role]
   );
+
+  const handleLogoutRef = useRef(handleLogout);
+  handleLogoutRef.current = handleLogout;
+  const hasVerifiedInitialSessionRef = useRef(false);
 
   // Student idle auto-logout monitor (configurable by Admin; 0 = disabled)
   useEffect(() => {
@@ -389,9 +400,10 @@ export default function App() {
     };
   }, [user, studentIdleTimeoutMinutes, handleLogout]);
 
-  // Verify restored session against live database after refresh (revokes deleted/deactivated/password-changed accounts)
+  // Verify restored session once on initial mount (revokes deleted/password-changed accounts without re-running on logout)
   useEffect(() => {
-    if (!initialSession) return;
+    if (!initialSession || hasVerifiedInitialSessionRef.current) return;
+    hasVerifiedInitialSessionRef.current = true;
     let cancelled = false;
 
     if (initialSession.user.role !== 'student') {
@@ -410,7 +422,7 @@ export default function App() {
         if (cancelled) return;
         const status = (err as Error & { status?: number })?.status;
         if (status === 401 || status === 403) {
-          handleLogout('manual');
+          handleLogoutRef.current('manual');
         }
       }
     })();
@@ -418,7 +430,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [initialSession, loadWorkspaceMeta, handleLogout]);
+  }, [initialSession, loadWorkspaceMeta]);
 
   // Sync sign-out cleanly across multiple open browser tabs
   useEffect(() => {

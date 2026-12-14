@@ -3692,6 +3692,254 @@ apiRouter.post('/attendance/manual', requireAuth, requireRoles('admin', 'piket')
   });
 });
 
+apiRouter.get(
+  '/attendance/manual/checkin-bulk-targets',
+  requireAuth,
+  requireRoles('admin', 'piket'),
+  (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const { date: today, time: nowTime } = getJakartaDateTime();
+    const rawDate =
+      typeof req.query.date === 'string' && req.query.date.trim() ? req.query.date.trim() : today;
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : today;
+    const scope = req.query.scope === 'class' ? 'class' : 'all';
+    const classIdRaw = Number(req.query.class_id);
+    const includeInactive = req.query.include_inactive === 'true';
+
+    const checkInLimit = getCheckInLimitSetting();
+
+    let scopeLabel = 'Semua Siswa';
+    let rows: Array<{
+      id: number;
+      full_name: string;
+      class_name: string;
+      is_active: number;
+      has_log: number;
+    }> = [];
+
+    if (scope === 'class' && Number.isInteger(classIdRaw) && classIdRaw > 0) {
+      const cls = db
+        .prepare('SELECT id, class_name FROM classes WHERE id = ?')
+        .get(classIdRaw) as { id: number; class_name: string } | undefined;
+      if (!cls) {
+        res.status(404).json({ error: 'Kelas yang dipilih tidak ditemukan.' });
+        return;
+      }
+      scopeLabel = `Kelas ${cls.class_name}`;
+      rows = db
+        .prepare(
+          `SELECT s.id, s.full_name, COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name,
+                  s.is_active,
+                  CASE WHEN a.id IS NOT NULL THEN 1 ELSE 0 END AS has_log
+           FROM students s
+           LEFT JOIN classes c ON c.id = s.class_id
+           LEFT JOIN attendance_logs a ON a.student_id = s.id AND a.date = ?
+           WHERE s.class_id = ?
+           ORDER BY s.full_name ASC`
+        )
+        .all(date, classIdRaw) as typeof rows;
+    } else {
+      rows = db
+        .prepare(
+          `SELECT s.id, s.full_name, COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name,
+                  s.is_active,
+                  CASE WHEN a.id IS NOT NULL THEN 1 ELSE 0 END AS has_log
+           FROM students s
+           LEFT JOIN classes c ON c.id = s.class_id
+           LEFT JOIN attendance_logs a ON a.student_id = s.id AND a.date = ?
+           ORDER BY c.class_name ASC, s.full_name ASC`
+        )
+        .all(date) as typeof rows;
+    }
+
+    let alreadyCheckedInCount = 0;
+    let inactiveSkippedCount = 0;
+    const eligible: typeof rows = [];
+
+    for (const row of rows) {
+      if (Number(row.has_log) === 1) {
+        alreadyCheckedInCount += 1;
+        continue;
+      }
+      if (!includeInactive && Number(row.is_active) === 0) {
+        inactiveSkippedCount += 1;
+        continue;
+      }
+      eligible.push(row);
+    }
+
+    res.json({
+      date,
+      scope,
+      scopeLabel,
+      checkInLimit,
+      defaultCheckInTime: date === today ? nowTime.slice(0, 5) : checkInLimit,
+      totalInScope: rows.length,
+      matchingCount: eligible.length,
+      alreadyCheckedInCount,
+      inactiveSkippedCount,
+      ids: eligible.map((r) => r.id),
+      sampleNames: eligible.slice(0, 5).map((r) => `${r.full_name} (${r.class_name})`),
+    });
+  }
+);
+
+apiRouter.post(
+  '/attendance/manual/checkin-bulk',
+  requireAuth,
+  requireRoles('admin', 'piket'),
+  async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const { date: today, time: nowTime } = getJakartaDateTime();
+    const rawDate =
+      typeof req.body?.date === 'string' && req.body.date.trim() ? req.body.date.trim() : today;
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : today;
+
+    if (date > today) {
+      res.status(400).json({ error: 'Tidak dapat mencatat absen masuk untuk tanggal yang akan datang.' });
+      return;
+    }
+
+    const allowedStatuses = new Set(['hadir', 'terlambat', 'izin', 'sakit', 'alpa']);
+    const status =
+      typeof req.body?.status === 'string' && allowedStatuses.has(req.body.status)
+        ? (req.body.status as 'hadir' | 'terlambat' | 'izin' | 'sakit' | 'alpa')
+        : 'hadir';
+
+    const rawIds: unknown[] = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const ids: number[] = Array.from(
+      new Set<number>(
+        rawIds.map((v) => Number(v)).filter((v): v is number => Number.isInteger(v) && v > 0)
+      )
+    ).slice(0, 200);
+
+    if (ids.length === 0) {
+      res.status(400).json({ error: 'Pilih minimal 1 siswa untuk dicatat absen masuk masal.' });
+      return;
+    }
+
+    const cardIssueReason =
+      req.body?.card_issue_reason === 'kartu_ketinggalan' ||
+      req.body?.card_issue_reason === 'kartu_hilang'
+        ? (req.body.card_issue_reason as 'kartu_ketinggalan' | 'kartu_hilang')
+        : '';
+    const baseNotes =
+      typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 200) : '';
+
+    const checkInLimit = getCheckInLimitSetting();
+    const rawTime = typeof req.body?.check_in_time === 'string' ? req.body.check_in_time.trim() : '';
+    const normalizedTime =
+      rawTime && /^\d{2}:\d{2}(:\d{2})?$/.test(rawTime)
+        ? rawTime.length === 5
+          ? `${rawTime}:00`
+          : rawTime
+        : date === today
+          ? nowTime
+          : `${checkInLimit}:00`;
+
+    const finalCheckIn = status === 'hadir' || status === 'terlambat' ? normalizedTime : null;
+    const lateInfo = status === 'terlambat' ? computeLateDetail(finalCheckIn, checkInLimit) : null;
+    const finalNotes = buildAttendanceNotesWithLate(
+      baseNotes,
+      status,
+      lateInfo?.lateDetail ?? null
+    );
+
+    let saved = 0;
+    let skipped = 0;
+    let autoDeactivated = 0;
+    const savedStudents: Array<{ id: number; nisn: string; changedStudentMeta: boolean }> = [];
+
+    const existingStmt = db.prepare(
+      'SELECT id FROM attendance_logs WHERE student_id = ? AND date = ?'
+    );
+    const studentStmt = db.prepare(
+      'SELECT id, nisn, missed_card_count, is_active FROM students WHERE id = ?'
+    );
+    const insertLogStmt = db.prepare(
+      `INSERT INTO attendance_logs
+         (student_id, date, check_in_time, check_out_time, status, card_issue_reason, notes, is_locked, synced_to_supabase, updated_at)
+       VALUES (?, ?, ?, NULL, ?, ?, ?, 1, 0, datetime('now'))`
+    );
+    const updateStuMissedStmt = db.prepare(
+      'UPDATE students SET missed_card_count = ?, is_active = ?, deactivated_reason = ?, synced_to_supabase = 0 WHERE id = ?'
+    );
+
+    db.exec('BEGIN TRANSACTION');
+    try {
+      for (const studentId of ids) {
+        const existing = existingStmt.get(studentId, date) as { id: number } | undefined;
+        if (existing) {
+          skipped += 1;
+          continue;
+        }
+        const stu = studentStmt.get(studentId) as
+          | { id: number; nisn: string; missed_card_count: number; is_active: number }
+          | undefined;
+        if (!stu) {
+          skipped += 1;
+          continue;
+        }
+
+        insertLogStmt.run(studentId, date, finalCheckIn, status, cardIssueReason, finalNotes);
+        saved += 1;
+
+        let changedMeta = false;
+        if (cardIssueReason === 'kartu_ketinggalan') {
+          const nextMissed = Number(stu.missed_card_count || 0) + 1;
+          const nextActive = nextMissed >= 3 ? 0 : Number(stu.is_active ?? 1);
+          const nextReason = nextMissed >= 3 ? 'auto_missed_card' : '';
+          if (nextMissed >= 3) autoDeactivated += 1;
+          updateStuMissedStmt.run(nextMissed, nextActive, nextReason, studentId);
+          changedMeta = true;
+        }
+
+        savedStudents.push({ id: studentId, nisn: stu.nisn, changedStudentMeta: changedMeta });
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      console.error('Failed to save bulk manual check-in:', err);
+      res.status(500).json({ error: 'Gagal menyimpan bulk absen masuk.' });
+      return;
+    }
+
+    if (saved > 0) {
+      broadcastEvent({
+        type: 'attendance:updated',
+        payload: { date, status, bulkCount: saved },
+      });
+      await Promise.allSettled(
+        savedStudents.map(async (s) => {
+          await mirrorAbsensiToSupabase({
+            siswa_id: s.id,
+            nisn: s.nisn,
+            tanggal: date,
+            jam_masuk: finalCheckIn,
+            jam_pulang: null,
+            status,
+            card_issue_reason: cardIssueReason,
+            keterangan: finalNotes,
+          });
+          if (s.changedStudentMeta) {
+            await syncStudentToSupabase(s.id);
+          }
+        })
+      );
+    }
+
+    res.json({
+      saved,
+      skipped,
+      autoDeactivated,
+      date,
+      status,
+      check_in_time: finalCheckIn,
+      message: `Berhasil mencatat absen masuk masal (${status.toUpperCase()}) untuk ${saved} siswa.`,
+    });
+  }
+);
+
 apiRouter.post('/attendance/manual/unlock', requireAuth, requireAdmin, (req, res) => {
   const studentId = Number(req.body?.student_id);
   const { date: today } = getJakartaDateTime();

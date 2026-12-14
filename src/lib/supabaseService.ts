@@ -9,6 +9,7 @@ import type {
   AnnouncementItem,
   AppSettings,
   AttendanceRecord,
+  AttendanceStatus,
   AuthRole,
   AuthUser,
   CardIssueReason,
@@ -4217,6 +4218,206 @@ async function handleBulkManualCheckOut(body: {
   };
 }
 
+async function handleBulkManualCheckInTargets(params: URLSearchParams) {
+  requireStaff(['admin', 'piket']);
+  const now = getJakartaNow();
+  const rawDate = (params.get('date') || now.date).trim();
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : now.date;
+  const scope = params.get('scope') === 'class' ? 'class' : 'all';
+  const classIdParam = params.get('class_id');
+  const includeInactive = params.get('include_inactive') === 'true';
+
+  const [settings, students, kelasList, dateLogs] = await Promise.all([
+    loadSettingsRow(),
+    loadStudentsLite(true),
+    loadAllKelas(),
+    loadAbsensiByDate(date),
+  ]);
+
+  let scoped = students;
+  let scopeLabel = 'Semua Siswa';
+  if (scope === 'class' && classIdParam) {
+    const classId = Number(classIdParam);
+    const matchedClass = kelasList.find((k) => k.id === classId);
+    if (!matchedClass) {
+      throw createHttpError('Kelas yang dipilih tidak ditemukan.', 404);
+    }
+    scopeLabel = `Kelas ${matchedClass.nama_kelas}`;
+    scoped = students.filter((s) => s.kelas === matchedClass.nama_kelas);
+  }
+
+  const checkedInSet = new Set(dateLogs.map((l) => l.siswa_id));
+  let alreadyCheckedInCount = 0;
+  let inactiveSkippedCount = 0;
+  const eligible: StudentLiteRow[] = [];
+
+  for (const stu of scoped) {
+    if (checkedInSet.has(stu.id)) {
+      alreadyCheckedInCount += 1;
+      continue;
+    }
+    if (!includeInactive && stu.aktif === false) {
+      inactiveSkippedCount += 1;
+      continue;
+    }
+    eligible.push(stu);
+  }
+
+  return {
+    date,
+    scope,
+    scopeLabel,
+    checkInLimit: settings.batas_jam_masuk || '07:15',
+    defaultCheckInTime: date === now.date ? now.time.slice(0, 5) : (settings.batas_jam_masuk || '07:00'),
+    totalInScope: scoped.length,
+    matchingCount: eligible.length,
+    alreadyCheckedInCount,
+    inactiveSkippedCount,
+    ids: eligible.map((s) => s.id),
+    sampleNames: eligible.slice(0, 5).map((s) => `${s.nama} (${s.kelas})`),
+  };
+}
+
+async function handleBulkManualCheckIn(body: {
+  date?: string;
+  ids?: unknown[];
+  status?: AttendanceStatus;
+  check_in_time?: string | null;
+  card_issue_reason?: CardIssueReason;
+  notes?: string;
+}) {
+  requireStaff(['admin', 'piket']);
+  const sb = requireSupabase();
+  const now = getJakartaNow();
+  const rawDate = typeof body.date === 'string' && body.date.trim() ? body.date.trim() : now.date;
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : now.date;
+
+  if (date > now.date) {
+    throw createHttpError('Tidak dapat mencatat absen masuk untuk tanggal yang akan datang.', 400);
+  }
+
+  const allowedStatuses: AttendanceStatus[] = ['hadir', 'terlambat', 'izin', 'sakit', 'alpa'];
+  const status: AttendanceStatus = allowedStatuses.includes(body.status as AttendanceStatus)
+    ? (body.status as AttendanceStatus)
+    : 'hadir';
+
+  const rawIds = Array.isArray(body.ids) ? body.ids : [];
+  const ids = Array.from(
+    new Set(
+      rawIds
+        .map((v) => Number(v))
+        .filter((v): v is number => Number.isInteger(v) && v > 0)
+    )
+  ).slice(0, 200);
+
+  if (ids.length === 0) {
+    throw createHttpError('Pilih minimal 1 siswa untuk dicatat absen masuk masal.', 400);
+  }
+
+  const cardReason: CardIssueReason =
+    body.card_issue_reason === 'kartu_hilang' || body.card_issue_reason === 'kartu_ketinggalan'
+      ? body.card_issue_reason
+      : '';
+  const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 200) : '';
+  const settings = await loadSettingsRow();
+
+  const rawProvidedTime = typeof body.check_in_time === 'string' ? body.check_in_time.trim() : '';
+  const normalizedTime =
+    rawProvidedTime && /^\d{2}:\d{2}(:\d{2})?$/.test(rawProvidedTime)
+      ? rawProvidedTime.length === 5
+        ? `${rawProvidedTime}:00`
+        : rawProvidedTime
+      : date === now.date
+        ? now.time
+        : `${settings.batas_jam_masuk || '07:00'}:00`;
+
+  const checkInTime = status === 'hadir' || status === 'terlambat' ? normalizedTime : null;
+
+  // Never overwrite students who already have an attendance record on this date
+  const { data: existingLogs, error: existErr } = await sb
+    .from('absensi')
+    .select('siswa_id')
+    .eq('tanggal', date)
+    .in('siswa_id', ids);
+
+  if (existErr) {
+    throw createHttpError(`Gagal memeriksa riwayat absensi siswa: ${existErr.message}`, 500);
+  }
+
+  const existingSet = new Set((existingLogs || []).map((r) => Number(r.siswa_id)));
+  const eligibleIds = ids.filter((id) => !existingSet.has(id));
+  const skipped = ids.length - eligibleIds.length;
+
+  if (eligibleIds.length === 0) {
+    return {
+      saved: 0,
+      skipped,
+      autoDeactivated: 0,
+      date,
+      status,
+      check_in_time: checkInTime,
+      message: 'Semua siswa pada batch ini sudah memiliki catatan absensi.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const payload = eligibleIds.map((studentId) => ({
+    siswa_id: studentId,
+    tanggal: date,
+    jam_masuk: checkInTime,
+    jam_pulang: null,
+    status,
+    keterangan_kartu: cardReason,
+    keterangan: notes,
+    updated_at: nowIso,
+  }));
+
+  const { error: upsertErr } = await sb
+    .from('absensi')
+    .upsert(payload, { onConflict: 'siswa_id,tanggal' });
+
+  if (upsertErr) {
+    throw createHttpError(`Gagal menyimpan bulk absen masuk: ${upsertErr.message}`, 500);
+  }
+
+  for (const id of eligibleIds) {
+    manualUnlockedKeys.delete(`${id}:${date}`);
+  }
+  invalidateAttendanceCaches(date);
+
+  let autoDeactivated = 0;
+  if (cardReason === 'kartu_ketinggalan') {
+    const { data: stuRows } = await sb
+      .from('siswa')
+      .select('id, kartu_ketinggalan_count')
+      .in('id', eligibleIds);
+    for (const row of stuRows || []) {
+      const nextCount = Number(row.kartu_ketinggalan_count || 0) + 1;
+      const patch: Record<string, unknown> = {
+        kartu_ketinggalan_count: nextCount,
+        updated_at: nowIso,
+      };
+      if (nextCount >= 3) {
+        patch.aktif = false;
+        patch.alasan_nonaktif = 'auto_missed_card';
+        autoDeactivated += 1;
+      }
+      await sb.from('siswa').update(patch).eq('id', Number(row.id));
+    }
+    invalidateStudentsCache();
+  }
+
+  return {
+    saved: eligibleIds.length,
+    skipped,
+    autoDeactivated,
+    date,
+    status,
+    check_in_time: checkInTime,
+    message: `Berhasil mencatat absen masuk masal (${status.toUpperCase()}) untuk ${eligibleIds.length} siswa.`,
+  };
+}
+
 // ============================================================================
 // Reports (Attendance Summary & Logs + Student Report + Analytics)
 // ============================================================================
@@ -5981,6 +6182,12 @@ export async function dispatchSupabaseApi<T>(url: string, options: RequestInit =
   }
   if (pathname === '/api/attendance/manual' && method === 'POST') {
     return (await handleSaveManualAttendance(body as unknown as Parameters<typeof handleSaveManualAttendance>[0])) as T;
+  }
+  if (pathname === '/api/attendance/manual/checkin-bulk-targets' && method === 'GET') {
+    return (await handleBulkManualCheckInTargets(params)) as T;
+  }
+  if (pathname === '/api/attendance/manual/checkin-bulk' && method === 'POST') {
+    return (await handleBulkManualCheckIn(body as unknown as Parameters<typeof handleBulkManualCheckIn>[0])) as T;
   }
   if (pathname === '/api/attendance/manual/checkout' && method === 'POST') {
     return (await handleManualCheckOut(body as { student_id: number; date?: string; check_out_time?: string })) as T;

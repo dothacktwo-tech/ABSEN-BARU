@@ -35,7 +35,8 @@ function getCacheTtlMs(url: string): number {
     url.startsWith('/api/supabase/') ||
     url.startsWith('/api/students/bulk-status-targets') ||
     url.startsWith('/api/students/reactivation-requests') ||
-    url.startsWith('/api/students/password-requests')
+    url.startsWith('/api/students/password-requests') ||
+    url.startsWith('/api/attendance/manual/checkin-bulk-targets')
   ) {
     return 0;
   }
