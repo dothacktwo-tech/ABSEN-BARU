@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   HardDriveDownload,
+  KeyRound,
   Loader2,
   Plus,
   RefreshCw,
@@ -16,6 +17,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { apiFetch, downloadBackupJson } from '../lib/api';
+import { formatPasswordDeadlineLabel } from '../lib/appVersion';
 import type { AppSettings, HolidayItem } from '../types';
 import { ConfirmModal } from './ConfirmModal';
 import { SettingsSkeleton } from './Skeleton';
@@ -49,6 +51,14 @@ interface ParsedBackupPreview {
 
 const IDLE_PRESETS = [5, 10, 15, 30, 60] as const;
 
+const PW_DEADLINE_PRESETS: ReadonlyArray<{ hours: number; label: string }> = [
+  { hours: 24, label: '24 Jam (1 Hari)' },
+  { hours: 48, label: '48 Jam (2 Hari)' },
+  { hours: 72, label: '72 Jam (3 Hari)' },
+  { hours: 168, label: '7 Hari (168 Jam)' },
+  { hours: 336, label: '14 Hari (336 Jam)' },
+];
+
 const WEEKDAYS: Array<{ day: number; label: string }> = [
   { day: 1, label: 'Senin' },
   { day: 2, label: 'Selasa' },
@@ -76,6 +86,8 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
   const [schoolDays, setSchoolDays] = useState<number[]>([1, 2, 3, 4, 5]);
   const [studentIdleEnabled, setStudentIdleEnabled] = useState(true);
   const [studentIdleMinutes, setStudentIdleMinutes] = useState(15);
+  const [pwDeadlineEnabled, setPwDeadlineEnabled] = useState(true);
+  const [pwDeadlineHours, setPwDeadlineHours] = useState(48);
   const [holidays, setHolidays] = useState<HolidayItem[]>([]);
   const [deviceToken, setDeviceToken] = useState('');
   const [tokenFromEnv, setTokenFromEnv] = useState(false);
@@ -125,6 +137,13 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
           : 15;
       setStudentIdleEnabled(idleMin > 0);
       setStudentIdleMinutes(idleMin > 0 ? idleMin : 15);
+      const pwHours =
+        typeof res.password_change_deadline_hours === 'number' &&
+        Number.isFinite(res.password_change_deadline_hours)
+          ? res.password_change_deadline_hours
+          : 48;
+      setPwDeadlineEnabled(pwHours > 0);
+      setPwDeadlineHours(pwHours > 0 ? pwHours : 48);
       setHolidays(Array.isArray(res.holidays) ? res.holidays : []);
       setDeviceToken(res.device_token || '');
       setTokenFromEnv(Boolean(res.token_from_env));
@@ -153,6 +172,9 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
     const effectiveIdleMinutes = studentIdleEnabled
       ? Math.min(180, Math.max(1, Math.round(Number(studentIdleMinutes) || 15)))
       : 0;
+    const effectivePwDeadlineHours = pwDeadlineEnabled
+      ? Math.min(720, Math.max(1, Math.round(Number(pwDeadlineHours) || 48)))
+      : 0;
     try {
       const res = await apiFetch<AppSettings>('/api/settings', {
         method: 'PUT',
@@ -164,6 +186,7 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
           check_out_start: checkOutStart,
           school_days: schoolDays,
           student_idle_timeout_minutes: effectiveIdleMinutes,
+          password_change_deadline_hours: effectivePwDeadlineHours,
         }),
       });
       onSettingsUpdated({
@@ -173,7 +196,7 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
         student_idle_timeout_minutes: res.student_idle_timeout_minutes ?? effectiveIdleMinutes,
       });
       setMessage(
-        'Pengaturan identitas sekolah, jam absensi, jadwal Dapodik, dan batas sesi siswa berhasil disimpan.'
+        'Pengaturan identitas sekolah, jam absensi, jadwal Dapodik, batas sesi siswa, dan batas ganti password awal berhasil disimpan.'
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan.');
@@ -589,6 +612,89 @@ export function SettingsView({ onSettingsUpdated }: SettingsViewProps) {
           ) : (
             <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
               Auto-logout tidak aktif. Sesi siswa akan tetap terbuka sampai siswa menekan tombol Keluar.
+            </div>
+          )}
+        </div>
+
+        {/* Student Default-Password Change Deadline & Auto-Deactivation Setting */}
+        <div className="pt-5 border-t border-slate-100 space-y-3.5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-50 text-amber-600 mt-0.5">
+                <KeyRound className="h-4 w-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Batas Waktu Ganti Password Awal &amp; Nonaktif Otomatis Siswa
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500 leading-relaxed">
+                  Atur batas waktu bagi siswa yang masih memakai password bawaan (NISN) sejak login pertama sebelum akun dinonaktifkan otomatis oleh sistem.
+                </p>
+              </div>
+            </div>
+
+            <label className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={pwDeadlineEnabled}
+                onChange={(e) => setPwDeadlineEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+              />
+              <span>{pwDeadlineEnabled ? 'Aktif' : 'Nonaktif'}</span>
+            </label>
+          </div>
+
+          {pwDeadlineEnabled ? (
+            <div className="rounded-xl border border-amber-200/80 bg-amber-50/40 p-4 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {PW_DEADLINE_PRESETS.map((preset) => (
+                    <button
+                      key={preset.hours}
+                      type="button"
+                      onClick={() => setPwDeadlineHours(preset.hours)}
+                      className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        pwDeadlineHours === preset.hours
+                          ? 'border-amber-500 bg-amber-100/80 text-amber-900'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <label className="text-xs font-semibold text-slate-700" htmlFor="set-pw-deadline-hrs">
+                    Durasi Kustom:
+                  </label>
+                  <input
+                    id="set-pw-deadline-hrs"
+                    type="number"
+                    min={1}
+                    max={720}
+                    value={pwDeadlineHours}
+                    onChange={(e) =>
+                      setPwDeadlineHours(
+                        Math.min(720, Math.max(1, Number.parseInt(e.target.value || '1', 10) || 1))
+                      )
+                    }
+                    className="w-20 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-center font-mono text-xs font-bold text-slate-900 focus:border-amber-500 focus:outline-none"
+                  />
+                  <span className="text-xs text-slate-500">jam</span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-amber-200/60 text-[11.5px] text-amber-900">
+                <span>
+                  Batas aktif saat ini: <strong>{formatPasswordDeadlineLabel(pwDeadlineHours)}</strong> sejak login perdana siswa.
+                </span>
+                <span className="text-amber-700">Maksimal 720 jam (30 hari)</span>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+              Nonaktif otomatis dimatikan. Akun siswa yang belum mengganti password awal tidak akan dinonaktifkan otomatis oleh sistem.
             </div>
           )}
         </div>

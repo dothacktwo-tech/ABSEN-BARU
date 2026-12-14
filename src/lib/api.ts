@@ -31,7 +31,14 @@ const MAX_API_CACHE_ENTRIES = 60;
 function getCacheTtlMs(url: string): number {
   if (url.includes('refresh=1')) return 0;
   if (url.startsWith('/api/auth/me') || url.startsWith('/api/backup/')) return 0;
-  if (url.startsWith('/api/supabase/')) return 0;
+  if (
+    url.startsWith('/api/supabase/') ||
+    url.startsWith('/api/students/bulk-status-targets') ||
+    url.startsWith('/api/students/reactivation-requests') ||
+    url.startsWith('/api/students/password-requests')
+  ) {
+    return 0;
+  }
   if (url.startsWith('/api/settings') || url.startsWith('/api/menu') || url.startsWith('/api/classes')) {
     return 120_000; // 2 min (immediately invalidated on any write)
   }

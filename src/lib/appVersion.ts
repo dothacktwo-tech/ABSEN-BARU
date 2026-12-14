@@ -19,10 +19,58 @@ export interface ManagedSupabaseTableSpec {
   }>;
 }
 
-export const APP_VERSION = '2.7.0';
-export const APP_RELEASE_DATE = '2026-05-15';
+export const APP_VERSION = '2.9.0';
+export const APP_RELEASE_DATE = '2026-05-19';
+
+export function formatPasswordDeadlineLabel(hours: number): string {
+  const safeHours = Math.max(0, Math.round(Number(hours) || 0));
+  if (safeHours <= 0) return 'Nonaktif (Tanpa batas otomatis)';
+  if (safeHours % 24 === 0) {
+    const days = safeHours / 24;
+    if (days <= 3) {
+      return `${days}x24 jam (${safeHours} jam)`;
+    }
+    return `${days} hari (${safeHours} jam)`;
+  }
+  if (safeHours > 24) {
+    const days = Math.floor(safeHours / 24);
+    const rem = safeHours % 24;
+    return `${days} hari ${rem} jam (${safeHours} jam)`;
+  }
+  return `${safeHours} jam`;
+}
 
 export const APP_UPDATES: AppUpdateEntry[] = [
+  {
+    version: '2.9.0',
+    releasedAt: '2026-05-19',
+    title: 'Login Portal Akun Nonaktif, Pengajuan Aktivasi & Verifikasi Otomatis 1x24 Jam',
+    summary:
+      'Siswa dengan akun nonaktif tetap dapat login ke portal untuk melihat status akun (Aktif/Nonaktif), penjelasan larangan absensi RFID, serta mengajukan pengaktifan akun yang diverifikasi Admin atau otomatis aktif dalam 1x24 jam — skema yang sama berlaku untuk verifikasi ganti password awal.',
+    requiresSchemaUpdate: true,
+    affectedTables: ['siswa'],
+    changes: [
+      'Kolom baru siswa.reactivation_requested_at dan siswa.reactivation_note untuk mencatat pengajuan aktivasi ulang akun dari portal siswa.',
+      'Siswa dengan akun nonaktif tetap bisa login ke dashboard untuk melihat status Aktif/Nonaktif dan mengajukan pengaktifan akun, sementara absensi kartu RFID tetap diblokir sampai akun aktif.',
+      'Verifikasi Admin & verifikasi otomatis 1x24 jam diterapkan seragam untuk pengajuan pengaktifan akun siswa maupun pengajuan penggantian password awal.',
+      'Antrean Verifikasi Pengaktifan Akun Siswa tersedia di halaman Data Siswa bagi Administrator.',
+    ],
+  },
+  {
+    version: '2.8.0',
+    releasedAt: '2026-05-18',
+    title: 'Batas Waktu Ganti Password Awal & Aktif/Nonaktif Siswa Masal',
+    summary:
+      'Admin kini dapat mengatur durasi batas waktu penggantian password default siswa (1–720 jam atau nonaktif) serta mengaktifkan/menonaktifkan siswa secara masal dengan pop-up animasi progress penyimpanan ke database.',
+    requiresSchemaUpdate: true,
+    affectedTables: ['pengaturan'],
+    changes: [
+      'Kolom baru pengaturan.password_change_deadline_hours (default 48 jam; 0 = nonaktif) untuk mengelola tenggat penggantian password awal siswa.',
+      'Fitur Aktif/Nonaktif Siswa Masal (per siswa terpilih, per kelas, atau semua siswa) dengan tombol Simpan dan pop-up animasi loading progress ke database.',
+      'Penonaktifan otomatis akun siswa yang melewati batas waktu kini mengikuti durasi yang diatur Admin secara real-time di Supabase maupun server.',
+      'Mengaktifkan kembali akun siswa atau mereset password otomatis menyegarkan waktu login awal sehingga siswa mendapat tenggat waktu baru.',
+    ],
+  },
   {
     version: '2.7.0',
     releasedAt: '2026-05-15',
@@ -112,6 +160,8 @@ export const MANAGED_SUPABASE_TABLE_SPECS: readonly ManagedSupabaseTableSpec[] =
       { name: 'aktif', sqlDefinition: 'BOOLEAN NOT NULL DEFAULT TRUE', detail: 'Status aktif akun siswa' },
       { name: 'kartu_ketinggalan_count', sqlDefinition: 'INTEGER NOT NULL DEFAULT 0', detail: 'Jumlah kartu ketinggalan' },
       { name: 'alasan_nonaktif', sqlDefinition: "TEXT NOT NULL DEFAULT ''", detail: 'Alasan penonaktifan akun' },
+      { name: 'reactivation_requested_at', sqlDefinition: 'TEXT NULL', detail: 'Waktu pengajuan pengaktifan akun siswa (auto-verifikasi 1x24 jam)' },
+      { name: 'reactivation_note', sqlDefinition: "TEXT NOT NULL DEFAULT ''", detail: 'Catatan pengajuan pengaktifan akun dari siswa' },
     ],
   },
   {
@@ -174,6 +224,11 @@ export const MANAGED_SUPABASE_TABLE_SPECS: readonly ManagedSupabaseTableSpec[] =
         name: 'student_idle_timeout_minutes',
         sqlDefinition: 'INTEGER NOT NULL DEFAULT 15',
         detail: 'Durasi auto-logout siswa saat tidak ada aktivitas (menit, 0 = nonaktif)',
+      },
+      {
+        name: 'password_change_deadline_hours',
+        sqlDefinition: 'INTEGER NOT NULL DEFAULT 48',
+        detail: 'Batas waktu ganti password awal sebelum akun siswa nonaktif otomatis (jam, 0 = nonaktif)',
       },
     ],
   },
@@ -249,6 +304,8 @@ CREATE TABLE IF NOT EXISTS public.siswa (
   aktif BOOLEAN NOT NULL DEFAULT TRUE,
   kartu_ketinggalan_count INTEGER NOT NULL DEFAULT 0,
   alasan_nonaktif TEXT NOT NULL DEFAULT '',
+  reactivation_requested_at TEXT NULL,
+  reactivation_note TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -299,6 +356,7 @@ CREATE TABLE IF NOT EXISTS public.pengaturan (
   mulai_jam_pulang TEXT NOT NULL DEFAULT '14:00',
   hari_sekolah TEXT NOT NULL DEFAULT '[1,2,3,4,5]',
   student_idle_timeout_minutes INTEGER NOT NULL DEFAULT 15,
+  password_change_deadline_hours INTEGER NOT NULL DEFAULT 48,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -310,10 +368,13 @@ ALTER TABLE public.siswa ADD COLUMN IF NOT EXISTS password_verified_at TEXT NULL
 ALTER TABLE public.siswa ADD COLUMN IF NOT EXISTS first_login_at TEXT NULL;
 ALTER TABLE public.siswa ADD COLUMN IF NOT EXISTS kartu_ketinggalan_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE public.siswa ADD COLUMN IF NOT EXISTS alasan_nonaktif TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.siswa ADD COLUMN IF NOT EXISTS reactivation_requested_at TEXT NULL;
+ALTER TABLE public.siswa ADD COLUMN IF NOT EXISTS reactivation_note TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.absensi ADD COLUMN IF NOT EXISTS keterangan_kartu TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.pengaturan ADD COLUMN IF NOT EXISTS alamat_sekolah TEXT NOT NULL DEFAULT 'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258';
 ALTER TABLE public.pengaturan ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'Tim IT Sekolah';
 ALTER TABLE public.pengaturan ADD COLUMN IF NOT EXISTS student_idle_timeout_minutes INTEGER NOT NULL DEFAULT 15;
+ALTER TABLE public.pengaturan ADD COLUMN IF NOT EXISTS password_change_deadline_hours INTEGER NOT NULL DEFAULT 48;
 
 -- 9. Index Performa untuk 800+ Siswa & Scan RFID Instan
 CREATE INDEX IF NOT EXISTS idx_users_email ON public.users (email);

@@ -12,11 +12,13 @@ import {
   Printer,
   RotateCcw,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
   User,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
@@ -29,6 +31,7 @@ import type {
   StudentGender,
   StudentItem,
   StudentPasswordRequest,
+  StudentReactivationRequest,
 } from '../types';
 import { ConfirmModal } from './ConfirmModal';
 import { Pagination } from './Pagination';
@@ -36,6 +39,10 @@ import { TableSkeletonRows } from './Skeleton';
 
 const BulkImportStudentsModal = lazy(() =>
   import('./BulkImportStudentsModal').then((m) => ({ default: m.BulkImportStudentsModal }))
+);
+
+const BulkStudentStatusModal = lazy(() =>
+  import('./BulkStudentStatusModal').then((m) => ({ default: m.BulkStudentStatusModal }))
 );
 
 interface StudentsViewProps {
@@ -82,9 +89,34 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
   const [selectedPendingIds, setSelectedPendingIds] = useState<Set<number>>(new Set());
   const [bulkVerifying, setBulkVerifying] = useState(false);
   const [verifyAllConfirmOpen, setVerifyAllConfirmOpen] = useState(false);
+
+  // Admin-only Pending Student Account Reactivation Queue
+  const [reactivationRequests, setReactivationRequests] = useState<StudentReactivationRequest[]>([]);
+  const [totalPendingReactivations, setTotalPendingReactivations] = useState(0);
+  const [reactPage, setReactPage] = useState(1);
+  const [reactLimit, setReactLimit] = useState(5);
+  const [reactSearch, setReactSearch] = useState('');
+  const debouncedReactSearch = useSearchDebounce(reactSearch, 450, 3);
+  const [reactPagination, setReactPagination] = useState<PaginationMeta>({
+    page: 1,
+    limit: 5,
+    total: 0,
+    totalPages: 1,
+  });
+  const [reactLoading, setReactLoading] = useState(false);
+  const [verifyingReactId, setVerifyingReactId] = useState<number | null>(null);
+  const [selectedReactIds, setSelectedReactIds] = useState<Set<number>>(new Set());
+  const [bulkReactVerifying, setBulkReactVerifying] = useState(false);
+  const [verifyAllReactConfirmOpen, setVerifyAllReactConfirmOpen] = useState(false);
+
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
   const [bulkModalOpen, setBulkModalOpen] = useState(false);
+  const [bulkStatusModalOpen, setBulkStatusModalOpen] = useState(false);
+  const [bulkStatusInitialScope, setBulkStatusInitialScope] = useState<
+    'selected' | 'class' | 'all' | undefined
+  >(undefined);
+  const [bulkStatusInitialActive, setBulkStatusInitialActive] = useState(true);
 
   // Add/Edit Modal state
   const [modalOpen, setModalOpen] = useState(false);
@@ -202,12 +234,55 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
   }, [isAdmin, reqPage, reqLimit, debouncedReqSearch]);
 
   useEffect(() => {
+    setReactPage(1);
+  }, [debouncedReactSearch]);
+
+  useEffect(() => {
+    setSelectedReactIds(new Set());
+  }, [reactPage, reactLimit, debouncedReactSearch]);
+
+  const loadReactivationRequests = useCallback(async () => {
+    if (!isAdmin) return;
+    setReactLoading(true);
+    try {
+      const params = new URLSearchParams({
+        page: String(reactPage),
+        limit: String(reactLimit),
+      });
+      if (debouncedReactSearch.trim()) {
+        params.set('search', debouncedReactSearch.trim());
+      }
+      const res = await apiFetch<{
+        requests: StudentReactivationRequest[];
+        totalPending: number;
+        pagination: PaginationMeta;
+      }>(`/api/students/reactivation-requests?${params.toString()}`);
+      setReactivationRequests(res.requests);
+      setTotalPendingReactivations(res.totalPending ?? res.pagination?.total ?? res.requests.length);
+      if (res.pagination) {
+        setReactPagination(res.pagination);
+        if (res.pagination.page !== reactPage) {
+          setReactPage(res.pagination.page);
+        }
+      }
+    } catch {
+      // ignore if non-admin
+    } finally {
+      setReactLoading(false);
+    }
+  }, [isAdmin, reactPage, reactLimit, debouncedReactSearch]);
+
+  useEffect(() => {
     void loadData();
   }, [loadData]);
 
   useEffect(() => {
     void loadPasswordRequests();
   }, [loadPasswordRequests]);
+
+  useEffect(() => {
+    void loadReactivationRequests();
+  }, [loadReactivationRequests]);
 
   // Automatically focus RFID UID input whenever modal opens
   useEffect(() => {
@@ -296,10 +371,13 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
           ? wasAutoMissed || (student.missed_card_count ?? 0) > 0
             ? `Siswa ${student.full_name} berhasil diaktifkan kembali dan hitungan kartu ketinggalan direset ke 0/3.`
             : wasAutoPasswordExpired
-              ? `Siswa ${student.full_name} berhasil diaktifkan kembali dengan masa tenggang 2x24 jam baru.`
+              ? `Siswa ${student.full_name} berhasil diaktifkan kembali dengan masa tenggang ganti password baru.`
               : `Siswa ${student.full_name} berhasil diaktifkan kembali.`
           : `Siswa ${student.full_name} berhasil dinonaktifkan.`
       );
+      if (nextActive) {
+        void loadReactivationRequests();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal mengubah status siswa.');
     } finally {
@@ -414,6 +492,119 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
       );
     } finally {
       setBulkVerifying(false);
+    }
+  }
+
+  async function handleVerifyReactivation(studentId: number, action: 'approve' | 'reject') {
+    if (!isAdmin) return;
+    setVerifyingReactId(studentId);
+    setError('');
+    setFeedback('');
+    try {
+      const res = await apiFetch<{ verified: boolean; message: string }>(
+        `/api/students/${studentId}/reactivation-verify`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ action }),
+        }
+      );
+      setSelectedReactIds((prev) => {
+        if (!prev.has(studentId)) return prev;
+        const next = new Set(prev);
+        next.delete(studentId);
+        return next;
+      });
+      setFeedback(res.message);
+      await Promise.all([loadReactivationRequests(), loadData()]);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Gagal memproses pengajuan pengaktifan akun siswa.'
+      );
+    } finally {
+      setVerifyingReactId(null);
+    }
+  }
+
+  function toggleSelectReact(id: number) {
+    setSelectedReactIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }
+
+  const allReactOnPageSelected =
+    reactivationRequests.length > 0 &&
+    reactivationRequests.every((r) => selectedReactIds.has(r.id));
+
+  function toggleSelectAllReactOnPage() {
+    setSelectedReactIds((prev) => {
+      const next = new Set(prev);
+      if (allReactOnPageSelected) {
+        reactivationRequests.forEach((r) => next.delete(r.id));
+      } else {
+        reactivationRequests.forEach((r) => next.add(r.id));
+      }
+      return next;
+    });
+  }
+
+  async function handleBulkVerifyReactSelected(action: 'approve' | 'reject') {
+    if (!isAdmin) return;
+    const ids = Array.from(selectedReactIds);
+    if (ids.length === 0) return;
+    setBulkReactVerifying(true);
+    setError('');
+    setFeedback('');
+    try {
+      const res = await apiFetch<{ processedCount: number; message: string }>(
+        '/api/students/reactivation-verify-bulk',
+        {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'selected', ids, action }),
+        }
+      );
+      setSelectedReactIds(new Set());
+      setFeedback(res.message);
+      await Promise.all([loadReactivationRequests(), loadData()]);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Gagal memproses verifikasi pengaktifan akun terpilih.'
+      );
+    } finally {
+      setBulkReactVerifying(false);
+    }
+  }
+
+  async function handleVerifyAllReactivations() {
+    if (!isAdmin) return;
+    setBulkReactVerifying(true);
+    setError('');
+    setFeedback('');
+    try {
+      const res = await apiFetch<{ processedCount: number; message: string }>(
+        '/api/students/reactivation-verify-bulk',
+        {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'all', action: 'approve' }),
+        }
+      );
+      setVerifyAllReactConfirmOpen(false);
+      setSelectedReactIds(new Set());
+      setReactSearch('');
+      setReactPage(1);
+      setFeedback(res.message);
+      await Promise.all([loadReactivationRequests(), loadData()]);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Gagal mengaktifkan seluruh pengajuan akun siswa.'
+      );
+    } finally {
+      setBulkReactVerifying(false);
     }
   }
 
@@ -584,10 +775,14 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
     }
   }
 
-  const selectedSampleNames = students
-    .filter((s) => selectedIds.has(s.id))
-    .slice(0, 3)
-    .map((s) => s.full_name);
+  const selectedStudentItems = students.filter((s) => selectedIds.has(s.id));
+  const selectedSampleNames = selectedStudentItems.slice(0, 3).map((s) => s.full_name);
+
+  function openBulkStatusModal(scope?: 'selected' | 'class' | 'all', defaultActive = true) {
+    setBulkStatusInitialScope(scope);
+    setBulkStatusInitialActive(defaultActive);
+    setBulkStatusModalOpen(true);
+  }
 
   return (
     <div className="space-y-5">
@@ -618,6 +813,16 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
               >
                 <Printer className="h-4 w-4 shrink-0" />
                 <span>Cetak Laporan &amp; Akun</span>
+              </button>
+            )}
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => openBulkStatusModal(selectedIds.size > 0 ? 'selected' : 'class', true)}
+                className="inline-flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100/80 px-3.5 py-2 text-xs font-semibold text-indigo-700 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Power className="h-4 w-4 shrink-0" />
+                <span>Aktif/Nonaktif Masal</span>
               </button>
             )}
             {isAdmin && (
@@ -659,6 +864,200 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
         </div>
       )}
 
+      {/* Admin-only Pending Student Account Reactivation Queue (Paginated + Bulk + Approve All) */}
+      {isAdmin && (totalPendingReactivations > 0 || reactSearch.trim().length > 0) && (
+        <section className="rounded-xl border border-rose-200 bg-rose-50/70 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-rose-100 text-rose-700 shrink-0">
+                <ShieldAlert className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-rose-950 tabular-nums">
+                  Verifikasi Pengaktifan Akun Siswa ({totalPendingReactivations} menunggu)
+                </h2>
+                <p className="text-xs text-rose-800">
+                  Siswa nonaktif mengajukan aktivasi kembali agar bisa absensi RFID. Jika belum diproses manual, akun akan otomatis aktif dalam 1x24 jam.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedReactIds.size > 0 && (
+                <>
+                  <button
+                    type="button"
+                    disabled={bulkReactVerifying}
+                    onClick={() => void handleBulkVerifyReactSelected('reject')}
+                    className="rounded-lg border border-rose-200 bg-white hover:bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Tolak Terpilih ({selectedReactIds.size})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkReactVerifying}
+                    onClick={() => void handleBulkVerifyReactSelected('approve')}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <UserCheck className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {bulkReactVerifying
+                        ? 'Memproses...'
+                        : `Aktifkan Terpilih (${selectedReactIds.size})`}
+                    </span>
+                  </button>
+                </>
+              )}
+
+              {totalPendingReactivations > 0 && (
+                <button
+                  type="button"
+                  disabled={bulkReactVerifying}
+                  onClick={() => setVerifyAllReactConfirmOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <UserCheck className="h-3.5 w-3.5 shrink-0" />
+                  <span>Aktifkan Semua ({totalPendingReactivations})</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-rose-200/80 bg-white overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-rose-100 bg-rose-50/35 flex flex-wrap items-center justify-between gap-3">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={allReactOnPageSelected}
+                  onChange={toggleSelectAllReactOnPage}
+                  disabled={reactLoading || reactivationRequests.length === 0}
+                  aria-label="Pilih semua pengajuan pengaktifan akun di halaman ini"
+                  className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
+                />
+                <span>Pilih semua di halaman ini ({reactivationRequests.length})</span>
+              </label>
+
+              <div className="relative w-full sm:w-64">
+                <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={reactSearch}
+                  onChange={(e) => setReactSearch(e.target.value)}
+                  placeholder="Cari nama, NISN, atau kelas..."
+                  className="w-full rounded-lg border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 focus:border-rose-500 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {reactLoading ? (
+              <div className="px-4 py-6 text-center text-xs text-slate-500">
+                Memuat daftar pengajuan pengaktifan akun...
+              </div>
+            ) : reactivationRequests.length === 0 ? (
+              <div className="px-4 py-6 text-center text-xs text-slate-500">
+                Tidak ada pengajuan pengaktifan akun yang cocok dengan pencarian Anda.
+              </div>
+            ) : (
+              <div className="divide-y divide-rose-200/60">
+                {reactivationRequests.map((reqItem, reqIdx) => {
+                  const queueNum = (reactPagination.page - 1) * reactPagination.limit + reqIdx + 1;
+                  const isChecked = selectedReactIds.has(reqItem.id);
+                  const requestedTimeLabel = reqItem.reactivation_requested_at
+                    ? new Date(reqItem.reactivation_requested_at).toLocaleString('id-ID', {
+                        timeZone: 'Asia/Jakarta',
+                        day: '2-digit',
+                        month: 'short',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })
+                    : '';
+                  return (
+                    <div
+                      key={reqItem.id}
+                      className={`px-4 py-3 flex flex-wrap items-center justify-between gap-3 transition-colors ${
+                        isChecked ? 'bg-emerald-50/45' : 'hover:bg-rose-50/30'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => toggleSelectReact(reqItem.id)}
+                          aria-label={`Pilih pengajuan pengaktifan ${reqItem.full_name}`}
+                          className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer shrink-0"
+                        />
+                        <span className="mt-0.5 font-mono text-xs font-semibold text-rose-700 tabular-nums shrink-0">
+                          {queueNum}.
+                        </span>
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-xs font-bold text-slate-900">{reqItem.full_name}</div>
+                          <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-slate-500 tabular-nums">
+                            <span className="font-mono">NISN {reqItem.nisn}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{reqItem.class_name}</span>
+                            {requestedTimeLabel && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Diajukan {requestedTimeLabel} WIB</span>
+                              </>
+                            )}
+                          </div>
+                          <div className="text-[11.5px] text-rose-700 font-medium">
+                            Alasan nonaktif:{' '}
+                            {reqItem.deactivated_reason_label ||
+                              reqItem.deactivated_reason ||
+                              'Dinonaktifkan oleh Administrator sekolah'}
+                          </div>
+                          {reqItem.reactivation_note && (
+                            <div className="text-[11.5px] text-slate-600">
+                              Catatan siswa: &ldquo;{reqItem.reactivation_note}&rdquo;
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={verifyingReactId === reqItem.id || bulkReactVerifying}
+                          onClick={() => void handleVerifyReactivation(reqItem.id, 'reject')}
+                          className="rounded-lg border border-rose-200 bg-white hover:bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          Tolak
+                        </button>
+                        <button
+                          type="button"
+                          disabled={verifyingReactId === reqItem.id || bulkReactVerifying}
+                          onClick={() => void handleVerifyReactivation(reqItem.id, 'approve')}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <UserCheck className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            {verifyingReactId === reqItem.id ? 'Memproses...' : 'Verifikasi & Aktifkan'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <Pagination
+              meta={reactPagination}
+              loading={reactLoading}
+              limitOptions={[5, 10, 25, 50]}
+              onPageChange={setReactPage}
+              onLimitChange={(nextLimit) => {
+                setReactLimit(nextLimit);
+                setReactPage(1);
+              }}
+            />
+          </div>
+        </section>
+      )}
+
       {/* Admin-only Pending Student Password Change Verification Queue (Paginated + Bulk + Verify All) */}
       {isAdmin && (totalPendingRequests > 0 || reqSearch.trim().length > 0) && (
         <section className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 space-y-3">
@@ -672,7 +1071,7 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
                   Verifikasi Ganti Password Siswa ({totalPendingRequests} menunggu)
                 </h2>
                 <p className="text-xs text-amber-800">
-                  Siswa baru dapat menggunakan password barunya setelah Anda klik Verifikasi.
+                  Siswa dapat menggunakan password barunya setelah Anda klik Verifikasi, atau akan otomatis terverifikasi dalam 1x24 jam.
                 </p>
               </div>
             </div>
@@ -894,6 +1293,22 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
             </button>
             <button
               type="button"
+              onClick={() => openBulkStatusModal('selected', true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors whitespace-nowrap"
+            >
+              <Power className="h-3.5 w-3.5 shrink-0" />
+              <span>Aktifkan ({selectedIds.size})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openBulkStatusModal('selected', false)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-600 hover:bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors whitespace-nowrap"
+            >
+              <Power className="h-3.5 w-3.5 shrink-0" />
+              <span>Nonaktifkan ({selectedIds.size})</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setBulkDeleteConfirmOpen(true)}
               className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors whitespace-nowrap"
             >
@@ -1039,7 +1454,7 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
                           )}
                           {!active && stu.deactivated_reason === 'auto_password_expired' && (
                             <div className="text-[11px] font-medium text-rose-600">
-                              Lewat batas 2x24 jam ganti password
+                              Lewat batas waktu ganti password awal
                             </div>
                           )}
                           {active && (stu.missed_card_count ?? 0) > 0 && (
@@ -1393,7 +1808,7 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
                       {editingStudent.deactivated_reason === 'auto_missed_card'
                         ? 'Siswa dinonaktifkan otomatis karena 3x kartu ketinggalan. Mengaktifkan kembali akan mereset hitungan ke 0/3.'
                         : editingStudent.deactivated_reason === 'auto_password_expired'
-                          ? 'Siswa dinonaktifkan otomatis karena melewati batas 2x24 jam penggantian password. Mengaktifkan kembali akan membuka ulang masa tenggang 2x24 jam jika masih memakai password default.'
+                          ? 'Siswa dinonaktifkan otomatis karena melewati batas waktu penggantian password awal. Mengaktifkan kembali akan membuka ulang masa tenggang sesuai pengaturan Admin.'
                           : 'Siswa nonaktif tidak dapat tap kartu RFID maupun login ke portal siswa.'}
                     </div>
                   </div>
@@ -1462,6 +1877,18 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
         onConfirm={() => void handleVerifyAllPending()}
       />
 
+      <ConfirmModal
+        open={verifyAllReactConfirmOpen}
+        tone="warning"
+        title={`Verifikasi & Aktifkan Semua (${totalPendingReactivations}) Akun Siswa?`}
+        description={`Sebanyak ${totalPendingReactivations} pengajuan pengaktifan akun siswa yang sedang menunggu akan langsung disetujui sehingga siswa dapat kembali melakukan absensi menggunakan kartu RFID.`}
+        confirmLabel={`Aktifkan Semua (${totalPendingReactivations})`}
+        loadingLabel="Mengaktifkan..."
+        loading={bulkReactVerifying}
+        onCancel={() => setVerifyAllReactConfirmOpen(false)}
+        onConfirm={() => void handleVerifyAllReactivations()}
+      />
+
       {bulkModalOpen && (
         <Suspense fallback={null}>
           <BulkImportStudentsModal
@@ -1472,6 +1899,28 @@ export function StudentsView({ currentUser, openRegisterSignal = 0, onOpenStuden
               invalidateClassOptionsCache();
               void fetchClassOptions(true).then(setClasses);
               void loadData();
+            }}
+          />
+        </Suspense>
+      )}
+
+      {bulkStatusModalOpen && (
+        <Suspense fallback={null}>
+          <BulkStudentStatusModal
+            open={bulkStatusModalOpen}
+            classes={classes}
+            selectedStudents={selectedStudentItems}
+            initialScope={bulkStatusInitialScope}
+            initialTargetActive={bulkStatusInitialActive}
+            onClose={() => setBulkStatusModalOpen(false)}
+            onCompleted={({ updated, isActive: nextActive, scopeLabel }) => {
+              setSelectedIds(new Set());
+              setFeedback(
+                nextActive
+                  ? `${updated} siswa (${scopeLabel}) berhasil diaktifkan secara masal di database.`
+                  : `${updated} siswa (${scopeLabel}) berhasil dinonaktifkan secara masal di database.`
+              );
+              void Promise.all([loadData(), loadReactivationRequests()]);
             }}
           />
         </Suspense>

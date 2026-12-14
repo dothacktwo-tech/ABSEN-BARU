@@ -98,6 +98,8 @@ export const MANAGED_SUPABASE_TABLES = [
       'aktif',
       'kartu_ketinggalan_count',
       'alasan_nonaktif',
+      'reactivation_requested_at',
+      'reactivation_note',
     ],
   },
   {
@@ -140,6 +142,7 @@ export const MANAGED_SUPABASE_TABLES = [
       'mulai_jam_pulang',
       'hari_sekolah',
       'student_idle_timeout_minutes',
+      'password_change_deadline_hours',
     ],
   },
 ] as const;
@@ -1444,7 +1447,7 @@ export async function syncSettingsToSupabase(): Promise<boolean> {
   try {
     const row = db
       .prepare(
-        'SELECT school_name, school_address, created_by, check_in_limit, check_out_start, school_days FROM settings WHERE id = 1'
+        'SELECT school_name, school_address, created_by, check_in_limit, check_out_start, school_days, student_idle_timeout_minutes, password_change_deadline_hours FROM settings WHERE id = 1'
       )
       .get() as
       | {
@@ -1454,6 +1457,8 @@ export async function syncSettingsToSupabase(): Promise<boolean> {
           check_in_limit: string;
           check_out_start: string;
           school_days: string;
+          student_idle_timeout_minutes: number;
+          password_change_deadline_hours: number;
         }
       | undefined;
     if (!row) return false;
@@ -1472,6 +1477,10 @@ export async function syncSettingsToSupabase(): Promise<boolean> {
           ...basePayload,
           alamat_sekolah: row.school_address || '',
           created_by: row.created_by || 'Tim IT Sekolah',
+          student_idle_timeout_minutes:
+            typeof row.student_idle_timeout_minutes === 'number' ? row.student_idle_timeout_minutes : 15,
+          password_change_deadline_hours:
+            typeof row.password_change_deadline_hours === 'number' ? row.password_change_deadline_hours : 48,
         }
       : basePayload;
 

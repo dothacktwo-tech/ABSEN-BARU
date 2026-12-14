@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS public.siswa (
   aktif BOOLEAN NOT NULL DEFAULT TRUE,
   kartu_ketinggalan_count INTEGER NOT NULL DEFAULT 0,
   alasan_nonaktif TEXT NOT NULL DEFAULT '',
+  reactivation_requested_at TEXT NULL,
+  reactivation_note TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -91,6 +93,7 @@ CREATE TABLE IF NOT EXISTS public.pengaturan (
   mulai_jam_pulang TEXT NOT NULL DEFAULT '14:00',
   hari_sekolah TEXT NOT NULL DEFAULT '[1,2,3,4,5]',
   student_idle_timeout_minutes INTEGER NOT NULL DEFAULT 15,
+  password_change_deadline_hours INTEGER NOT NULL DEFAULT 48,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -102,10 +105,13 @@ ALTER TABLE public.siswa ADD COLUMN IF NOT EXISTS password_verified_at TEXT NULL
 ALTER TABLE public.siswa ADD COLUMN IF NOT EXISTS first_login_at TEXT NULL;
 ALTER TABLE public.siswa ADD COLUMN IF NOT EXISTS kartu_ketinggalan_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE public.siswa ADD COLUMN IF NOT EXISTS alasan_nonaktif TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.siswa ADD COLUMN IF NOT EXISTS reactivation_requested_at TEXT NULL;
+ALTER TABLE public.siswa ADD COLUMN IF NOT EXISTS reactivation_note TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.absensi ADD COLUMN IF NOT EXISTS keterangan_kartu TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.pengaturan ADD COLUMN IF NOT EXISTS alamat_sekolah TEXT NOT NULL DEFAULT 'Jl. Raya Lumbung No. 251, Kec. Lumbung, Kab. Ciamis, Jawa Barat 46258';
 ALTER TABLE public.pengaturan ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'Tim IT Sekolah';
 ALTER TABLE public.pengaturan ADD COLUMN IF NOT EXISTS student_idle_timeout_minutes INTEGER NOT NULL DEFAULT 15;
+ALTER TABLE public.pengaturan ADD COLUMN IF NOT EXISTS password_change_deadline_hours INTEGER NOT NULL DEFAULT 48;
 
 -- 9. Index Performa untuk 800+ Siswa & Scan RFID Instan
 CREATE INDEX IF NOT EXISTS idx_users_email ON public.users (email);

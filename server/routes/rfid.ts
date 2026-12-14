@@ -2,10 +2,12 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { requireAuth, requireRoles, type AuthRequest } from '../auth.ts';
 import {
+  autoVerifyExpiredStudentRequests,
   buildAttendanceNotesWithLate,
   computeLateDetail,
   db,
   findAndDeactivateExpiredPasswordStudents,
+  formatStudentPasswordDeadlineLabel,
   getDayStatus,
   getJakartaDateTime,
 } from '../db.ts';
@@ -184,21 +186,29 @@ export function processRfidTap(
 
   let expirySyncPromise: Promise<unknown> | undefined;
   if (student && !isSimulation) {
-    const expiredIds = findAndDeactivateExpiredPasswordStudents({ studentId: student.id, force: true });
-    if (expiredIds.length > 0) {
-      student.is_active = 0;
-      student.deactivated_reason = 'auto_password_expired';
+    const autoVerified = autoVerifyExpiredStudentRequests({ studentId: student.id, force: true });
+    if (autoVerified.reactivatedIds.includes(student.id)) {
+      student.is_active = 1;
+      student.deactivated_reason = '';
       expirySyncPromise = syncStudentToSupabase(student.id);
+    }
+    if (student.is_active === 1) {
+      const expiredIds = findAndDeactivateExpiredPasswordStudents({ studentId: student.id, force: true });
+      if (expiredIds.length > 0) {
+        student.is_active = 0;
+        student.deactivated_reason = 'auto_password_expired';
+        expirySyncPromise = syncStudentToSupabase(student.id);
+      }
     }
   }
 
   if (student.is_active === 0) {
     const inactiveMsg =
       student.deactivated_reason === 'auto_missed_card'
-        ? 'Siswa dinonaktifkan otomatis (3x kartu ketinggalan). Hubungi admin untuk aktivasi kembali.'
+        ? 'Akun nonaktif (3x kartu ketinggalan). Absensi RFID ditolak — hubungi Admin atau ajukan pengaktifan akun di Portal Siswa.'
         : student.deactivated_reason === 'auto_password_expired'
-          ? 'Akun siswa dinonaktifkan otomatis (melewati batas 2x24 jam ganti password awal). Hubungi admin untuk aktivasi kembali.'
-          : 'Kartu siswa dinonaktifkan oleh admin. Hubungi admin untuk aktivasi kembali.';
+          ? `Akun nonaktif (melewati batas ${formatStudentPasswordDeadlineLabel()} ganti password awal). Absensi RFID ditolak — hubungi Admin atau ajukan pengaktifan akun di Portal Siswa.`
+          : 'Akun siswa berstatus Nonaktif. Absensi RFID ditolak — hubungi Admin atau ajukan pengaktifan akun di Portal Siswa.';
     if (!isSimulation) {
       const inserted = db
         .prepare(

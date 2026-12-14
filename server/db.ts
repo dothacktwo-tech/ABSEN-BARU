@@ -156,7 +156,9 @@ export function runMigrationsAndSeed(): void {
       first_login_at TEXT NULL,
       is_active INTEGER NOT NULL DEFAULT 1,
       missed_card_count INTEGER NOT NULL DEFAULT 0,
-      deactivated_reason TEXT NOT NULL DEFAULT ''
+      deactivated_reason TEXT NOT NULL DEFAULT '',
+      reactivation_requested_at TEXT NULL,
+      reactivation_note TEXT NOT NULL DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS attendance_logs (
@@ -248,6 +250,9 @@ export function runMigrationsAndSeed(): void {
   if (!settingsCols.some((c) => c.name === 'student_idle_timeout_minutes')) {
     db.exec('ALTER TABLE settings ADD COLUMN student_idle_timeout_minutes INTEGER NOT NULL DEFAULT 15');
   }
+  if (!settingsCols.some((c) => c.name === 'password_change_deadline_hours')) {
+    db.exec('ALTER TABLE settings ADD COLUMN password_change_deadline_hours INTEGER NOT NULL DEFAULT 48');
+  }
 
   const classCols = db.prepare('PRAGMA table_info(classes)').all() as Array<{ name: string }>;
   if (!classCols.some((c) => c.name === 'synced_to_supabase')) {
@@ -296,6 +301,12 @@ export function runMigrationsAndSeed(): void {
   }
   if (!studentCols.some((c) => c.name === 'deactivated_reason')) {
     db.exec("ALTER TABLE students ADD COLUMN deactivated_reason TEXT NOT NULL DEFAULT ''");
+  }
+  if (!studentCols.some((c) => c.name === 'reactivation_requested_at')) {
+    db.exec('ALTER TABLE students ADD COLUMN reactivation_requested_at TEXT NULL');
+  }
+  if (!studentCols.some((c) => c.name === 'reactivation_note')) {
+    db.exec("ALTER TABLE students ADD COLUMN reactivation_note TEXT NOT NULL DEFAULT ''");
   }
   if (!studentCols.some((c) => c.name === 'synced_to_supabase')) {
     db.exec('ALTER TABLE students ADD COLUMN synced_to_supabase INTEGER NOT NULL DEFAULT 0');
@@ -480,9 +491,11 @@ export function runMigrationsAndSeed(): void {
 const DAY_NAMES_ID = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
 
 let cachedSchoolDays: number[] | null = null;
+let cachedPasswordDeadlineHours: number | null = null;
 
 export function invalidateScheduleCache(): void {
   cachedSchoolDays = null;
+  cachedPasswordDeadlineHours = null;
 }
 
 export function getSchoolDays(): number[] {
@@ -591,7 +604,47 @@ export function countEffectiveSchoolDays(
   return { effectiveDays, holidayDays, totalCalendarDays, effectiveDates };
 }
 
-export const STUDENT_PASSWORD_DEADLINE_MS = 48 * 60 * 60 * 1000; // 2 x 24 jam
+export const STUDENT_PASSWORD_DEADLINE_MS = 48 * 60 * 60 * 1000; // default 48 jam
+
+export function getStudentPasswordDeadlineHours(): number {
+  if (cachedPasswordDeadlineHours !== null) {
+    return cachedPasswordDeadlineHours;
+  }
+  try {
+    const row = db
+      .prepare('SELECT password_change_deadline_hours FROM settings WHERE id = 1')
+      .get() as { password_change_deadline_hours?: number } | undefined;
+    const raw = row?.password_change_deadline_hours;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      cachedPasswordDeadlineHours = raw <= 0 ? 0 : Math.min(720, Math.max(1, Math.round(raw)));
+      return cachedPasswordDeadlineHours;
+    }
+  } catch {
+    // fallback to default
+  }
+  cachedPasswordDeadlineHours = 48;
+  return cachedPasswordDeadlineHours;
+}
+
+export function getStudentPasswordDeadlineMs(): number {
+  const hours = getStudentPasswordDeadlineHours();
+  return hours > 0 ? hours * 60 * 60 * 1000 : 0;
+}
+
+export function formatStudentPasswordDeadlineLabel(hours = getStudentPasswordDeadlineHours()): string {
+  const safeHours = Math.max(0, Math.round(Number(hours) || 0));
+  if (safeHours <= 0) return 'yang ditetapkan Admin';
+  if (safeHours % 24 === 0) {
+    const days = safeHours / 24;
+    return days <= 3 ? `${days}x24 jam (${safeHours} jam)` : `${days} hari (${safeHours} jam)`;
+  }
+  if (safeHours > 24) {
+    const days = Math.floor(safeHours / 24);
+    const rem = safeHours % 24;
+    return `${days} hari ${rem} jam (${safeHours} jam)`;
+  }
+  return `${safeHours} jam`;
+}
 
 let lastPasswordSweepAt = 0;
 
@@ -599,6 +652,11 @@ export function findAndDeactivateExpiredPasswordStudents(options?: {
   studentId?: number;
   force?: boolean;
 }): number[] {
+  const deadlineMs = getStudentPasswordDeadlineMs();
+  if (deadlineMs <= 0) {
+    return [];
+  }
+
   const nowMs = Date.now();
   const singleId = options?.studentId;
   const force = Boolean(options?.force || singleId);
@@ -636,7 +694,7 @@ export function findAndDeactivateExpiredPasswordStudents(options?: {
   const expiredIds: number[] = [];
   for (const row of rows) {
     const startMs = Date.parse(row.first_login_at);
-    if (Number.isFinite(startMs) && nowMs >= startMs + STUDENT_PASSWORD_DEADLINE_MS) {
+    if (Number.isFinite(startMs) && nowMs >= startMs + deadlineMs) {
       expiredIds.push(row.id);
     }
   }
@@ -672,6 +730,158 @@ export function findAndDeactivateExpiredPasswordStudents(options?: {
   }
 
   return deactivatedIds;
+}
+
+export const AUTO_VERIFY_WINDOW_MS = 24 * 60 * 60 * 1000; // 1x24 jam
+
+export function parseFlexibleTimestampMs(raw: string | null | undefined): number {
+  if (!raw) return Number.NaN;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return Number.NaN;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+    const parsedWib = Date.parse(`${trimmed.replace(' ', 'T')}+07:00`);
+    if (Number.isFinite(parsedWib)) return parsedWib;
+  }
+  return Date.parse(trimmed);
+}
+
+export function computeAutoVerifyIso(requestedAt: string | null | undefined): string | null {
+  const reqMs = parseFlexibleTimestampMs(requestedAt);
+  if (!Number.isFinite(reqMs)) return null;
+  return new Date(reqMs + AUTO_VERIFY_WINDOW_MS).toISOString();
+}
+
+export function formatDeactivatedReasonLabelServer(reason: string, deadlineHours = getStudentPasswordDeadlineHours()): string {
+  const clean = String(reason || '').trim();
+  if (clean === 'auto_password_expired') {
+    const label = deadlineHours > 0 ? formatStudentPasswordDeadlineLabel(deadlineHours) : 'yang ditentukan Admin';
+    return `Dinonaktifkan otomatis karena melewati batas waktu ${label} penggantian password awal`;
+  }
+  if (clean === 'auto_missed_card') {
+    return 'Dinonaktifkan otomatis (3x kartu RFID ketinggalan)';
+  }
+  if (clean === 'manual_admin' || !clean) {
+    return 'Dinonaktifkan oleh Administrator sekolah';
+  }
+  return clean;
+}
+
+let lastAutoVerifySweepAt = 0;
+
+export function autoVerifyExpiredStudentRequests(options?: {
+  studentId?: number;
+  force?: boolean;
+}): { verifiedPasswordIds: number[]; reactivatedIds: number[] } {
+  const nowMs = Date.now();
+  const singleId = options?.studentId;
+  const force = Boolean(options?.force || singleId);
+
+  if (!force && nowMs - lastAutoVerifySweepAt < 10_000) {
+    return { verifiedPasswordIds: [], reactivatedIds: [] };
+  }
+  if (!singleId) {
+    lastAutoVerifySweepAt = nowMs;
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const verifiedPasswordIds: number[] = [];
+  const reactivatedIds: number[] = [];
+
+  const pwRows = singleId
+    ? (db
+        .prepare(
+          `SELECT id, pending_password_requested_at
+           FROM students
+           WHERE id = ?
+             AND pending_password_hash IS NOT NULL
+             AND pending_password_requested_at IS NOT NULL`
+        )
+        .all(singleId) as Array<{ id: number; pending_password_requested_at: string }>)
+    : (db
+        .prepare(
+          `SELECT id, pending_password_requested_at
+           FROM students
+           WHERE pending_password_hash IS NOT NULL
+             AND pending_password_requested_at IS NOT NULL`
+        )
+        .all() as Array<{ id: number; pending_password_requested_at: string }>);
+
+  const duePwIds = pwRows
+    .filter((r) => {
+      const ms = parseFlexibleTimestampMs(r.pending_password_requested_at);
+      return Number.isFinite(ms) && nowMs >= ms + AUTO_VERIFY_WINDOW_MS;
+    })
+    .map((r) => r.id);
+
+  const reactRows = singleId
+    ? (db
+        .prepare(
+          `SELECT id, reactivation_requested_at
+           FROM students
+           WHERE id = ?
+             AND is_active = 0
+             AND reactivation_requested_at IS NOT NULL`
+        )
+        .all(singleId) as Array<{ id: number; reactivation_requested_at: string }>)
+    : (db
+        .prepare(
+          `SELECT id, reactivation_requested_at
+           FROM students
+           WHERE is_active = 0
+             AND reactivation_requested_at IS NOT NULL`
+        )
+        .all() as Array<{ id: number; reactivation_requested_at: string }>);
+
+  const dueReactIds = reactRows
+    .filter((r) => {
+      const ms = parseFlexibleTimestampMs(r.reactivation_requested_at);
+      return Number.isFinite(ms) && nowMs >= ms + AUTO_VERIFY_WINDOW_MS;
+    })
+    .map((r) => r.id);
+
+  if (duePwIds.length === 0 && dueReactIds.length === 0) {
+    return { verifiedPasswordIds, reactivatedIds };
+  }
+
+  const promotePwStmt = db.prepare(
+    `UPDATE students
+     SET password_hash = pending_password_hash,
+         pending_password_hash = NULL,
+         pending_password_requested_at = NULL,
+         password_verified_at = ?,
+         synced_to_supabase = 0
+     WHERE id = ? AND pending_password_hash IS NOT NULL`
+  );
+
+  const activateStuStmt = db.prepare(
+    `UPDATE students
+     SET is_active = 1,
+         missed_card_count = 0,
+         deactivated_reason = '',
+         first_login_at = CASE WHEN password_hash IS NULL THEN NULL ELSE first_login_at END,
+         reactivation_requested_at = NULL,
+         reactivation_note = '',
+         synced_to_supabase = 0
+     WHERE id = ? AND is_active = 0 AND reactivation_requested_at IS NOT NULL`
+  );
+
+  db.exec('BEGIN TRANSACTION');
+  try {
+    for (const id of duePwIds) {
+      const info = promotePwStmt.run(nowIso, id);
+      if (Number(info.changes) > 0) verifiedPasswordIds.push(id);
+    }
+    for (const id of dueReactIds) {
+      const info = activateStuStmt.run(id);
+      if (Number(info.changes) > 0) reactivatedIds.push(id);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return { verifiedPasswordIds, reactivatedIds };
 }
 
 export interface LateDetailResult {

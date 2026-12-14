@@ -29,6 +29,7 @@ import type {
   StudentLogItem,
   StudentPasswordRequest,
   StudentPeriodType,
+  StudentReactivationRequest,
   StudentReportRow,
   StudentReportStats,
   StudentTimelineDay,
@@ -42,6 +43,7 @@ import {
   APP_UPDATES,
   APP_VERSION,
   buildIncrementalMigrationSql,
+  formatPasswordDeadlineLabel,
   MANAGED_SUPABASE_TABLE_SPECS,
   SUPABASE_FULL_SCHEMA_SQL,
 } from './appVersion';
@@ -70,7 +72,9 @@ const COLS = {
   siswaList:
     'id, nisn, username, nama, jenis_kelamin, kelas, rfid_uid, no_hp_ortu, aktif, kartu_ketinggalan_count, alasan_nonaktif, password_hash, pending_password_requested_at, password_verified_at',
   siswaAuth:
-    'id, nisn, username, nama, jenis_kelamin, kelas, rfid_uid, aktif, password_hash, pending_password_requested_at, password_verified_at, first_login_at, alasan_nonaktif, kartu_ketinggalan_count',
+    'id, nisn, username, nama, jenis_kelamin, kelas, rfid_uid, aktif, password_hash, pending_password_hash, pending_password_requested_at, password_verified_at, first_login_at, alasan_nonaktif, kartu_ketinggalan_count',
+  siswaAuthWithReactivation:
+    'id, nisn, username, nama, jenis_kelamin, kelas, rfid_uid, aktif, password_hash, pending_password_hash, pending_password_requested_at, password_verified_at, first_login_at, alasan_nonaktif, kartu_ketinggalan_count, reactivation_requested_at, reactivation_note',
   siswaLite:
     'id, nisn, nama, jenis_kelamin, kelas, rfid_uid, aktif, kartu_ketinggalan_count, alasan_nonaktif',
   siswaRfid: 'id, nisn, nama, kelas, rfid_uid, aktif, alasan_nonaktif',
@@ -80,6 +84,8 @@ const COLS = {
   pengumuman: 'id, judul, isi, kategori, aktif, dibuat_oleh, created_at, updated_at',
   hariLibur: 'id, tanggal, nama, kategori',
   pengaturan:
+    'id, nama_sekolah, alamat_sekolah, created_by, batas_jam_masuk, mulai_jam_pulang, hari_sekolah, student_idle_timeout_minutes, password_change_deadline_hours',
+  pengaturanWithIdle:
     'id, nama_sekolah, alamat_sekolah, created_by, batas_jam_masuk, mulai_jam_pulang, hari_sekolah, student_idle_timeout_minutes',
   pengaturanBase:
     'id, nama_sekolah, alamat_sekolah, created_by, batas_jam_masuk, mulai_jam_pulang, hari_sekolah',
@@ -87,6 +93,8 @@ const COLS = {
 
 const IDLE_TIMEOUT_LOCAL_FALLBACK_KEY = 'siabsen_student_idle_timeout_minutes_v1';
 const DEFAULT_STUDENT_IDLE_TIMEOUT_MINUTES = 15;
+const PW_DEADLINE_LOCAL_FALLBACK_KEY = 'siabsen_password_deadline_hours_v1';
+const DEFAULT_PASSWORD_CHANGE_DEADLINE_HOURS = 48;
 
 function clampIdleTimeoutMinutes(raw: unknown, fallback = DEFAULT_STUDENT_IDLE_TIMEOUT_MINUTES): number {
   const num = Number(raw);
@@ -94,6 +102,14 @@ function clampIdleTimeoutMinutes(raw: unknown, fallback = DEFAULT_STUDENT_IDLE_T
   const rounded = Math.round(num);
   if (rounded <= 0) return 0;
   return Math.min(180, Math.max(1, rounded));
+}
+
+function clampPasswordDeadlineHours(raw: unknown, fallback = DEFAULT_PASSWORD_CHANGE_DEADLINE_HOURS): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  const rounded = Math.round(num);
+  if (rounded <= 0) return 0;
+  return Math.min(720, Math.max(1, rounded));
 }
 
 function readLocalIdleTimeoutFallback(): number {
@@ -115,6 +131,114 @@ function saveLocalIdleTimeoutFallback(minutes: number): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+function readLocalPasswordDeadlineFallback(): number {
+  try {
+    if (typeof window === 'undefined') return DEFAULT_PASSWORD_CHANGE_DEADLINE_HOURS;
+    const raw = window.localStorage.getItem(PW_DEADLINE_LOCAL_FALLBACK_KEY);
+    if (raw === null) return DEFAULT_PASSWORD_CHANGE_DEADLINE_HOURS;
+    return clampPasswordDeadlineHours(raw, DEFAULT_PASSWORD_CHANGE_DEADLINE_HOURS);
+  } catch {
+    return DEFAULT_PASSWORD_CHANGE_DEADLINE_HOURS;
+  }
+}
+
+function saveLocalPasswordDeadlineFallback(hours: number): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(PW_DEADLINE_LOCAL_FALLBACK_KEY, String(hours));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const AUTO_VERIFY_WINDOW_MS = 24 * 60 * 60 * 1000; // 1x24 jam
+const REACTIVATION_LOCAL_FALLBACK_KEY = 'siabsen_reactivation_requests_v1';
+
+interface LocalReactivationRecord {
+  requested_at: string;
+  note: string;
+}
+
+function parseFlexibleTimestampMs(raw: unknown): number {
+  const clean = String(raw || '').trim();
+  if (!clean) return NaN;
+  // Support Jakarta space-separated timestamp "YYYY-MM-DD HH:mm:ss" as WIB (+07:00)
+  if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(:\d{2})?$/.test(clean)) {
+    const isoWib = `${clean.replace(/\s+/, 'T')}+07:00`;
+    return Date.parse(isoWib);
+  }
+  return Date.parse(clean);
+}
+
+function computeAutoVerifyIso(requestedAt: unknown): string | null {
+  const startMs = parseFlexibleTimestampMs(requestedAt);
+  if (!Number.isFinite(startMs)) return null;
+  return new Date(startMs + AUTO_VERIFY_WINDOW_MS).toISOString();
+}
+
+function isMissingReactivationColError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const msg = String(err.message || '');
+  return (
+    err.code === '42703' ||
+    err.code === 'PGRST204' ||
+    msg.includes('reactivation_requested_at') ||
+    msg.includes('reactivation_note')
+  );
+}
+
+function readLocalReactivationMap(): Record<string, LocalReactivationRecord> {
+  try {
+    if (typeof window === 'undefined') return {};
+    const raw = window.localStorage.getItem(REACTIVATION_LOCAL_FALLBACK_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, LocalReactivationRecord>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalReactivationEntry(studentId: number, requestedAt: string, note: string): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const map = readLocalReactivationMap();
+    map[String(studentId)] = { requested_at: requestedAt, note };
+    window.localStorage.setItem(REACTIVATION_LOCAL_FALLBACK_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function deleteLocalReactivationEntry(studentId: number): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const map = readLocalReactivationMap();
+    if (String(studentId) in map) {
+      delete map[String(studentId)];
+      window.localStorage.setItem(REACTIVATION_LOCAL_FALLBACK_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function formatDeactivatedReasonLabel(reason: string, deadlineHours: number): string {
+  const clean = String(reason || '').trim();
+  if (clean === 'auto_password_expired') {
+    const label = deadlineHours > 0 ? formatPasswordDeadlineLabel(deadlineHours) : 'yang ditentukan Admin';
+    return `Melewati batas waktu penggantian password awal (${label})`;
+  }
+  if (clean === 'auto_missed_card') {
+    return 'Dinonaktifkan otomatis (3x kartu RFID ketinggalan)';
+  }
+  if (clean === 'manual_admin' || !clean) {
+    return 'Dinonaktifkan oleh Administrator sekolah';
+  }
+  return clean;
 }
 
 import { DEFAULT_MENU_ITEMS } from './defaultMenu';
@@ -139,6 +263,7 @@ interface SettingsRow {
   mulai_jam_pulang: string;
   hari_sekolah: string;
   student_idle_timeout_minutes: number;
+  password_change_deadline_hours: number;
 }
 
 interface KelasRow {
@@ -522,17 +647,27 @@ async function loadSettingsRow(force = false): Promise<SettingsRow> {
       const isMissingCol =
         primaryRes.error.code === '42703' ||
         primaryRes.error.code === 'PGRST204' ||
-        msg.includes('student_idle_timeout_minutes');
+        msg.includes('student_idle_timeout_minutes') ||
+        msg.includes('password_change_deadline_hours');
       if (isMissingCol) {
-        const fallbackRes = await sb
+        const midRes = await sb
           .from('pengaturan')
-          .select(COLS.pengaturanBase)
+          .select(COLS.pengaturanWithIdle)
           .order('id', { ascending: true })
           .limit(1);
-        if (fallbackRes.error) {
-          throw createHttpError(`Gagal memuat pengaturan sekolah: ${fallbackRes.error.message}`, 500);
+        if (!midRes.error) {
+          rawRow = (midRes.data?.[0] as Record<string, unknown> | undefined) ?? null;
+        } else {
+          const fallbackRes = await sb
+            .from('pengaturan')
+            .select(COLS.pengaturanBase)
+            .order('id', { ascending: true })
+            .limit(1);
+          if (fallbackRes.error) {
+            throw createHttpError(`Gagal memuat pengaturan sekolah: ${fallbackRes.error.message}`, 500);
+          }
+          rawRow = (fallbackRes.data?.[0] as Record<string, unknown> | undefined) ?? null;
         }
-        rawRow = (fallbackRes.data?.[0] as Record<string, unknown> | undefined) ?? null;
       } else {
         throw createHttpError(`Gagal memuat pengaturan sekolah: ${primaryRes.error.message}`, 500);
       }
@@ -546,6 +681,14 @@ async function loadSettingsRow(force = false): Promise<SettingsRow> {
         ? clampIdleTimeoutMinutes(rawRow.student_idle_timeout_minutes, fallbackIdle)
         : fallbackIdle;
 
+    const fallbackPwDeadline = readLocalPasswordDeadlineFallback();
+    const resolvedPwDeadline =
+      rawRow &&
+      rawRow.password_change_deadline_hours !== undefined &&
+      rawRow.password_change_deadline_hours !== null
+        ? clampPasswordDeadlineHours(rawRow.password_change_deadline_hours, fallbackPwDeadline)
+        : fallbackPwDeadline;
+
     const row: SettingsRow = rawRow
       ? {
           id: Number(rawRow.id),
@@ -558,6 +701,7 @@ async function loadSettingsRow(force = false): Promise<SettingsRow> {
           mulai_jam_pulang: String(rawRow.mulai_jam_pulang || '14:00'),
           hari_sekolah: String(rawRow.hari_sekolah || '[1,2,3,4,5]'),
           student_idle_timeout_minutes: resolvedIdle,
+          password_change_deadline_hours: resolvedPwDeadline,
         }
       : {
           id: 1,
@@ -568,6 +712,7 @@ async function loadSettingsRow(force = false): Promise<SettingsRow> {
           mulai_jam_pulang: '14:00',
           hari_sekolah: '[1,2,3,4,5]',
           student_idle_timeout_minutes: fallbackIdle,
+          password_change_deadline_hours: fallbackPwDeadline,
         };
 
     settingsCache = { data: row, expiresAt: Date.now() + REFERENCE_TTL_MS };
@@ -1130,6 +1275,308 @@ async function handleStaffLogin(body: { username?: string; email?: string; passw
   return { token, user };
 }
 
+async function checkAndEnforceStudentPasswordExpiry(
+  sb: ReturnType<typeof requireSupabase>,
+  stu: Record<string, unknown>,
+  deadlineHours: number
+): Promise<boolean> {
+  if (deadlineHours <= 0) return false;
+  if (stu.aktif === false) return false;
+  if (stu.password_hash || stu.pending_password_requested_at) return false;
+  const firstLoginRaw = stu.first_login_at ? String(stu.first_login_at) : '';
+  if (!firstLoginRaw) return false;
+  const startMs = Date.parse(firstLoginRaw);
+  const deadlineMs = deadlineHours * 60 * 60 * 1000;
+  if (!Number.isFinite(startMs) || Date.now() < startMs + deadlineMs) return false;
+
+  await sb
+    .from('siswa')
+    .update({
+      aktif: false,
+      alasan_nonaktif: 'auto_password_expired',
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', Number(stu.id));
+  stu.aktif = false;
+  stu.alasan_nonaktif = 'auto_password_expired';
+  invalidateStudentsCache();
+  return true;
+}
+
+async function fetchSiswaAuthById(
+  sb: ReturnType<typeof requireSupabase>,
+  studentId: number
+): Promise<Record<string, unknown> | null> {
+  const primary = await sb
+    .from('siswa')
+    .select(COLS.siswaAuthWithReactivation)
+    .eq('id', studentId)
+    .limit(1);
+
+  let row: Record<string, unknown> | null = null;
+  if (primary.error) {
+    if (isMissingReactivationColError(primary.error)) {
+      const fb = await sb.from('siswa').select(COLS.siswaAuth).eq('id', studentId).limit(1);
+      if (fb.error) {
+        throw createHttpError(`Gagal memuat data siswa: ${fb.error.message}`, 500);
+      }
+      row = (fb.data?.[0] as Record<string, unknown> | undefined) ?? null;
+    } else {
+      throw createHttpError(`Gagal memuat data siswa: ${primary.error.message}`, 500);
+    }
+  } else {
+    row = (primary.data?.[0] as Record<string, unknown> | undefined) ?? null;
+  }
+
+  if (row && !row.reactivation_requested_at) {
+    const localRec = readLocalReactivationMap()[String(row.id)];
+    if (localRec?.requested_at) {
+      row.reactivation_requested_at = localRec.requested_at;
+      row.reactivation_note = localRec.note || '';
+    }
+  }
+  return row;
+}
+
+async function fetchSiswaAuthByLogin(
+  sb: ReturnType<typeof requireSupabase>,
+  safeLogin: string,
+  rlKey: string
+): Promise<Record<string, unknown> | null> {
+  const primary = await sb
+    .from('siswa')
+    .select(COLS.siswaAuthWithReactivation)
+    .or(`nisn.eq."${safeLogin}",username.ilike."${safeLogin}"`)
+    .limit(5);
+
+  let rows: Array<Record<string, unknown>> = [];
+  if (primary.error) {
+    if (isMissingReactivationColError(primary.error)) {
+      const fb = await sb
+        .from('siswa')
+        .select(COLS.siswaAuth)
+        .or(`nisn.eq."${safeLogin}",username.ilike."${safeLogin}"`)
+        .limit(5);
+      if (fb.error) {
+        throw createHttpError(`Gagal memeriksa akun siswa di Supabase: ${fb.error.message}`, 500);
+      }
+      rows = (fb.data || []) as Array<Record<string, unknown>>;
+    } else {
+      throw createHttpError(`Gagal memeriksa akun siswa di Supabase: ${primary.error.message}`, 500);
+    }
+  } else {
+    rows = (primary.data || []) as Array<Record<string, unknown>>;
+  }
+
+  const matched =
+    rows.find((row) => {
+      const rowNisn = String(row.nisn || '').trim().toLowerCase();
+      const rowUsername = String(row.username || '').trim().toLowerCase();
+      return rowNisn === rlKey || rowUsername === rlKey;
+    }) ?? null;
+
+  if (matched && !matched.reactivation_requested_at) {
+    const localRec = readLocalReactivationMap()[String(matched.id)];
+    if (localRec?.requested_at) {
+      matched.reactivation_requested_at = localRec.requested_at;
+      matched.reactivation_note = localRec.note || '';
+    }
+  }
+  return matched;
+}
+
+async function clearStudentReactivationCols(
+  sb: ReturnType<typeof requireSupabase>,
+  studentIds: number[]
+): Promise<void> {
+  for (const sid of studentIds) {
+    deleteLocalReactivationEntry(sid);
+  }
+  if (studentIds.length === 0) return;
+  const res = await sb
+    .from('siswa')
+    .update({ reactivation_requested_at: null, reactivation_note: '' })
+    .in('id', studentIds);
+  if (res.error && !isMissingReactivationColError(res.error)) {
+    // non-fatal cleanup error
+    console.warn('clearStudentReactivationCols warning:', res.error.message);
+  }
+}
+
+async function reconcileStudentPendingAndExpiry(
+  sb: ReturnType<typeof requireSupabase>,
+  stu: Record<string, unknown>,
+  deadlineHours: number
+): Promise<void> {
+  const sid = Number(stu.id);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // 1. Auto-verify pending password change after 1x24 hours
+  if (stu.pending_password_hash && stu.pending_password_requested_at) {
+    const reqMs = parseFlexibleTimestampMs(stu.pending_password_requested_at);
+    if (Number.isFinite(reqMs) && nowMs >= reqMs + AUTO_VERIFY_WINDOW_MS) {
+      const promotedHash = String(stu.pending_password_hash);
+      const { error } = await sb
+        .from('siswa')
+        .update({
+          password_hash: promotedHash,
+          pending_password_hash: null,
+          pending_password_requested_at: null,
+          password_verified_at: nowIso,
+          updated_at: nowIso,
+        })
+        .eq('id', sid);
+      if (!error) {
+        stu.password_hash = promotedHash;
+        stu.pending_password_hash = null;
+        stu.pending_password_requested_at = null;
+        stu.password_verified_at = nowIso;
+        invalidateStudentsCache();
+      }
+    }
+  }
+
+  // 2. Auto-verify pending account reactivation after 1x24 hours
+  if (stu.aktif === false && stu.reactivation_requested_at) {
+    const reqMs = parseFlexibleTimestampMs(stu.reactivation_requested_at);
+    if (Number.isFinite(reqMs) && nowMs >= reqMs + AUTO_VERIFY_WINDOW_MS) {
+      const basePatch = {
+        aktif: true,
+        alasan_nonaktif: '',
+        kartu_ketinggalan_count: 0,
+        first_login_at: null,
+        updated_at: nowIso,
+      };
+      const fullRes = await sb
+        .from('siswa')
+        .update({
+          ...basePatch,
+          reactivation_requested_at: null,
+          reactivation_note: '',
+        })
+        .eq('id', sid);
+      let ok = !fullRes.error;
+      if (fullRes.error && isMissingReactivationColError(fullRes.error)) {
+        const fbRes = await sb.from('siswa').update(basePatch).eq('id', sid);
+        ok = !fbRes.error;
+      }
+      if (ok) {
+        deleteLocalReactivationEntry(sid);
+        stu.aktif = true;
+        stu.alasan_nonaktif = '';
+        stu.kartu_ketinggalan_count = 0;
+        stu.first_login_at = null;
+        stu.reactivation_requested_at = null;
+        stu.reactivation_note = '';
+        invalidateStudentsCache();
+      }
+    }
+  }
+
+  // 3. Enforce password-change deadline auto-deactivation if still active on default password
+  if (stu.aktif !== false) {
+    await checkAndEnforceStudentPasswordExpiry(sb, stu, deadlineHours);
+  }
+}
+
+let lastAutoVerifySweepAt = 0;
+
+async function autoVerifyExpiredPendingQueues(
+  sb: ReturnType<typeof requireSupabase>,
+  force = false
+): Promise<void> {
+  const nowMs = Date.now();
+  if (!force && nowMs - lastAutoVerifySweepAt < 20_000) return;
+  lastAutoVerifySweepAt = nowMs;
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Sweep expired pending password changes (>24h)
+  const pwRes = await sb
+    .from('siswa')
+    .select('id, pending_password_hash, pending_password_requested_at')
+    .not('pending_password_requested_at', 'is', null)
+    .limit(500);
+  if (!pwRes.error && pwRes.data) {
+    let anyChanged = false;
+    for (const row of pwRes.data) {
+      const reqMs = parseFlexibleTimestampMs(row.pending_password_requested_at);
+      if (row.pending_password_hash && Number.isFinite(reqMs) && nowMs >= reqMs + AUTO_VERIFY_WINDOW_MS) {
+        const upd = await sb
+          .from('siswa')
+          .update({
+            password_hash: row.pending_password_hash,
+            pending_password_hash: null,
+            pending_password_requested_at: null,
+            password_verified_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', Number(row.id));
+        if (!upd.error) anyChanged = true;
+      }
+    }
+    if (anyChanged) invalidateStudentsCache();
+  }
+
+  // Sweep expired pending reactivations (>24h)
+  const reactRes = await sb
+    .from('siswa')
+    .select('id, aktif, reactivation_requested_at')
+    .eq('aktif', false)
+    .not('reactivation_requested_at', 'is', null)
+    .limit(500);
+
+  if (!reactRes.error && reactRes.data) {
+    const expiredIds: number[] = [];
+    for (const row of reactRes.data) {
+      const reqMs = parseFlexibleTimestampMs(row.reactivation_requested_at);
+      if (Number.isFinite(reqMs) && nowMs >= reqMs + AUTO_VERIFY_WINDOW_MS) {
+        expiredIds.push(Number(row.id));
+      }
+    }
+    if (expiredIds.length > 0) {
+      await sb
+        .from('siswa')
+        .update({
+          aktif: true,
+          alasan_nonaktif: '',
+          kartu_ketinggalan_count: 0,
+          first_login_at: null,
+          reactivation_requested_at: null,
+          reactivation_note: '',
+          updated_at: nowIso,
+        })
+        .in('id', expiredIds);
+      for (const sid of expiredIds) deleteLocalReactivationEntry(sid);
+      invalidateStudentsCache();
+    }
+  } else if (reactRes.error && isMissingReactivationColError(reactRes.error)) {
+    const localMap = readLocalReactivationMap();
+    const expiredLocalIds: number[] = [];
+    for (const [idStr, rec] of Object.entries(localMap)) {
+      const reqMs = parseFlexibleTimestampMs(rec.requested_at);
+      if (Number.isFinite(reqMs) && nowMs >= reqMs + AUTO_VERIFY_WINDOW_MS) {
+        const sid = Number(idStr);
+        if (Number.isInteger(sid) && sid > 0) expiredLocalIds.push(sid);
+      }
+    }
+    if (expiredLocalIds.length > 0) {
+      await sb
+        .from('siswa')
+        .update({
+          aktif: true,
+          alasan_nonaktif: '',
+          kartu_ketinggalan_count: 0,
+          first_login_at: null,
+          updated_at: nowIso,
+        })
+        .in('id', expiredLocalIds);
+      for (const sid of expiredLocalIds) deleteLocalReactivationEntry(sid);
+      invalidateStudentsCache();
+    }
+  }
+}
+
 async function handleStudentLogin(body: { username?: string; nisn?: string; password?: string }) {
   const sb = requireSupabase();
   const rawLogin = String(body.username || body.nisn || '').trim();
@@ -1147,33 +1594,18 @@ async function handleStudentLogin(body: { username?: string; nisn?: string; pass
     throw createHttpError('Format username/NISN tidak valid.', 400);
   }
 
-  const { data, error } = await sb
-    .from('siswa')
-    .select(COLS.siswaAuth)
-    .or(`nisn.eq."${safeLogin}",username.ilike."${safeLogin}"`)
-    .limit(5);
-
-  if (error) {
-    throw createHttpError(`Gagal memeriksa akun siswa di Supabase: ${error.message}`, 500);
-  }
-
-  const stu = (data || []).find((row) => {
-    const rowNisn = String(row.nisn || '').trim().toLowerCase();
-    const rowUsername = String(row.username || '').trim().toLowerCase();
-    return rowNisn === rlKey || rowUsername === rlKey;
-  });
+  const [stu, settings] = await Promise.all([
+    fetchSiswaAuthByLogin(sb, safeLogin, rlKey),
+    loadSettingsRow(),
+  ]);
 
   if (!stu) {
     throw createHttpError('Username/NISN atau password salah.', 401);
   }
 
-  if (stu.aktif === false) {
-    const reason = String(stu.alasan_nonaktif || '').trim();
-    throw createHttpError(
-      reason || 'Akun siswa sedang nonaktif. Silakan hubungi Administrator sekolah.',
-      403
-    );
-  }
+  // Reconcile 24h auto-verifications (password & reactivation) and password deadline
+  // Inactive students are STILL permitted to log in to view dashboard & request reactivation
+  await reconcileStudentPendingAndExpiry(sb, stu, settings.password_change_deadline_hours);
 
   // Verify custom hashed password OR default NISN password
   const storedHash = stu.password_hash ? String(stu.password_hash) : '';
@@ -1185,13 +1617,20 @@ async function handleStudentLogin(body: { username?: string; nisn?: string; pass
   }
 
   if (!valid) {
+    const pendingHash = stu.pending_password_hash ? String(stu.pending_password_hash) : '';
+    if (pendingHash && (await verifyPasswordBrowser(password, pendingHash))) {
+      throw createHttpError(
+        'Password baru Anda masih menunggu verifikasi Admin (otomatis terverifikasi dalam 1x24 jam). Silakan login menggunakan password lama terlebih dahulu.',
+        403
+      );
+    }
     throw createHttpError('Username/NISN atau password salah.', 401);
   }
 
   resetClientRateLimit('student-login', rlKey);
 
-  // Record first_login_at if unset
-  if (!stu.first_login_at) {
+  // Record first_login_at if unset and still active on default password
+  if (stu.aktif !== false && !stu.first_login_at && !storedHash && !stu.pending_password_requested_at) {
     const nowIso = new Date().toISOString();
     await sb.from('siswa').update({ first_login_at: nowIso }).eq('id', Number(stu.id));
   }
@@ -1228,29 +1667,17 @@ async function handleAuthMe() {
 
   const sb = requireSupabase();
   if (activeUser.role === 'student') {
-    const { data, error } = await sb
-      .from('siswa')
-      .select(COLS.siswaAuth)
-      .eq('id', activeUser.id)
-      .limit(1);
-    if (error) {
-      throw createHttpError(`Gagal memverifikasi sesi siswa: ${error.message}`, 500);
-    }
-    const stu = data?.[0];
+    const [stu, settings] = await Promise.all([
+      fetchSiswaAuthById(sb, activeUser.id),
+      loadSettingsRow(),
+    ]);
     if (!stu) {
       currentSessionUser = null;
       clearPersistedSession();
       throw createHttpError('Akun siswa tidak ditemukan. Silakan login kembali.', 401);
     }
-    if (stu.aktif === false) {
-      currentSessionUser = null;
-      clearPersistedSession();
-      throw createHttpError(
-        String(stu.alasan_nonaktif || '').trim() ||
-          'Akun siswa sedang nonaktif. Silakan hubungi Administrator sekolah.',
-        403
-      );
-    }
+    await reconcileStudentPendingAndExpiry(sb, stu, settings.password_change_deadline_hours);
+
     const livePv = await computePasswordFingerprintBrowser(
       stu.password_hash ? String(stu.password_hash) : ''
     );
@@ -1509,8 +1936,22 @@ export async function processRfidTapDirect(
   const studentName = String(student.nama);
   const className = String(student.kelas || 'Belum Ada Kelas');
 
-  if (student.aktif === false) {
-    const msg = `Akun ${studentName} sedang nonaktif (${student.alasan_nonaktif || 'hubungi Admin'}).`;
+  let isStudentActive = student.aktif !== false;
+  if (!isStudentActive) {
+    // Check if student's reactivation request has already passed 1x24h auto-verification
+    const authStu = await fetchSiswaAuthById(sb, studentId);
+    if (authStu) {
+      await reconcileStudentPendingAndExpiry(sb, authStu, settings.password_change_deadline_hours);
+      isStudentActive = authStu.aktif !== false;
+    }
+  }
+
+  if (!isStudentActive) {
+    const reasonLabel = formatDeactivatedReasonLabel(
+      String(student.alasan_nonaktif || ''),
+      settings.password_change_deadline_hours
+    );
+    const msg = `Akun ${studentName} sedang nonaktif (${reasonLabel}). Absensi RFID tidak dapat dilakukan — hubungi Admin atau ajukan pengaktifan akun di portal siswa.`;
     if (!isSimulated) {
       pushTapEvent({
         id: tapSeq++,
@@ -2184,6 +2625,7 @@ async function handleUpdateStudent(id: number, body: Record<string, unknown>) {
     if (body.is_active) {
       updates.alasan_nonaktif = '';
       updates.kartu_ketinggalan_count = 0;
+      updates.first_login_at = null;
     }
   }
   if (body.reset_password) {
@@ -2191,6 +2633,7 @@ async function handleUpdateStudent(id: number, body: Record<string, unknown>) {
     updates.pending_password_hash = null;
     updates.pending_password_requested_at = null;
     updates.password_verified_at = null;
+    updates.first_login_at = null;
   } else if (typeof body.password === 'string' && body.password.trim().length >= 4) {
     updates.password_hash = await hashPasswordBrowser(body.password.trim());
     updates.pending_password_hash = null;
@@ -2212,6 +2655,10 @@ async function handleUpdateStudent(id: number, body: Record<string, unknown>) {
     throw createHttpError(`Gagal memperbarui data siswa: ${error.message}`, 500);
   }
 
+  if (body.is_active === true) {
+    await clearStudentReactivationCols(sb, [id]);
+  }
+
   invalidateStudentsCache();
   return mapSiswaToStudentItem(data, kelasIdByName);
 }
@@ -2227,11 +2674,15 @@ async function handleToggleStudentStatus(id: number, body: { is_active?: boolean
   if (nextActive) {
     updates.alasan_nonaktif = '';
     updates.kartu_ketinggalan_count = 0;
+    updates.first_login_at = null;
   } else {
     updates.alasan_nonaktif = 'Dinonaktifkan oleh Administrator';
   }
   const { error } = await sb.from('siswa').update(updates).eq('id', id);
   if (error) throw createHttpError(`Gagal mengubah status siswa: ${error.message}`, 500);
+  if (nextActive) {
+    await clearStudentReactivationCols(sb, [id]);
+  }
   invalidateStudentsCache();
   return {
     id,
@@ -2240,11 +2691,108 @@ async function handleToggleStudentStatus(id: number, body: { is_active?: boolean
   };
 }
 
+async function handleBulkStudentStatusTargets(params: URLSearchParams) {
+  requireStaff(['admin']);
+  const scope = params.get('scope') === 'class' ? 'class' : 'all';
+  const classIdParam = params.get('class_id');
+  const targetActive = params.get('target_active') !== 'false';
+
+  const [students, kelasList] = await Promise.all([loadStudentsLite(true), loadAllKelas()]);
+  let scoped = students;
+  let scopeLabel = 'Semua Siswa';
+
+  if (scope === 'class' && classIdParam) {
+    const classId = Number(classIdParam);
+    const matchedClass = kelasList.find((k) => k.id === classId);
+    if (!matchedClass) {
+      throw createHttpError('Kelas yang dipilih tidak ditemukan.', 404);
+    }
+    scoped = students.filter((s) => s.kelas === matchedClass.nama_kelas);
+    scopeLabel = `Kelas ${matchedClass.nama_kelas}`;
+  }
+
+  const matching = scoped.filter((s) => s.aktif !== targetActive);
+  return {
+    scope,
+    scopeLabel,
+    totalInScope: scoped.length,
+    matchingCount: matching.length,
+    alreadyTargetCount: scoped.length - matching.length,
+    ids: matching.map((s) => s.id),
+    sampleNames: matching.slice(0, 5).map((s) => `${s.nama} (${s.kelas})`),
+  };
+}
+
+async function handleBulkUpdateStudentStatus(body: {
+  ids?: number[];
+  is_active?: boolean;
+  reason?: string;
+}) {
+  requireStaff(['admin']);
+  const sb = requireSupabase();
+  if (typeof body.is_active !== 'boolean') {
+    throw createHttpError('Status aktif/nonaktif (boolean) wajib dipilih.', 400);
+  }
+  const rawIds = Array.isArray(body.ids) ? body.ids : [];
+  const ids = Array.from(
+    new Set(rawIds.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v > 0))
+  ).slice(0, 200);
+
+  if (ids.length === 0) {
+    throw createHttpError('Pilih minimal 1 data siswa untuk diperbarui.', 400);
+  }
+
+  const nextActive = body.is_active;
+  const cleanReason =
+    typeof body.reason === 'string' && body.reason.trim()
+      ? body.reason.trim().slice(0, 200)
+      : 'Dinonaktifkan secara masal oleh Administrator';
+
+  const updates: Record<string, unknown> = nextActive
+    ? {
+        aktif: true,
+        alasan_nonaktif: '',
+        kartu_ketinggalan_count: 0,
+        first_login_at: null,
+        updated_at: new Date().toISOString(),
+      }
+    : {
+        aktif: false,
+        alasan_nonaktif: cleanReason,
+        updated_at: new Date().toISOString(),
+      };
+
+  const { data, error } = await sb
+    .from('siswa')
+    .update(updates)
+    .in('id', ids)
+    .select('id');
+
+  if (error) {
+    throw createHttpError(`Gagal memperbarui status siswa masal: ${error.message}`, 500);
+  }
+
+  if (nextActive) {
+    await clearStudentReactivationCols(sb, ids);
+  }
+
+  invalidateStudentsCache();
+  const updatedCount = Array.isArray(data) ? data.length : ids.length;
+  return {
+    updated: updatedCount,
+    is_active: nextActive,
+    message: nextActive
+      ? `${updatedCount} siswa berhasil diaktifkan.`
+      : `${updatedCount} siswa berhasil dinonaktifkan.`,
+  };
+}
+
 async function handleDeleteStudent(id: number) {
   requireStaff(['admin']);
   const sb = requireSupabase();
   const { error } = await sb.from('siswa').delete().eq('id', id);
   if (error) throw createHttpError(`Gagal menghapus siswa: ${error.message}`, 500);
+  deleteLocalReactivationEntry(id);
   invalidateStudentsCache();
   return { deleted: true, id };
 }
@@ -2256,6 +2804,7 @@ async function handleBulkDeleteStudents(body: { ids?: number[] }) {
   if (ids.length === 0) throw createHttpError('Pilih minimal satu siswa untuk dihapus.', 400);
   const { error } = await sb.from('siswa').delete().in('id', ids);
   if (error) throw createHttpError(`Gagal menghapus siswa terpilih: ${error.message}`, 500);
+  for (const sid of ids) deleteLocalReactivationEntry(sid);
   invalidateStudentsCache();
   return { deletedCount: ids.length, message: `${ids.length} data siswa berhasil dihapus.` };
 }
@@ -2263,6 +2812,7 @@ async function handleBulkDeleteStudents(body: { ids?: number[] }) {
 async function handleStudentPasswordRequests(params: URLSearchParams) {
   requireStaff(['admin']);
   const sb = requireSupabase();
+  await autoVerifyExpiredPendingQueues(sb);
   const { page, limit, offset } = normalizePagination(params.get('page'), params.get('limit'), 10, 30);
   const search = sanitizeSearchTerm(params.get('search') || '');
 
@@ -2286,6 +2836,7 @@ async function handleStudentPasswordRequests(params: URLSearchParams) {
     full_name: String(r.nama),
     class_name: String(r.kelas || 'Belum Ada Kelas'),
     pending_password_requested_at: String(r.pending_password_requested_at || ''),
+    auto_verify_at: computeAutoVerifyIso(r.pending_password_requested_at),
   }));
 
   const total = count ?? requests.length;
@@ -2293,6 +2844,211 @@ async function handleStudentPasswordRequests(params: URLSearchParams) {
     requests,
     totalPending: total,
     pagination: buildPaginationMeta(page, limit, total),
+  };
+}
+
+async function handleStudentReactivationRequests(params: URLSearchParams) {
+  requireStaff(['admin']);
+  const sb = requireSupabase();
+  await autoVerifyExpiredPendingQueues(sb);
+  const settings = await loadSettingsRow();
+  const deadlineHours = settings.password_change_deadline_hours;
+  const { page, limit, offset } = normalizePagination(params.get('page'), params.get('limit'), 10, 30);
+  const search = sanitizeSearchTerm(params.get('search') || '');
+
+  let query = sb
+    .from('siswa')
+    .select(
+      'id, nisn, username, nama, kelas, alasan_nonaktif, reactivation_requested_at, reactivation_note',
+      { count: 'exact' }
+    )
+    .eq('aktif', false)
+    .not('reactivation_requested_at', 'is', null)
+    .order('reactivation_requested_at', { ascending: false });
+
+  if (search) {
+    query = query.or(`nama.ilike.%${search}%,nisn.ilike.%${search}%,kelas.ilike.%${search}%`);
+  }
+
+  const { data, count, error } = await query.range(offset, offset + limit - 1);
+  if (error) {
+    if (isMissingReactivationColError(error)) {
+      const localMap = readLocalReactivationMap();
+      const localIds = Object.keys(localMap)
+        .map((k) => Number(k))
+        .filter((n) => Number.isInteger(n) && n > 0);
+      if (localIds.length === 0) {
+        return {
+          requests: [] as StudentReactivationRequest[],
+          totalPending: 0,
+          pagination: buildPaginationMeta(page, limit, 0),
+        };
+      }
+      const fbRes = await sb
+        .from('siswa')
+        .select('id, nisn, username, nama, kelas, alasan_nonaktif, aktif')
+        .eq('aktif', false)
+        .in('id', localIds);
+      const list: StudentReactivationRequest[] = (fbRes.data || [])
+        .map((r) => {
+          const rec = localMap[String(r.id)];
+          return {
+            id: Number(r.id),
+            nisn: String(r.nisn),
+            username: r.username ? String(r.username) : String(r.nisn),
+            full_name: String(r.nama),
+            class_name: String(r.kelas || 'Belum Ada Kelas'),
+            deactivated_reason: String(r.alasan_nonaktif || ''),
+            deactivated_reason_label: formatDeactivatedReasonLabel(String(r.alasan_nonaktif || ''), deadlineHours),
+            reactivation_note: rec?.note || '',
+            reactivation_requested_at: rec?.requested_at || '',
+            auto_verify_at: computeAutoVerifyIso(rec?.requested_at),
+          };
+        })
+        .filter((r) => {
+          if (!search) return true;
+          const q = search.toLowerCase();
+          return (
+            r.full_name.toLowerCase().includes(q) ||
+            r.nisn.toLowerCase().includes(q) ||
+            r.class_name.toLowerCase().includes(q)
+          );
+        });
+      return {
+        requests: list.slice(offset, offset + limit),
+        totalPending: list.length,
+        pagination: buildPaginationMeta(page, limit, list.length),
+      };
+    }
+    throw createHttpError(`Gagal memuat permintaan pengaktifan akun: ${error.message}`, 500);
+  }
+
+  const requests: StudentReactivationRequest[] = (data || []).map((r) => ({
+    id: Number(r.id),
+    nisn: String(r.nisn),
+    username: r.username ? String(r.username) : String(r.nisn),
+    full_name: String(r.nama),
+    class_name: String(r.kelas || 'Belum Ada Kelas'),
+    deactivated_reason: String(r.alasan_nonaktif || ''),
+    deactivated_reason_label: formatDeactivatedReasonLabel(String(r.alasan_nonaktif || ''), deadlineHours),
+    reactivation_note: String(r.reactivation_note || ''),
+    reactivation_requested_at: String(r.reactivation_requested_at || ''),
+    auto_verify_at: computeAutoVerifyIso(r.reactivation_requested_at),
+  }));
+
+  const total = count ?? requests.length;
+  return {
+    requests,
+    totalPending: total,
+    pagination: buildPaginationMeta(page, limit, total),
+  };
+}
+
+async function handleVerifyStudentReactivation(studentId: number, action: 'approve' | 'reject') {
+  requireStaff(['admin']);
+  const sb = requireSupabase();
+  const stu = await fetchSiswaAuthById(sb, studentId);
+  if (!stu) throw createHttpError('Siswa tidak ditemukan.', 404);
+
+  const nowIso = new Date().toISOString();
+  if (action === 'approve') {
+    const basePatch = {
+      aktif: true,
+      alasan_nonaktif: '',
+      kartu_ketinggalan_count: 0,
+      first_login_at: null,
+      updated_at: nowIso,
+    };
+    const res = await sb
+      .from('siswa')
+      .update({ ...basePatch, reactivation_requested_at: null, reactivation_note: '' })
+      .eq('id', studentId);
+    if (res.error) {
+      if (isMissingReactivationColError(res.error)) {
+        const fb = await sb.from('siswa').update(basePatch).eq('id', studentId);
+        if (fb.error) throw createHttpError(`Gagal mengaktifkan akun siswa: ${fb.error.message}`, 500);
+      } else {
+        throw createHttpError(`Gagal mengaktifkan akun siswa: ${res.error.message}`, 500);
+      }
+    }
+    deleteLocalReactivationEntry(studentId);
+    invalidateStudentsCache();
+    return { verified: true, message: `Akun siswa ${String(stu.nama)} berhasil diverifikasi dan diaktifkan kembali.` };
+  }
+
+  await clearStudentReactivationCols(sb, [studentId]);
+  invalidateStudentsCache();
+  return { verified: false, message: `Pengajuan pengaktifan akun ${String(stu.nama)} ditolak.` };
+}
+
+async function handleVerifyStudentReactivationBulk(body: {
+  action?: 'approve' | 'reject';
+  studentIds?: number[];
+  allPending?: boolean;
+}) {
+  requireStaff(['admin']);
+  const sb = requireSupabase();
+  const action = body.action === 'reject' ? 'reject' : 'approve';
+  const nowIso = new Date().toISOString();
+
+  let targetIds: number[] = [];
+  if (body.allPending) {
+    const q = await sb
+      .from('siswa')
+      .select('id')
+      .eq('aktif', false)
+      .not('reactivation_requested_at', 'is', null)
+      .limit(500);
+    if (!q.error && q.data) {
+      targetIds = q.data.map((r) => Number(r.id));
+    } else if (q.error && isMissingReactivationColError(q.error)) {
+      targetIds = Object.keys(readLocalReactivationMap())
+        .map((k) => Number(k))
+        .filter((n) => Number.isInteger(n) && n > 0);
+    }
+  } else {
+    targetIds = Array.isArray(body.studentIds)
+      ? body.studentIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+      : [];
+  }
+
+  if (targetIds.length === 0) {
+    throw createHttpError('Tidak ada pengajuan pengaktifan akun yang dipilih.', 400);
+  }
+
+  if (action === 'approve') {
+    const basePatch = {
+      aktif: true,
+      alasan_nonaktif: '',
+      kartu_ketinggalan_count: 0,
+      first_login_at: null,
+      updated_at: nowIso,
+    };
+    const res = await sb
+      .from('siswa')
+      .update({ ...basePatch, reactivation_requested_at: null, reactivation_note: '' })
+      .in('id', targetIds);
+    if (res.error) {
+      if (isMissingReactivationColError(res.error)) {
+        const fb = await sb.from('siswa').update(basePatch).in('id', targetIds);
+        if (fb.error) throw createHttpError(`Gagal mengaktifkan akun masal: ${fb.error.message}`, 500);
+      } else {
+        throw createHttpError(`Gagal mengaktifkan akun masal: ${res.error.message}`, 500);
+      }
+    }
+    for (const sid of targetIds) deleteLocalReactivationEntry(sid);
+    invalidateStudentsCache();
+    return {
+      processed: targetIds.length,
+      message: `${targetIds.length} akun siswa berhasil diverifikasi dan diaktifkan.`,
+    };
+  }
+
+  await clearStudentReactivationCols(sb, targetIds);
+  invalidateStudentsCache();
+  return {
+    processed: targetIds.length,
+    message: `${targetIds.length} pengajuan pengaktifan akun ditolak.`,
   };
 }
 
@@ -3832,6 +4588,7 @@ async function handleGetSettings(): Promise<AppSettings> {
     device_token: 'STATIC-SUPABASE-MODE',
     token_from_env: true,
     student_idle_timeout_minutes: s.student_idle_timeout_minutes,
+    password_change_deadline_hours: s.password_change_deadline_hours,
   };
 }
 
@@ -3843,6 +4600,7 @@ async function handleUpdateSettings(body: {
   check_out_start?: string;
   school_days?: number[];
   student_idle_timeout_minutes?: number;
+  password_change_deadline_hours?: number;
 }): Promise<AppSettings> {
   requireStaff(['admin']);
   const sb = requireSupabase();
@@ -3851,8 +4609,16 @@ async function handleUpdateSettings(body: {
     body.student_idle_timeout_minutes !== undefined
       ? clampIdleTimeoutMinutes(body.student_idle_timeout_minutes, current.student_idle_timeout_minutes)
       : current.student_idle_timeout_minutes;
+  const pwDeadlineHours =
+    body.password_change_deadline_hours !== undefined
+      ? clampPasswordDeadlineHours(
+          body.password_change_deadline_hours,
+          current.password_change_deadline_hours
+        )
+      : current.password_change_deadline_hours;
 
   saveLocalIdleTimeoutFallback(idleMinutes);
+  saveLocalPasswordDeadlineFallback(pwDeadlineHours);
 
   const basePatch = {
     nama_sekolah: String(body.school_name || current.nama_sekolah).trim(),
@@ -3869,6 +4635,7 @@ async function handleUpdateSettings(body: {
   const fullPatch = {
     ...basePatch,
     student_idle_timeout_minutes: idleMinutes,
+    password_change_deadline_hours: pwDeadlineHours,
   };
 
   const primaryUpdate = await sb.from('pengaturan').update(fullPatch).eq('id', current.id);
@@ -3877,11 +4644,18 @@ async function handleUpdateSettings(body: {
     const isMissingCol =
       primaryUpdate.error.code === '42703' ||
       primaryUpdate.error.code === 'PGRST204' ||
-      msg.includes('student_idle_timeout_minutes');
+      msg.includes('student_idle_timeout_minutes') ||
+      msg.includes('password_change_deadline_hours');
     if (isMissingCol) {
-      const fallbackUpdate = await sb.from('pengaturan').update(basePatch).eq('id', current.id);
-      if (fallbackUpdate.error) {
-        throw createHttpError(`Gagal menyimpan pengaturan: ${fallbackUpdate.error.message}`, 500);
+      const midUpdate = await sb
+        .from('pengaturan')
+        .update({ ...basePatch, student_idle_timeout_minutes: idleMinutes })
+        .eq('id', current.id);
+      if (midUpdate.error) {
+        const fallbackUpdate = await sb.from('pengaturan').update(basePatch).eq('id', current.id);
+        if (fallbackUpdate.error) {
+          throw createHttpError(`Gagal menyimpan pengaturan: ${fallbackUpdate.error.message}`, 500);
+        }
       }
     } else {
       throw createHttpError(`Gagal menyimpan pengaturan: ${primaryUpdate.error.message}`, 500);
@@ -3947,14 +4721,14 @@ async function handleStudentDashboard(params: URLSearchParams): Promise<StudentD
   const [
     settings,
     holidays,
-    stuRes,
+    stu,
     myLogsRes,
     activeAnnouncements,
     firstAttendanceDate,
   ] = await Promise.all([
     loadSettingsRow(),
     loadHolidays(),
-    sb.from('siswa').select(COLS.siswaAuth).eq('id', session.id).limit(1),
+    fetchSiswaAuthById(sb, session.id),
     sb
       .from('absensi')
       .select(COLS.absensi)
@@ -3967,15 +4741,9 @@ async function handleStudentDashboard(params: URLSearchParams): Promise<StudentD
     loadFirstAttendanceDate(),
   ]);
 
-  const stu = stuRes.data?.[0];
   if (!stu) throw createHttpError('Data siswa tidak ditemukan.', 404);
-  if (stu.aktif === false) {
-    throw createHttpError(
-      String(stu.alasan_nonaktif || 'Akun Anda sedang nonaktif. Hubungi Admin sekolah.'),
-      403,
-      { accountDeactivated: true }
-    );
-  }
+  // Reconcile 24h auto-verifications & password deadline WITHOUT blocking inactive student dashboard access
+  await reconcileStudentPendingAndExpiry(sb, stu, settings.password_change_deadline_hours);
 
   const rankingAvailability = evaluateRankingAvailability(firstAttendanceDate, today);
 
@@ -4130,10 +4898,17 @@ async function handleStudentDashboard(params: URLSearchParams): Promise<StudentD
   const hasCustomPw = Boolean(stu.password_hash);
   const pendingPw = Boolean(stu.pending_password_requested_at);
   const firstLoginIso = stu.first_login_at ? String(stu.first_login_at) : null;
-  const totalDeadlineMs = 48 * 60 * 60 * 1000;
-  const deadlineIso = firstLoginIso
-    ? new Date(Date.parse(firstLoginIso) + totalDeadlineMs).toISOString()
+  const deadlineHours = settings.password_change_deadline_hours;
+  const totalDeadlineMs = deadlineHours > 0 ? deadlineHours * 60 * 60 * 1000 : 0;
+  const isStudentActive = stu.aktif !== false;
+  const deadlineIso =
+    isStudentActive && !hasCustomPw && !pendingPw && firstLoginIso && totalDeadlineMs > 0
+      ? new Date(Date.parse(firstLoginIso) + totalDeadlineMs).toISOString()
+      : null;
+  const reactivationReqAt = !isStudentActive && stu.reactivation_requested_at
+    ? String(stu.reactivation_requested_at)
     : null;
+  const deactivatedReasonRaw = !isStudentActive ? String(stu.alasan_nonaktif || '') : '';
 
   const periodLabels: Record<StudentPeriodType, string> = {
     daily: 'Hari Ini',
@@ -4156,15 +4931,27 @@ async function handleStudentDashboard(params: URLSearchParams): Promise<StudentD
       class_name: String(stu.kelas || 'Belum Ada Kelas'),
       gender: stu.jenis_kelamin === 'P' ? 'P' : 'L',
       rfid_uid: stu.rfid_uid ? String(stu.rfid_uid) : null,
+      is_active: isStudentActive,
+      deactivated_reason: deactivatedReasonRaw,
+      deactivated_reason_label: !isStudentActive
+        ? formatDeactivatedReasonLabel(deactivatedReasonRaw, deadlineHours)
+        : '',
+      reactivation_requested_at: reactivationReqAt,
+      reactivation_note: !isStudentActive ? String(stu.reactivation_note || '') : '',
+      reactivation_auto_verify_at: reactivationReqAt ? computeAutoVerifyIso(reactivationReqAt) : null,
       missed_card_count: Number(stu.kartu_ketinggalan_count || 0),
       pending_password_change: pendingPw,
       pending_password_requested_at: stu.pending_password_requested_at
         ? String(stu.pending_password_requested_at)
         : null,
+      pending_password_auto_verify_at: pendingPw
+        ? computeAutoVerifyIso(stu.pending_password_requested_at)
+        : null,
       password_change_required: !hasCustomPw && !pendingPw,
       first_login_at: firstLoginIso,
       password_change_deadline_at: deadlineIso,
       password_change_total_ms: totalDeadlineMs,
+      password_change_deadline_hours: deadlineHours,
     },
     period: {
       type: period,
@@ -4330,15 +5117,72 @@ async function handleStudentPasswordRequest(body: {
     invalidateStudentsCache();
   }
 
+  const autoVerifyAt = computeAutoVerifyIso(requestedAt);
   return {
     pending: true,
     requestedAt,
     requested_at: requestedAt,
+    autoVerifyAt,
     rfid_uid: finalRfid,
     rfid_updated: rfidUpdated,
     message: isFirstTimeSetup
-      ? 'Nomor kartu RFID telah dikonfirmasi dan permintaan password baru sedang menunggu verifikasi Admin.'
-      : 'Permintaan perubahan password telah dikirim dan menunggu verifikasi Admin.',
+      ? 'Nomor kartu RFID telah dikonfirmasi dan pengajuan password baru sedang menunggu verifikasi Admin (atau otomatis terverifikasi dalam 1x24 jam).'
+      : 'Pengajuan perubahan password telah dikirim dan menunggu verifikasi Admin (atau otomatis terverifikasi dalam 1x24 jam).',
+  };
+}
+
+async function handleStudentReactivationRequest(body: { note?: string }) {
+  const session = requireStudentSession();
+  checkClientRateLimit('student-reactivation', String(session.id), 6, 5 * 60_000);
+  const sb = requireSupabase();
+  const [stu, settings] = await Promise.all([
+    fetchSiswaAuthById(sb, session.id),
+    loadSettingsRow(),
+  ]);
+  if (!stu) throw createHttpError('Data siswa tidak ditemukan.', 404);
+  await reconcileStudentPendingAndExpiry(sb, stu, settings.password_change_deadline_hours);
+
+  if (stu.aktif !== false) {
+    throw createHttpError('Akun Anda sudah berstatus Aktif.', 400);
+  }
+  if (stu.reactivation_requested_at) {
+    throw createHttpError(
+      'Pengajuan pengaktifan akun Anda sudah dikirim dan sedang menunggu verifikasi Admin (atau otomatis aktif dalam 1x24 jam).',
+      409
+    );
+  }
+
+  const cleanNote = String(body.note || '').trim().slice(0, 240);
+  const requestedAt = new Date().toISOString();
+  const autoVerifyAt = computeAutoVerifyIso(requestedAt);
+
+  const res = await sb
+    .from('siswa')
+    .update({
+      reactivation_requested_at: requestedAt,
+      reactivation_note: cleanNote,
+      updated_at: requestedAt,
+    })
+    .eq('id', session.id);
+
+  if (res.error) {
+    if (isMissingReactivationColError(res.error)) {
+      saveLocalReactivationEntry(session.id, requestedAt, cleanNote);
+    } else {
+      throw createHttpError(`Gagal mengirim pengajuan pengaktifan akun: ${res.error.message}`, 500);
+    }
+  } else {
+    saveLocalReactivationEntry(session.id, requestedAt, cleanNote);
+  }
+
+  invalidateStudentsCache();
+  return {
+    requested: true,
+    reactivation_requested_at: requestedAt,
+    reactivation_note: cleanNote,
+    reactivation_auto_verify_at: autoVerifyAt,
+    message:
+      'Pengajuan pengaktifan akun berhasil dikirim. Menunggu verifikasi Admin atau akan otomatis aktif dalam 1x24 jam.',
   };
 }
 
@@ -4558,6 +5402,7 @@ async function handleBackupExport() {
         check_out_start: settingsRow.mulai_jam_pulang,
         school_days: parseSchoolDays(settingsRow.hari_sekolah),
         student_idle_timeout_minutes: settingsRow.student_idle_timeout_minutes,
+        password_change_deadline_hours: settingsRow.password_change_deadline_hours,
       },
       classes: (kelasRes.data || []).map((k) => ({
         nama_kelas: String(k.nama_kelas),
@@ -4636,6 +5481,10 @@ async function handleBackupRestore(body: Record<string, unknown>) {
         student_idle_timeout_minutes:
           typeof s.student_idle_timeout_minutes === 'number'
             ? s.student_idle_timeout_minutes
+            : undefined,
+        password_change_deadline_hours:
+          typeof s.password_change_deadline_hours === 'number'
+            ? s.password_change_deadline_hours
             : undefined,
       });
       restored.settings = 1;
@@ -5044,11 +5893,27 @@ export async function dispatchSupabaseApi<T>(url: string, options: RequestInit =
   if (pathname === '/api/students/bulk-delete' && method === 'POST') {
     return (await handleBulkDeleteStudents(body as { ids?: number[] })) as T;
   }
+  if (pathname === '/api/students/bulk-status-targets' && method === 'GET') {
+    return (await handleBulkStudentStatusTargets(params)) as T;
+  }
+  if (pathname === '/api/students/bulk-status' && method === 'POST') {
+    return (await handleBulkUpdateStudentStatus(
+      body as { ids?: number[]; is_active?: boolean; reason?: string }
+    )) as T;
+  }
   if (pathname === '/api/students/password-requests' && method === 'GET') {
     return (await handleStudentPasswordRequests(params)) as T;
   }
   if (pathname === '/api/students/password-verify-bulk' && method === 'POST') {
     return (await handleVerifyStudentPasswordBulk(
+      body as { action?: 'approve' | 'reject'; studentIds?: number[]; allPending?: boolean }
+    )) as T;
+  }
+  if (pathname === '/api/students/reactivation-requests' && method === 'GET') {
+    return (await handleStudentReactivationRequests(params)) as T;
+  }
+  if (pathname === '/api/students/reactivation-verify-bulk' && method === 'POST') {
+    return (await handleVerifyStudentReactivationBulk(
       body as { action?: 'approve' | 'reject'; studentIds?: number[]; allPending?: boolean }
     )) as T;
   }
@@ -5060,6 +5925,11 @@ export async function dispatchSupabaseApi<T>(url: string, options: RequestInit =
   if (stuPwVerifyMatch && method === 'POST') {
     const act = body.action === 'reject' ? 'reject' : 'approve';
     return (await handleVerifyStudentPassword(Number(stuPwVerifyMatch[1]), act)) as T;
+  }
+  const stuReactVerifyMatch = pathname.match(/^\/api\/students\/(\d+)\/reactivation-verify$/);
+  if (stuReactVerifyMatch && method === 'POST') {
+    const act = body.action === 'reject' ? 'reject' : 'approve';
+    return (await handleVerifyStudentReactivation(Number(stuReactVerifyMatch[1]), act)) as T;
   }
   const stuIdMatch = pathname.match(/^\/api\/students\/(\d+)$/);
   if (stuIdMatch) {
@@ -5178,6 +6048,9 @@ export async function dispatchSupabaseApi<T>(url: string, options: RequestInit =
         confirmRfid?: boolean;
       }
     )) as T;
+  }
+  if (pathname === '/api/student/reactivation-request' && method === 'POST') {
+    return (await handleStudentReactivationRequest(body as { note?: string })) as T;
   }
 
   // Backup & Restore (Admin-Only)

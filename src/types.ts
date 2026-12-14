@@ -127,6 +127,9 @@ export interface StudentItem {
   password_verified_at?: string | null;
   has_pending_password?: boolean;
   pending_password_requested_at?: string | null;
+  has_pending_reactivation?: boolean;
+  reactivation_requested_at?: string | null;
+  reactivation_note?: string;
 }
 
 export interface StudentPasswordRequest {
@@ -136,6 +139,20 @@ export interface StudentPasswordRequest {
   full_name: string;
   class_name: string;
   pending_password_requested_at: string;
+  auto_verify_at?: string | null;
+}
+
+export interface StudentReactivationRequest {
+  id: number;
+  nisn: string;
+  username?: string;
+  full_name: string;
+  class_name: string;
+  deactivated_reason: string;
+  deactivated_reason_label?: string;
+  reactivation_note: string;
+  reactivation_requested_at: string;
+  auto_verify_at?: string | null;
 }
 
 export interface ManualRosterItem {
@@ -172,6 +189,7 @@ export interface AppSettings {
   student_login_token?: string;
   student_login_token_date?: string;
   student_idle_timeout_minutes?: number;
+  password_change_deadline_hours?: number;
 }
 
 export interface UserItem {
@@ -285,13 +303,21 @@ export interface StudentDashboardResponse {
     class_name: string;
     gender: StudentGender;
     rfid_uid: string | null;
+    is_active?: boolean;
+    deactivated_reason?: string;
+    deactivated_reason_label?: string;
+    reactivation_requested_at?: string | null;
+    reactivation_note?: string;
+    reactivation_auto_verify_at?: string | null;
     missed_card_count?: number;
     pending_password_change?: boolean;
     pending_password_requested_at?: string | null;
+    pending_password_auto_verify_at?: string | null;
     password_change_required?: boolean;
     first_login_at?: string | null;
     password_change_deadline_at?: string | null;
     password_change_total_ms?: number;
+    password_change_deadline_hours?: number;
   };
   period: {
     type: StudentPeriodType;

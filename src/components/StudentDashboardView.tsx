@@ -32,6 +32,7 @@ import bannerPengumumanImg from '../assets/images/banner_pengumuman_sekolah_1796
 import bannerPrestasiImg from '../assets/images/banner_prestasi_siswa_1796839918997.jpg';
 import bannerKartuRfidImg from '../assets/images/banner_kartu_rfid_1796839919904.jpg';
 import { apiFetch, apiFetchConditional } from '../lib/api';
+import { formatPasswordDeadlineLabel } from '../lib/appVersion';
 import { formatAttendanceNotesWithLate } from '../lib/attendanceFormat';
 import {
   clearStudentDashboardCache,
@@ -42,6 +43,7 @@ import {
   saveStudentSessionProfile,
   touchStudentDashboardCache,
   updateCachedStudentPendingPassword,
+  updateCachedStudentReactivation,
   writeStudentDashboardCache,
   type StudentSessionProfile,
 } from '../lib/studentCache';
@@ -130,7 +132,11 @@ function formatAnnouncementTime(raw: string): string {
 
 function formatDeadlineWIB(isoString?: string | null): string {
   if (!isoString) return '-';
-  const parsed = new Date(isoString);
+  const trimmed = isoString.trim();
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
+    ? `${trimmed.replace(' ', 'T')}+07:00`
+    : trimmed;
+  const parsed = new Date(normalized);
   if (Number.isNaN(parsed.getTime())) return isoString;
   return (
     new Intl.DateTimeFormat('id-ID', {
@@ -249,6 +255,13 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
   const [nowMs, setNowMs] = useState(() => Date.now());
   const hasShownPasswordNoticeRef = useRef(false);
   const hasTriggeredAutoExpireCheckRef = useRef(false);
+  const hasTriggeredReactivationVerifyRef = useRef(false);
+  const hasTriggeredPwVerifyRef = useRef(false);
+
+  // Account reactivation request form state (shown when account is inactive)
+  const [reactivationNote, setReactivationNote] = useState('');
+  const [reactivationSubmitting, setReactivationSubmitting] = useState(false);
+  const [reactivationError, setReactivationError] = useState('');
 
   // Floating toast notification (password change feedback)
   const [toast, setToast] = useState<{ title: string; message: string } | null>(null);
@@ -376,7 +389,7 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
           setDeactivatedMessage(
             errInfo.payload.error ||
               errInfo.message ||
-              'Akun Anda dinonaktifkan otomatis karena belum mengganti password baru dalam 2x24 jam. Hubungi Admin sekolah untuk mengaktifkan kembali.'
+              'Akun Anda dinonaktifkan otomatis karena melewati batas waktu penggantian password awal. Hubungi Admin sekolah untuk mengaktifkan kembali.'
           );
           return;
         }
@@ -397,20 +410,57 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
     void loadDashboard();
   }, [loadDashboard]);
 
+  const isStudentActive = data?.student.is_active !== false;
+  const deactivatedReasonLabel =
+    data?.student.deactivated_reason_label || 'Dinonaktifkan oleh Administrator sekolah';
+  const reactivationRequestedAt = !isStudentActive
+    ? (data?.student.reactivation_requested_at ?? null)
+    : null;
+  const reactivationAutoVerifyIso = !isStudentActive
+    ? (data?.student.reactivation_auto_verify_at ?? null)
+    : null;
+  const reactivationAutoVerifyMs = reactivationAutoVerifyIso
+    ? Date.parse(reactivationAutoVerifyIso)
+    : NaN;
+  const hasPendingReactivationAutoVerify =
+    !isStudentActive && Boolean(reactivationRequestedAt) && Number.isFinite(reactivationAutoVerifyMs);
+  const reactivationRemainingMs = hasPendingReactivationAutoVerify
+    ? Math.max(0, reactivationAutoVerifyMs - nowMs)
+    : 0;
+  const reactivationCountdown = formatCountdownDuration(reactivationRemainingMs);
+
+  const pendingPwAutoVerifyIso = data?.student.pending_password_change
+    ? (data?.student.pending_password_auto_verify_at ?? null)
+    : null;
+  const pendingPwAutoVerifyMs = pendingPwAutoVerifyIso ? Date.parse(pendingPwAutoVerifyIso) : NaN;
+  const hasPendingPwAutoVerify =
+    Boolean(data?.student.pending_password_change) && Number.isFinite(pendingPwAutoVerifyMs);
+  const pendingPwRemainingMs = hasPendingPwAutoVerify
+    ? Math.max(0, pendingPwAutoVerifyMs - nowMs)
+    : 0;
+  const pendingPwCountdown = formatCountdownDuration(pendingPwRemainingMs);
+
   const passwordChangeRequired =
-    Boolean(data?.student.password_change_required) && !data?.student.pending_password_change;
+    isStudentActive &&
+    Boolean(data?.student.password_change_required) &&
+    !data?.student.pending_password_change;
   const deadlineIso = data?.student.password_change_deadline_at ?? null;
   const deadlineMs = deadlineIso ? Date.parse(deadlineIso) : NaN;
-  const totalDeadlineMs = Math.max(
-    1,
-    Number(data?.student.password_change_total_ms ?? 48 * 60 * 60 * 1000)
-  );
-  const hasValidDeadline = passwordChangeRequired && !Number.isNaN(deadlineMs);
+  const rawTotalDeadlineMs = Number(data?.student.password_change_total_ms ?? 48 * 60 * 60 * 1000);
+  const totalDeadlineMs = Number.isFinite(rawTotalDeadlineMs) && rawTotalDeadlineMs > 0 ? rawTotalDeadlineMs : 0;
+  const deadlineHours =
+    typeof data?.student.password_change_deadline_hours === 'number'
+      ? data.student.password_change_deadline_hours
+      : totalDeadlineMs > 0
+        ? Math.round(totalDeadlineMs / (60 * 60 * 1000))
+        : 0;
+  const deadlineLabel = formatPasswordDeadlineLabel(deadlineHours);
+  const hasValidDeadline = passwordChangeRequired && totalDeadlineMs > 0 && !Number.isNaN(deadlineMs);
   const remainingMs = hasValidDeadline ? Math.max(0, deadlineMs - nowMs) : 0;
   const elapsedMs = hasValidDeadline
     ? Math.min(totalDeadlineMs, Math.max(0, totalDeadlineMs - remainingMs))
     : 0;
-  const elapsedPercent = hasValidDeadline
+  const elapsedPercent = hasValidDeadline && totalDeadlineMs > 0
     ? Math.min(100, Math.max(0, (elapsedMs / totalDeadlineMs) * 100))
     : 0;
   const remainingPercent = hasValidDeadline
@@ -418,16 +468,18 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
     : 0;
   const isDeadlineUrgent = hasValidDeadline && remainingMs <= 6 * 60 * 60 * 1000;
   const countdown = formatCountdownDuration(remainingMs);
+  const needsLiveClockTick =
+    hasValidDeadline || hasPendingReactivationAutoVerify || hasPendingPwAutoVerify;
 
-  // Live 1-second tick for 2x24h password countdown
+  // Live 1-second tick for password deadline & 1x24h auto-verification countdowns
   useEffect(() => {
-    if (!hasValidDeadline || deactivatedMessage) return;
+    if (!needsLiveClockTick || deactivatedMessage) return;
     setNowMs(Date.now());
     const intervalId = window.setInterval(() => {
       setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(intervalId);
-  }, [hasValidDeadline, deactivatedMessage]);
+  }, [needsLiveClockTick, deactivatedMessage]);
 
   // Reset expiry trigger when deadline changes or password is updated
   useEffect(() => {
@@ -436,13 +488,35 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
     }
   }, [hasValidDeadline, remainingMs, deadlineIso]);
 
-  // Trigger server revalidation immediately once countdown hits 00:00:00 so account deactivates cleanly
+  // Trigger server revalidation immediately once password deadline countdown hits 00:00:00
   useEffect(() => {
     if (!hasValidDeadline || deactivatedMessage || remainingMs > 0) return;
     if (hasTriggeredAutoExpireCheckRef.current) return;
     hasTriggeredAutoExpireCheckRef.current = true;
     void loadDashboard({ forceNetwork: true });
   }, [hasValidDeadline, deactivatedMessage, remainingMs, loadDashboard]);
+
+  // Auto-revalidate once 1x24h reactivation countdown hits 00:00:00
+  useEffect(() => {
+    if (!hasPendingReactivationAutoVerify || reactivationRemainingMs > 0) {
+      hasTriggeredReactivationVerifyRef.current = false;
+      return;
+    }
+    if (hasTriggeredReactivationVerifyRef.current) return;
+    hasTriggeredReactivationVerifyRef.current = true;
+    void loadDashboard({ forceNetwork: true });
+  }, [hasPendingReactivationAutoVerify, reactivationRemainingMs, loadDashboard]);
+
+  // Auto-revalidate once 1x24h password auto-verify countdown hits 00:00:00
+  useEffect(() => {
+    if (!hasPendingPwAutoVerify || pendingPwRemainingMs > 0) {
+      hasTriggeredPwVerifyRef.current = false;
+      return;
+    }
+    if (hasTriggeredPwVerifyRef.current) return;
+    hasTriggeredPwVerifyRef.current = true;
+    void loadDashboard({ forceNetwork: true });
+  }, [hasPendingPwAutoVerify, pendingPwRemainingMs, loadDashboard]);
 
   // Show mandatory first-login password + 1x RFID confirmation notice once per login (dismissible ONLY via Close button)
   useEffect(() => {
@@ -648,6 +722,7 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
       const res = await apiFetch<{
         pending: boolean;
         requestedAt: string;
+        autoVerifyAt?: string | null;
         rfid_uid?: string | null;
         message: string;
       }>('/api/student/password', {
@@ -656,6 +731,8 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
       });
 
       const savedRfidUid = isFirstTimeRfidFlow ? (res.rfid_uid ?? effectiveRfidUid) : undefined;
+      const nextAutoVerifyAt =
+        res.autoVerifyAt ?? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
@@ -665,7 +742,7 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
       setPwModalOpen(false);
       setPasswordNoticeOpen(false);
 
-      updateCachedStudentPendingPassword(user.id, res.requestedAt, savedRfidUid);
+      updateCachedStudentPendingPassword(user.id, res.requestedAt, savedRfidUid, nextAutoVerifyAt);
       if (savedRfidUid !== undefined) {
         setSessionProfile((prev) => (prev ? { ...prev, rfid_uid: savedRfidUid } : prev));
       }
@@ -678,21 +755,68 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                 ...(savedRfidUid !== undefined ? { rfid_uid: savedRfidUid } : {}),
                 pending_password_change: true,
                 pending_password_requested_at: res.requestedAt,
+                pending_password_auto_verify_at: nextAutoVerifyAt,
                 password_change_required: false,
               },
             }
           : prev
       );
       showToast(
-        isFirstTimeRfidFlow ? 'Kartu RFID Dikonfirmasi & Password Diajukan' : 'Menunggu Verifikasi Admin',
+        isFirstTimeRfidFlow ? 'Kartu RFID Dikonfirmasi & Password Diajukan' : 'Menunggu Verifikasi (Maks. 1x24 Jam)',
         isFirstTimeRfidFlow
-          ? `Nomor kartu RFID (${savedRfidUid}) telah tersimpan. Password baru Anda akan diverifikasi oleh admin maksimal 1 hari kerja.`
-          : 'Password baru Anda akan diverifikasi oleh admin maksimal 1 hari kerja. Gunakan password lama sampai verifikasi selesai.'
+          ? `Nomor kartu RFID (${savedRfidUid}) telah tersimpan. Password baru menunggu verifikasi Admin atau otomatis terverifikasi dalam 1x24 jam.`
+          : 'Password baru menunggu verifikasi Admin, atau otomatis terverifikasi dalam 1x24 jam. Gunakan password lama sampai verifikasi selesai.'
       );
     } catch (err) {
       setPwError(err instanceof Error ? err.message : 'Gagal mengajukan ganti password.');
     } finally {
       setPwSaving(false);
+    }
+  }
+
+  async function handleRequestReactivation(e: React.FormEvent) {
+    e.preventDefault();
+    setReactivationError('');
+    setReactivationSubmitting(true);
+    try {
+      const res = await apiFetch<{
+        requested: boolean;
+        requestedAt: string;
+        autoVerifyAt: string | null;
+        note: string;
+        message: string;
+      }>('/api/student/reactivation-request', {
+        method: 'POST',
+        body: JSON.stringify({ note: reactivationNote.trim() }),
+      });
+      const nextAutoVerifyAt =
+        res.autoVerifyAt ?? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      setReactivationNote('');
+      updateCachedStudentReactivation(user.id, res.requestedAt, nextAutoVerifyAt, res.note || '');
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              student: {
+                ...prev.student,
+                reactivation_requested_at: res.requestedAt,
+                reactivation_auto_verify_at: nextAutoVerifyAt,
+                reactivation_note: res.note || '',
+              },
+            }
+          : prev
+      );
+      showToast(
+        'Pengajuan Pengaktifan Terkirim',
+        res.message ||
+          'Menunggu verifikasi Admin, atau akun akan otomatis terverifikasi dan aktif kembali dalam 1x24 jam.'
+      );
+    } catch (err) {
+      setReactivationError(
+        err instanceof Error ? err.message : 'Gagal mengirim pengajuan pengaktifan akun.'
+      );
+    } finally {
+      setReactivationSubmitting(false);
     }
   }
 
@@ -754,6 +878,23 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
             <span className="whitespace-nowrap">{className}</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums whitespace-nowrap">NISN {nisn}</span>
+            {data && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span
+                  className={`inline-flex items-center gap-1.5 font-semibold whitespace-nowrap ${
+                    isStudentActive ? 'text-emerald-700' : 'text-rose-700'
+                  }`}
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      isStudentActive ? 'bg-emerald-500' : 'bg-rose-500'
+                    }`}
+                  />
+                  {isStudentActive ? 'Akun Aktif' : 'Akun Nonaktif'}
+                </span>
+              </>
+            )}
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
@@ -818,17 +959,145 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
             <section id="sec-beranda" aria-label="Beranda Kehadiran" className="scroll-mt-20 space-y-4">
               <SectionHeader
                 title="Beranda & Status Hari Ini"
-                subtitle="Ringkasan identitas siswa, pengingat keamanan akun, dan status absensi masuk serta pulang hari ini."
+                subtitle="Ringkasan identitas siswa, status akun, pengingat keamanan, dan absensi masuk serta pulang hari ini."
                 Icon={Home}
                 iconToneClass={isFemale ? 'bg-rose-100 text-rose-700' : 'bg-sky-100 text-sky-700'}
                 rightContent={
-                  data?.serverDate ? (
-                    <span className="text-xs font-medium text-slate-500 tabular-nums">
-                      Tanggal {formatDateID(data.serverDate)}
-                    </span>
-                  ) : null
+                  <div className="flex flex-wrap items-center gap-3">
+                    {data && (
+                      <div
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold ${
+                          isStudentActive
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                            : 'border-rose-200 bg-rose-50 text-rose-800'
+                        }`}
+                      >
+                        <span
+                          className={`h-2 w-2 rounded-full shrink-0 ${
+                            isStudentActive ? 'bg-emerald-500' : 'bg-rose-600'
+                          }`}
+                        />
+                        <span>Status Akun: {isStudentActive ? 'Aktif' : 'Nonaktif'}</span>
+                      </div>
+                    )}
+                    {data?.serverDate && (
+                      <span className="text-xs font-medium text-slate-500 tabular-nums">
+                        Tanggal {formatDateID(data.serverDate)}
+                      </span>
+                    )}
+                  </div>
                 }
               />
+
+              {/* Prominent Inactive Account Warning & Self-Service Reactivation Request */}
+              {data && !isStudentActive && (
+                <section
+                  aria-label="Status Akun Nonaktif dan Pengajuan Pengaktifan"
+                  className="rounded-2xl border border-rose-300 bg-gradient-to-r from-rose-50 via-white to-amber-50/40 p-5 shadow-2xs space-y-4"
+                >
+                  <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+                    <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                      <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-rose-100 text-rose-700">
+                        <Lock className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="text-sm sm:text-base font-bold text-rose-950">
+                            Akun Anda Sedang Nonaktif — Absensi RFID Tidak Dapat Digunakan
+                          </h2>
+                        </div>
+                        <p className="text-xs text-slate-700 leading-relaxed">
+                          <strong className="font-semibold text-rose-800">Alasan:</strong>{' '}
+                          {deactivatedReasonLabel}.
+                        </p>
+                        <p className="text-xs text-slate-700 leading-relaxed">
+                          Selama akun berstatus <strong className="font-semibold text-rose-800">Nonaktif</strong>, Anda tetap dapat masuk ke Portal Siswa ini untuk memantau riwayat kehadiran, namun{' '}
+                          <strong className="font-semibold text-slate-900">
+                            Anda tidak dapat melakukan absensi menggunakan kartu RFID di sekolah
+                          </strong>
+                          . Harap segera hubungi <strong className="font-semibold text-slate-900">Administrator sekolah</strong> atau ajukan pengaktifan akun di bawah ini.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {reactivationRequestedAt ? (
+                    <div className="rounded-xl border border-sky-200 bg-sky-50/80 p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <Clock className="h-5 w-5 text-sky-700 shrink-0 mt-0.5" />
+                        <div className="min-w-0 space-y-1">
+                          <div className="text-xs font-bold text-sky-950">
+                            Pengajuan Pengaktifan Akun Sedang Menunggu Verifikasi
+                          </div>
+                          <p className="text-xs text-sky-900 leading-relaxed">
+                            Pengajuan Anda telah diterima
+                            {reactivationRequestedAt
+                              ? ` pada ${formatDeadlineWIB(reactivationRequestedAt)}`
+                              : ''}
+                            . Menunggu verifikasi Admin, atau akan{' '}
+                            <strong className="font-semibold">otomatis terverifikasi dan aktif dalam 1x24 jam</strong>.
+                          </p>
+                          {data.student.reactivation_note && (
+                            <p className="text-[11.5px] text-slate-600">
+                              Catatan Anda: &ldquo;{data.student.reactivation_note}&rdquo;
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      {hasPendingReactivationAutoVerify && reactivationAutoVerifyIso && (
+                        <div className="rounded-xl border border-sky-200/90 bg-white px-3.5 py-2.5 shrink-0 lg:min-w-[260px]">
+                          <div className="text-[11px] font-semibold text-slate-500">
+                            Otomatis Aktif (1x24 Jam)
+                          </div>
+                          <div className="mt-0.5 font-mono text-sm font-extrabold text-sky-800 tabular-nums">
+                            {reactivationCountdown.compactText}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            Estimasi: {formatDeadlineWIB(reactivationAutoVerifyIso)}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <form
+                      onSubmit={handleRequestReactivation}
+                      className="rounded-xl border border-rose-200/80 bg-white p-4 space-y-3"
+                    >
+                      <div className="flex flex-col sm:flex-row gap-2.5">
+                        <input
+                          type="text"
+                          value={reactivationNote}
+                          onChange={(e) => setReactivationNote(e.target.value)}
+                          maxLength={240}
+                          placeholder="Tambahkan catatan singkat untuk Admin (opsional), misal: Kartu sudah siap / mohon aktifkan kembali"
+                          className="flex-1 rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs text-slate-900 focus:border-rose-500 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={reactivationSubmitting}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 px-4 py-2.5 text-xs font-semibold text-white shadow-xs transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            {reactivationSubmitting ? 'Mengirim Pengajuan...' : 'Ajukan Pengaktifan Akun'}
+                          </span>
+                        </button>
+                      </div>
+                      {reactivationError && (
+                        <p className="text-xs font-medium text-rose-700">{reactivationError}</p>
+                      )}
+                      <p className="text-[11.5px] text-slate-500 leading-relaxed">
+                        Pengajuan akan diperiksa dan diverifikasi oleh Admin, atau akan{' '}
+                        <strong className="font-semibold text-slate-700">
+                          otomatis terverifikasi dan aktif kembali dalam 1x24 jam
+                        </strong>{' '}
+                        sejak diajukan.
+                      </p>
+                    </form>
+                  )}
+                </section>
+              )}
 
               {/* Mandatory First-Login 2x24h Password Change Countdown & Progress Banner */}
               {hasValidDeadline && (
@@ -856,7 +1125,7 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
                             isDeadlineUrgent ? 'text-rose-950' : 'text-amber-950'
                           }`}
                         >
-                          Wajib Ganti Password Default (Batas 2x24 Jam)
+                          Wajib Ganti Password Default (Batas {deadlineLabel})
                         </h2>
                         <span
                           className={`font-mono text-xs font-bold tabular-nums ${
@@ -924,22 +1193,38 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
 
             {/* Pending Password Verification Banner */}
             {data?.student.pending_password_change && (
-              <div className="rounded-2xl border border-amber-200 bg-amber-50/90 px-5 py-3.5 flex items-center justify-between gap-4">
+              <div className="rounded-2xl border border-amber-200 bg-amber-50/90 px-5 py-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
                 <div className="flex items-start gap-3">
                   <ShieldAlert className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
                   <div>
                     <div className="text-xs font-bold text-amber-950">
-                      Permintaan Ganti Password Sedang Menunggu Verifikasi Admin
+                      Permintaan Ganti Password Menunggu Verifikasi (Admin / Otomatis 1x24 Jam)
                     </div>
                     <p className="text-xs text-amber-800 mt-0.5 leading-relaxed">
-                      Password baru Anda akan diverifikasi oleh admin maksimal 1 hari kerja
+                      Password baru Anda sedang menunggu verifikasi Admin, atau akan{' '}
+                      <strong className="font-semibold text-amber-950">
+                        otomatis terverifikasi dalam 1x24 jam
+                      </strong>
                       {data.student.pending_password_requested_at
-                        ? ` (diajukan ${data.student.pending_password_requested_at} WIB)`
+                        ? ` (diajukan ${formatDeadlineWIB(data.student.pending_password_requested_at)})`
                         : ''}
-                      . Sebelum diverifikasi, gunakan password lama Anda untuk login.
+                      . Sebelum terverifikasi, gunakan password lama Anda untuk login.
                     </p>
                   </div>
                 </div>
+                {hasPendingPwAutoVerify && pendingPwAutoVerifyIso && (
+                  <div className="rounded-xl border border-amber-200 bg-white px-3.5 py-2 shrink-0 lg:min-w-[230px]">
+                    <div className="text-[11px] font-semibold text-slate-500">
+                      Verifikasi Otomatis (1x24 Jam)
+                    </div>
+                    <div className="mt-0.5 font-mono text-xs font-extrabold text-amber-800 tabular-nums">
+                      Sisa {pendingPwCountdown.compactText}
+                    </div>
+                    <div className="text-[10.5px] text-slate-500">
+                      {formatDeadlineWIB(pendingPwAutoVerifyIso)}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -980,6 +1265,9 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
               }
 
               if (!todayLog) {
+                if (!isStudentActive) {
+                  return null;
+                }
                 return (
                   <section
                     aria-label="Pemberitahuan Belum Absensi Masuk dan Jadwal Absensi Pulang"
@@ -2282,7 +2570,8 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
             </div>
 
             <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 leading-relaxed">
-              Perubahan password akan diverifikasi oleh admin <strong>maksimal 1 hari kerja</strong>. Password baru dapat digunakan untuk login setelah diverifikasi admin.
+              Perubahan password akan diverifikasi oleh Admin, atau akan{' '}
+              <strong>otomatis terverifikasi dalam 1x24 jam</strong> sejak pengajuan. Sebelum terverifikasi, gunakan password lama untuk login.
             </div>
 
             {pwError && (
@@ -2608,13 +2897,21 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
             </div>
 
             <div className="rounded-2xl border border-amber-200/80 bg-amber-50/75 p-4 space-y-2.5 text-xs text-amber-950 leading-relaxed">
-              <p>
-                Selamat datang, <strong>{studentName}</strong>. Anda login menggunakan password awal bawaan (NISN). Demi keamanan akun, Anda wajib mengajukan perubahan password baru dalam waktu{' '}
-                <strong>2x24 jam (48 jam)</strong>.
-              </p>
-              <p className="text-rose-800 font-semibold">
-                Jika melewati batas waktu tanpa melakukan penggantian password baru, sistem akan otomatis menonaktifkan akun Anda.
-              </p>
+              {deadlineHours > 0 ? (
+                <>
+                  <p>
+                    Selamat datang, <strong>{studentName}</strong>. Anda login menggunakan password awal bawaan (NISN). Demi keamanan akun, Anda wajib mengajukan perubahan password baru dalam waktu{' '}
+                    <strong>{deadlineLabel}</strong>.
+                  </p>
+                  <p className="text-rose-800 font-semibold">
+                    Jika melewati batas waktu tanpa melakukan penggantian password baru, sistem akan otomatis menonaktifkan akun Anda.
+                  </p>
+                </>
+              ) : (
+                <p>
+                  Selamat datang, <strong>{studentName}</strong>. Anda masih menggunakan password awal bawaan (NISN). Demi keamanan akun, sangat disarankan untuk segera mengajukan penggantian password baru.
+                </p>
+              )}
             </div>
 
             {/* Countdown & Progress Indicator inside Modal */}
@@ -2622,7 +2919,7 @@ export function StudentDashboardView({ user, onLogout }: StudentDashboardViewPro
               <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11.5px] font-semibold text-slate-600">
-                    Countdown Batas Waktu (2x24 Jam)
+                    Countdown Batas Waktu ({deadlineLabel})
                   </span>
                   <span
                     className={`font-mono text-sm font-extrabold tabular-nums ${

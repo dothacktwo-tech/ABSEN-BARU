@@ -12,19 +12,24 @@ import {
   type StaffRole,
 } from '../auth.ts';
 import {
+  autoVerifyExpiredStudentRequests,
   buildAttendanceNotesWithLate,
+  computeAutoVerifyIso,
   computeLateDetail,
   countEffectiveSchoolDays,
   db,
   DEFAULT_MENU_CONFIG,
   findAndDeactivateExpiredPasswordStudents,
+  formatDeactivatedReasonLabelServer,
+  formatStudentPasswordDeadlineLabel,
   getCheckInLimitSetting,
   getDayStatus,
   getJakartaDateTime,
   getSchoolDays,
+  getStudentPasswordDeadlineHours,
+  getStudentPasswordDeadlineMs,
   hashPassword,
   invalidateScheduleCache,
-  STUDENT_PASSWORD_DEADLINE_MS,
   verifyPassword,
   withLateInfo,
   type MenuItemConfig,
@@ -77,6 +82,18 @@ function enforceExpiredPasswordDeadlinesWithSync(studentId?: number, force = fal
     void syncStudentToSupabase(id);
   }
   return deactivatedIds;
+}
+
+function autoVerifyStudentRequestsWithSync(
+  studentId?: number,
+  force = false
+): { verifiedPasswordIds: number[]; reactivatedIds: number[] } {
+  const result = autoVerifyExpiredStudentRequests({ studentId, force });
+  const changed = new Set<number>([...result.verifiedPasswordIds, ...result.reactivatedIds]);
+  for (const id of changed) {
+    void syncStudentToSupabase(id);
+  }
+  return result;
 }
 
 // Lightweight keep-alive endpoint for cron-job health checks (Supabase SELECT id FROM siswa LIMIT 1)
@@ -188,18 +205,13 @@ apiRouter.post('/auth/refresh', requireAnyAuth, (req: AuthRequest, res) => {
     return;
   }
   if (req.user.role === 'student') {
+    autoVerifyStudentRequestsWithSync(req.user.id, true);
     enforceExpiredPasswordDeadlinesWithSync(req.user.id, true);
     const stuRow = db
-      .prepare("SELECT is_active, COALESCE(deactivated_reason, '') AS deactivated_reason FROM students WHERE id = ?")
-      .get(req.user.id) as { is_active: number; deactivated_reason: string } | undefined;
-    if (!stuRow || stuRow.is_active === 0) {
-      res.status(403).json({
-        error:
-          stuRow?.deactivated_reason === 'auto_password_expired'
-            ? 'Akun siswa dinonaktifkan otomatis karena melewati batas 2x24 jam penggantian password awal. Hubungi Admin.'
-            : 'Akun siswa Anda sedang dinonaktifkan oleh admin.',
-        accountDeactivated: true,
-      });
+      .prepare('SELECT id FROM students WHERE id = ?')
+      .get(req.user.id) as { id: number } | undefined;
+    if (!stuRow) {
+      res.status(401).json({ error: 'Akun siswa tidak ditemukan.' });
       return;
     }
   }
@@ -477,22 +489,38 @@ apiRouter.post('/auth/student-login', async (req, res) => {
     return;
   }
 
-  // Enforce 48h password change deadline before admitting login
+  // Auto-verify 1x24h pending password / reactivation requests before verifying credentials
+  const autoVerified = autoVerifyStudentRequestsWithSync(row.id, true);
+  if (autoVerified.verifiedPasswordIds.includes(row.id) || autoVerified.reactivatedIds.includes(row.id)) {
+    const refreshed = db
+      .prepare(
+        `SELECT password_hash, pending_password_hash, first_login_at, is_active,
+                COALESCE(deactivated_reason, '') AS deactivated_reason
+         FROM students WHERE id = ?`
+      )
+      .get(row.id) as
+      | {
+          password_hash: string | null;
+          pending_password_hash: string | null;
+          first_login_at: string | null;
+          is_active: number;
+          deactivated_reason: string;
+        }
+      | undefined;
+    if (refreshed) {
+      row.password_hash = refreshed.password_hash;
+      row.pending_password_hash = refreshed.pending_password_hash;
+      row.first_login_at = refreshed.first_login_at;
+      row.is_active = refreshed.is_active;
+      row.deactivated_reason = refreshed.deactivated_reason;
+    }
+  }
+
+  // Enforce password change deadline (inactive students can still log in to portal to view status & request reactivation)
   const newlyExpired = enforceExpiredPasswordDeadlinesWithSync(row.id, true);
   if (newlyExpired.length > 0) {
     row.is_active = 0;
     row.deactivated_reason = 'auto_password_expired';
-  }
-
-  if (row.is_active === 0) {
-    const msg =
-      row.deactivated_reason === 'auto_missed_card'
-        ? 'Akun siswa dinonaktifkan otomatis oleh sistem karena 3x tidak tap kartu RFID (kartu ketinggalan). Silakan hubungi admin untuk mengaktifkan kembali.'
-        : row.deactivated_reason === 'auto_password_expired'
-          ? 'Akun siswa dinonaktifkan otomatis oleh sistem karena belum melakukan penggantian password awal dalam batas waktu 2x24 jam. Silakan hubungi admin untuk mengaktifkan kembali.'
-          : 'Akun siswa Anda sedang dinonaktifkan oleh admin. Silakan hubungi admin untuk mengaktifkan kembali.';
-    res.status(403).json({ error: msg });
-    return;
   }
 
   const passwordValid = row.password_hash
@@ -503,7 +531,7 @@ apiRouter.post('/auth/student-login', async (req, res) => {
     if (row.pending_password_hash && verifyPassword(password, row.pending_password_hash)) {
       res.status(403).json({
         error:
-          'Password baru Anda masih menunggu verifikasi Admin (maksimal 1 hari kerja). Silakan login menggunakan password lama terlebih dahulu.',
+          'Password baru Anda masih menunggu verifikasi Admin (atau otomatis terverifikasi dalam 1x24 jam). Silakan login menggunakan password lama terlebih dahulu.',
       });
       return;
     }
@@ -513,8 +541,8 @@ apiRouter.post('/auth/student-login', async (req, res) => {
 
   resetRateLimit('student-login', rlKey);
 
-  // Record first login timestamp if still on default NISN password so 2x24h countdown starts
-  if (!row.password_hash && !row.pending_password_hash && !row.first_login_at) {
+  // Record first login timestamp if active and still on default NISN password so countdown starts
+  if (row.is_active === 1 && !row.password_hash && !row.pending_password_hash && !row.first_login_at) {
     const firstLoginIso = new Date().toISOString();
     db.prepare(
       'UPDATE students SET first_login_at = ?, synced_to_supabase = 0 WHERE id = ? AND first_login_at IS NULL'
@@ -730,13 +758,15 @@ apiRouter.get('/student/dashboard', requireStudent, async (req: AuthRequest, res
     .get() as
     | { school_name: string; check_in_limit: string; check_out_start: string; school_days: string }
     | undefined;
+  autoVerifyStudentRequestsWithSync(currentStudent.id, true);
   enforceExpiredPasswordDeadlinesWithSync(currentStudent.id, true);
 
   const pwPendingRow = db
     .prepare(
       `SELECT password_hash, pending_password_hash, pending_password_requested_at,
               first_login_at, is_active, COALESCE(deactivated_reason, '') AS deactivated_reason,
-              COALESCE(missed_card_count, 0) AS missed_card_count
+              COALESCE(missed_card_count, 0) AS missed_card_count,
+              reactivation_requested_at, COALESCE(reactivation_note, '') AS reactivation_note
        FROM students WHERE id = ?`
     )
     .get(currentStudent.id) as
@@ -748,24 +778,24 @@ apiRouter.get('/student/dashboard', requireStudent, async (req: AuthRequest, res
         is_active: number;
         deactivated_reason: string;
         missed_card_count: number;
+        reactivation_requested_at: string | null;
+        reactivation_note: string;
       }
     | undefined;
 
-  if (!pwPendingRow || pwPendingRow.is_active === 0) {
+  if (!pwPendingRow) {
     res.setHeader('Cache-Control', 'no-store');
-    res.status(403).json({
-      error:
-        pwPendingRow?.deactivated_reason === 'auto_password_expired'
-          ? 'Akun siswa dinonaktifkan otomatis karena belum mengganti password awal dalam 2x24 jam. Hubungi Admin untuk mengaktifkan kembali.'
-          : 'Akun siswa Anda sedang dinonaktifkan oleh admin.',
-      accountDeactivated: true,
-      deactivatedReason: pwPendingRow?.deactivated_reason || '',
-    });
+    res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
     return;
   }
 
-  // Ensure first_login_at is populated if student is on default password
-  if (!pwPendingRow.password_hash && !pwPendingRow.pending_password_hash && !pwPendingRow.first_login_at) {
+  // Ensure first_login_at is populated if active student is on default password
+  if (
+    pwPendingRow.is_active === 1 &&
+    !pwPendingRow.password_hash &&
+    !pwPendingRow.pending_password_hash &&
+    !pwPendingRow.first_login_at
+  ) {
     const firstIso = new Date().toISOString();
     db.prepare(
       'UPDATE students SET first_login_at = ?, synced_to_supabase = 0 WHERE id = ? AND first_login_at IS NULL'
@@ -799,6 +829,10 @@ apiRouter.get('/student/dashboard', requireStudent, async (req: AuthRequest, res
     settingsFp?.school_name || '',
     settingsFp?.check_in_limit || '',
     settingsFp?.check_out_start || '',
+    pwPendingRow.is_active,
+    pwPendingRow.deactivated_reason || '',
+    pwPendingRow.reactivation_requested_at || '',
+    pwPendingRow.reactivation_note || '',
     pwPendingRow.password_hash ? '1' : '0',
     pwPendingRow.pending_password_hash ? '1' : '0',
     pwPendingRow.pending_password_requested_at || '',
@@ -1060,16 +1094,38 @@ apiRouter.get('/student/dashboard', requireStudent, async (req: AuthRequest, res
       class_name: currentStudent.class_name || 'Belum Ada Kelas',
       gender: currentStudent.gender || 'L',
       rfid_uid: currentStudent.rfid_uid ?? null,
+      is_active: pwPendingRow.is_active === 1,
+      deactivated_reason: pwPendingRow.is_active === 1 ? '' : pwPendingRow.deactivated_reason || '',
+      deactivated_reason_label:
+        pwPendingRow.is_active === 1
+          ? ''
+          : formatDeactivatedReasonLabelServer(pwPendingRow.deactivated_reason || ''),
+      reactivation_requested_at:
+        pwPendingRow.is_active === 1 ? null : pwPendingRow.reactivation_requested_at ?? null,
+      reactivation_note:
+        pwPendingRow.is_active === 1 ? '' : pwPendingRow.reactivation_note || '',
+      reactivation_auto_verify_at:
+        pwPendingRow.is_active === 1
+          ? null
+          : computeAutoVerifyIso(pwPendingRow.reactivation_requested_at),
       missed_card_count: Number(pwPendingRow.missed_card_count ?? 0),
       pending_password_change: Boolean(pwPendingRow.pending_password_hash),
       pending_password_requested_at: pwPendingRow.pending_password_requested_at ?? null,
+      pending_password_auto_verify_at: pwPendingRow.pending_password_hash
+        ? computeAutoVerifyIso(pwPendingRow.pending_password_requested_at)
+        : null,
       password_change_required: !pwPendingRow.password_hash && !pwPendingRow.pending_password_hash,
       first_login_at: pwPendingRow.first_login_at ?? null,
       password_change_deadline_at:
-        !pwPendingRow.password_hash && !pwPendingRow.pending_password_hash && pwPendingRow.first_login_at
-          ? new Date(Date.parse(pwPendingRow.first_login_at) + STUDENT_PASSWORD_DEADLINE_MS).toISOString()
+        pwPendingRow.is_active === 1 &&
+        !pwPendingRow.password_hash &&
+        !pwPendingRow.pending_password_hash &&
+        pwPendingRow.first_login_at &&
+        getStudentPasswordDeadlineMs() > 0
+          ? new Date(Date.parse(pwPendingRow.first_login_at) + getStudentPasswordDeadlineMs()).toISOString()
           : null,
-      password_change_total_ms: STUDENT_PASSWORD_DEADLINE_MS,
+      password_change_total_ms: getStudentPasswordDeadlineMs(),
+      password_change_deadline_hours: getStudentPasswordDeadlineHours(),
     },
     period: {
       type: period,
@@ -1164,6 +1220,7 @@ apiRouter.put('/student/password', requireStudent, studentPasswordLimiter, async
     return;
   }
 
+  autoVerifyStudentRequestsWithSync(currentStudent.id, true);
   enforceExpiredPasswordDeadlinesWithSync(currentStudent.id, true);
 
   const row = db
@@ -1177,16 +1234,6 @@ apiRouter.put('/student/password', requireStudent, studentPasswordLimiter, async
     return;
   }
 
-  if (row.is_active === 0) {
-    res.status(403).json({
-      error:
-        row.deactivated_reason === 'auto_password_expired'
-          ? 'Akun siswa dinonaktifkan otomatis karena melewati batas waktu 2x24 jam penggantian password awal. Hubungi Admin.'
-          : 'Akun siswa Anda sedang dinonaktifkan oleh admin.',
-    });
-    return;
-  }
-
   const valid = row.password_hash
     ? verifyPassword(currentPassword, row.password_hash)
     : timingSafeStringMatch(currentPassword.trim(), row.nisn);
@@ -1196,10 +1243,10 @@ apiRouter.put('/student/password', requireStudent, studentPasswordLimiter, async
     return;
   }
 
-  const { date, time } = getJakartaDateTime();
-  const requestedAt = `${date} ${time}`;
+  const requestedAt = new Date().toISOString();
+  const autoVerifyAt = computeAutoVerifyIso(requestedAt);
 
-  // Store ONLY as hashed pending password until Admin verifies; active password_hash stays unchanged
+  // Store ONLY as hashed pending password until Admin verifies (or auto-verifies after 1x24 jam)
   db.prepare(
     'UPDATE students SET pending_password_hash = ?, pending_password_requested_at = ?, synced_to_supabase = 0 WHERE id = ?'
   ).run(hashPassword(newPassword), requestedAt, row.id);
@@ -1209,8 +1256,69 @@ apiRouter.put('/student/password', requireStudent, studentPasswordLimiter, async
   res.json({
     pending: true,
     requestedAt,
+    autoVerifyAt,
     message:
-      'Permintaan ganti password terkirim. Password baru akan diverifikasi oleh admin maksimal 1 hari kerja.',
+      'Permintaan ganti password terkirim. Menunggu verifikasi Admin, atau akan otomatis terverifikasi dalam 1x24 jam.',
+  });
+});
+
+apiRouter.post('/student/reactivation-request', requireStudent, async (req: AuthRequest, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const currentStudent = req.user!;
+  autoVerifyStudentRequestsWithSync(currentStudent.id, true);
+  enforceExpiredPasswordDeadlinesWithSync(currentStudent.id, true);
+
+  const row = db
+    .prepare(
+      `SELECT id, is_active, reactivation_requested_at, COALESCE(reactivation_note, '') AS reactivation_note
+       FROM students WHERE id = ?`
+    )
+    .get(currentStudent.id) as
+    | { id: number; is_active: number; reactivation_requested_at: string | null; reactivation_note: string }
+    | undefined;
+
+  if (!row) {
+    res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+    return;
+  }
+
+  if (row.is_active === 1) {
+    res.status(400).json({ error: 'Akun Anda sudah berstatus Aktif.' });
+    return;
+  }
+
+  if (row.reactivation_requested_at) {
+    res.json({
+      requested: true,
+      requestedAt: row.reactivation_requested_at,
+      autoVerifyAt: computeAutoVerifyIso(row.reactivation_requested_at),
+      note: row.reactivation_note,
+      message:
+        'Pengajuan pengaktifan akun Anda sudah tercatat. Menunggu verifikasi Admin atau otomatis aktif dalam 1x24 jam.',
+    });
+    return;
+  }
+
+  const cleanNote =
+    typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 240) : '';
+  const requestedAt = new Date().toISOString();
+  const autoVerifyAt = computeAutoVerifyIso(requestedAt);
+
+  db.prepare(
+    `UPDATE students
+     SET reactivation_requested_at = ?, reactivation_note = ?, synced_to_supabase = 0
+     WHERE id = ? AND is_active = 0`
+  ).run(requestedAt, cleanNote, row.id);
+
+  await syncStudentToSupabase(row.id).catch(() => {});
+
+  res.json({
+    requested: true,
+    requestedAt,
+    autoVerifyAt,
+    note: cleanNote,
+    message:
+      'Pengajuan pengaktifan akun berhasil dikirim. Menunggu verifikasi Admin, atau akan otomatis terverifikasi dan aktif dalam 1x24 jam.',
   });
 });
 
@@ -2030,6 +2138,7 @@ apiRouter.get('/students', requireAuth, async (req, res) => {
 apiRouter.get('/students/password-requests', requireAuth, requireAdmin, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   await syncFromSupabaseToLocal({ throttleMs: 12_000 }).catch(() => {});
+  autoVerifyStudentRequestsWithSync(undefined, true);
   const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
   const { page, limit, offset } = parsePagination(req, 5, 100);
 
@@ -2245,6 +2354,243 @@ apiRouter.post('/students/:id/password-verify', requireAuth, requireAdmin, async
     action: 'reject',
     id,
     message: `Permintaan ganti password ${student.full_name} ditolak. Password lama tetap berlaku.`,
+  });
+});
+
+apiRouter.get('/students/reactivation-requests', requireAuth, requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await syncFromSupabaseToLocal({ throttleMs: 12_000 }).catch(() => {});
+  autoVerifyStudentRequestsWithSync(undefined, true);
+
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const { page, limit } = parsePagination(req, 5, 100);
+
+  const totalPendingRow = db
+    .prepare(
+      'SELECT COUNT(*) AS cnt FROM students WHERE is_active = 0 AND reactivation_requested_at IS NOT NULL'
+    )
+    .get() as { cnt: number };
+  const totalPending = Number(totalPendingRow.cnt || 0);
+
+  let whereClause = 'WHERE s.is_active = 0 AND s.reactivation_requested_at IS NOT NULL';
+  const params: Array<string | number> = [];
+  if (search) {
+    whereClause +=
+      " AND (LOWER(s.full_name) LIKE ? OR LOWER(s.nisn) LIKE ? OR LOWER(COALESCE(s.username, '')) LIKE ? OR LOWER(COALESCE(c.class_name, '')) LIKE ?)";
+    const pat = `%${search}%`;
+    params.push(pat, pat, pat, pat);
+  }
+
+  const filteredCountRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.class_id
+       ${whereClause}`
+    )
+    .get(...params) as { cnt: number };
+  const filteredTotal = Number(filteredCountRow.cnt || 0);
+
+  const pagination = buildPaginationMeta(page, limit, filteredTotal);
+  const safeOffset = (pagination.page - 1) * pagination.limit;
+
+  const rows = db
+    .prepare(
+      `SELECT s.id, s.nisn, COALESCE(NULLIF(s.username, ''), s.nisn) AS username, s.full_name,
+              COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name,
+              COALESCE(s.deactivated_reason, '') AS deactivated_reason,
+              COALESCE(s.reactivation_requested_at, '') AS reactivation_requested_at,
+              COALESCE(s.reactivation_note, '') AS reactivation_note
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.class_id
+       ${whereClause}
+       ORDER BY s.reactivation_requested_at ASC, s.full_name ASC
+       LIMIT ? OFFSET ?`
+    )
+    .all(...params, pagination.limit, safeOffset) as Array<{
+    id: number;
+    nisn: string;
+    username: string;
+    full_name: string;
+    class_name: string;
+    deactivated_reason: string;
+    reactivation_requested_at: string;
+    reactivation_note: string;
+  }>;
+
+  const requests = rows.map((r) => ({
+    ...r,
+    deactivated_reason_label: formatDeactivatedReasonLabelServer(r.deactivated_reason),
+    auto_verify_at: computeAutoVerifyIso(r.reactivation_requested_at),
+  }));
+
+  res.json({
+    requests,
+    totalPending,
+    pagination,
+  });
+});
+
+apiRouter.post('/students/reactivation-verify-bulk', requireAuth, requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const mode = req.body?.mode === 'all' ? 'all' : 'selected';
+  const action = req.body?.action === 'reject' ? 'reject' : 'approve';
+  const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+
+  let targetIds: number[] = [];
+  if (mode === 'all') {
+    const rows = db
+      .prepare('SELECT id FROM students WHERE is_active = 0 AND reactivation_requested_at IS NOT NULL')
+      .all() as Array<{ id: number }>;
+    targetIds = rows.map((r) => r.id);
+  } else {
+    targetIds = Array.from(
+      new Set<number>(
+        rawIds.map((v: unknown) => Number(v)).filter((n: number) => Number.isInteger(n) && n > 0)
+      )
+    );
+    if (targetIds.length === 0) {
+      res.status(400).json({ error: 'Pilih minimal 1 siswa untuk diproses.' });
+      return;
+    }
+    if (targetIds.length > 1000) {
+      res.status(400).json({ error: 'Maksimal 1000 siswa per satu kali proses masal.' });
+      return;
+    }
+  }
+
+  if (targetIds.length === 0) {
+    res.json({
+      processedCount: 0,
+      action,
+      message: 'Tidak ada pengajuan pengaktifan akun siswa yang menunggu verifikasi.',
+    });
+    return;
+  }
+
+  let processedCount = 0;
+  const CHUNK = 400;
+
+  db.exec('BEGIN TRANSACTION');
+  try {
+    for (let i = 0; i < targetIds.length; i += CHUNK) {
+      const batch = targetIds.slice(i, i + CHUNK);
+      const placeholders = batch.map(() => '?').join(',');
+      if (action === 'approve') {
+        const info = db
+          .prepare(
+            `UPDATE students
+             SET is_active = 1,
+                 missed_card_count = 0,
+                 deactivated_reason = '',
+                 first_login_at = CASE WHEN password_hash IS NULL THEN NULL ELSE first_login_at END,
+                 reactivation_requested_at = NULL,
+                 reactivation_note = '',
+                 synced_to_supabase = 0
+             WHERE id IN (${placeholders}) AND is_active = 0 AND reactivation_requested_at IS NOT NULL`
+          )
+          .run(...batch);
+        processedCount += Number(info.changes || 0);
+      } else {
+        const info = db
+          .prepare(
+            `UPDATE students
+             SET reactivation_requested_at = NULL,
+                 reactivation_note = '',
+                 synced_to_supabase = 0
+             WHERE id IN (${placeholders}) AND is_active = 0 AND reactivation_requested_at IS NOT NULL`
+          )
+          .run(...batch);
+        processedCount += Number(info.changes || 0);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    console.error('Bulk reactivation verify failed:', err);
+    res.status(500).json({ error: 'Gagal memproses verifikasi pengaktifan akun secara masal.' });
+    return;
+  }
+
+  if (processedCount > 0) {
+    await pushPendingLocalChangesToSupabase().catch(() => {});
+  }
+
+  res.json({
+    processedCount,
+    action,
+    message:
+      action === 'approve'
+        ? `${processedCount} akun siswa berhasil diverifikasi dan diaktifkan kembali.`
+        : `${processedCount} pengajuan pengaktifan akun siswa ditolak.`,
+  });
+});
+
+apiRouter.post('/students/:id/reactivation-verify', requireAuth, requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const id = Number(req.params.id);
+  const action = req.body?.action === 'reject' ? 'reject' : 'approve';
+
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID siswa tidak valid.' });
+    return;
+  }
+
+  const student = db
+    .prepare('SELECT id, full_name, is_active, reactivation_requested_at FROM students WHERE id = ?')
+    .get(id) as
+    | { id: number; full_name: string; is_active: number; reactivation_requested_at: string | null }
+    | undefined;
+
+  if (!student) {
+    res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+    return;
+  }
+
+  if (student.is_active === 1 || !student.reactivation_requested_at) {
+    res.status(400).json({ error: 'Tidak ada pengajuan pengaktifan akun yang menunggu verifikasi.' });
+    return;
+  }
+
+  if (action === 'approve') {
+    db.prepare(
+      `UPDATE students
+       SET is_active = 1,
+           missed_card_count = 0,
+           deactivated_reason = '',
+           first_login_at = CASE WHEN password_hash IS NULL THEN NULL ELSE first_login_at END,
+           reactivation_requested_at = NULL,
+           reactivation_note = '',
+           synced_to_supabase = 0
+       WHERE id = ?`
+    ).run(id);
+
+    await syncStudentToSupabase(id).catch(() => {});
+
+    res.json({
+      verified: true,
+      action: 'approve',
+      id,
+      message: `Akun ${student.full_name} berhasil diverifikasi dan diaktifkan kembali.`,
+    });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE students
+     SET reactivation_requested_at = NULL,
+         reactivation_note = '',
+         synced_to_supabase = 0
+     WHERE id = ?`
+  ).run(id);
+
+  await syncStudentToSupabase(id).catch(() => {});
+
+  res.json({
+    verified: false,
+    action: 'reject',
+    id,
+    message: `Pengajuan pengaktifan akun ${student.full_name} ditolak. Akun tetap berstatus Nonaktif.`,
   });
 });
 
@@ -2728,6 +3074,8 @@ apiRouter.put('/students/:id', requireAuth, requireAdmin, async (req: AuthReques
                missed_card_count = 0,
                deactivated_reason = '',
                first_login_at = CASE WHEN password_hash IS NULL THEN NULL ELSE first_login_at END,
+               reactivation_requested_at = NULL,
+               reactivation_note = '',
                synced_to_supabase = 0
            WHERE id = ?`
         ).run(id);
@@ -2828,6 +3176,8 @@ apiRouter.patch('/students/:id/status', requireAuth, requireAdmin, async (req, r
                  missed_card_count = 0,
                  deactivated_reason = '',
                  first_login_at = CASE WHEN password_hash IS NULL THEN NULL ELSE first_login_at END,
+                 reactivation_requested_at = NULL,
+                 reactivation_note = '',
                  synced_to_supabase = 0
              WHERE id = ?`
           )
@@ -2861,6 +3211,132 @@ apiRouter.patch('/students/:id/status', requireAuth, requireAdmin, async (req, r
     is_active: Number(row?.is_active ?? nextActive) === 1,
     missed_card_count: Number(row?.missed_card_count ?? 0),
     deactivated_reason: row?.deactivated_reason ?? '',
+  });
+});
+
+apiRouter.get('/students/bulk-status-targets', requireAuth, requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const scope = req.query.scope === 'class' ? 'class' : 'all';
+  const classIdRaw = Number(req.query.class_id);
+  const targetActive = req.query.target_active !== 'false';
+
+  let scopeLabel = 'Semua Siswa';
+  let rows: Array<{ id: number; full_name: string; class_name: string; is_active: number }> = [];
+
+  if (scope === 'class' && Number.isInteger(classIdRaw) && classIdRaw > 0) {
+    const cls = db
+      .prepare('SELECT id, class_name FROM classes WHERE id = ?')
+      .get(classIdRaw) as { id: number; class_name: string } | undefined;
+    if (!cls) {
+      res.status(404).json({ error: 'Kelas yang dipilih tidak ditemukan.' });
+      return;
+    }
+    scopeLabel = `Kelas ${cls.class_name}`;
+    rows = db
+      .prepare(
+        `SELECT s.id, s.full_name, COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name, s.is_active
+         FROM students s
+         LEFT JOIN classes c ON c.id = s.class_id
+         WHERE s.class_id = ?
+         ORDER BY s.full_name ASC`
+      )
+      .all(classIdRaw) as Array<{ id: number; full_name: string; class_name: string; is_active: number }>;
+  } else {
+    rows = db
+      .prepare(
+        `SELECT s.id, s.full_name, COALESCE(c.class_name, 'Belum Ada Kelas') AS class_name, s.is_active
+         FROM students s
+         LEFT JOIN classes c ON c.id = s.class_id
+         ORDER BY c.class_name ASC, s.full_name ASC`
+      )
+      .all() as Array<{ id: number; full_name: string; class_name: string; is_active: number }>;
+  }
+
+  const targetFlag = targetActive ? 1 : 0;
+  const matching = rows.filter((r) => Number(r.is_active) !== targetFlag);
+
+  res.json({
+    scope,
+    scopeLabel,
+    totalInScope: rows.length,
+    matchingCount: matching.length,
+    alreadyTargetCount: rows.length - matching.length,
+    ids: matching.map((r) => r.id),
+    sampleNames: matching.slice(0, 5).map((r) => `${r.full_name} (${r.class_name})`),
+  });
+});
+
+apiRouter.post('/students/bulk-status', requireAuth, requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (typeof req.body?.is_active !== 'boolean') {
+    res.status(400).json({ error: 'Status aktif/nonaktif (boolean) wajib dipilih.' });
+    return;
+  }
+
+  const rawIds: unknown[] = Array.isArray(req.body?.ids) ? req.body.ids : [];
+  const ids: number[] = Array.from(
+    new Set<number>(
+      rawIds
+        .map((v) => Number(v))
+        .filter((v): v is number => Number.isInteger(v) && v > 0)
+    )
+  ).slice(0, 200);
+
+  if (ids.length === 0) {
+    res.status(400).json({ error: 'Pilih minimal 1 data siswa untuk diperbarui.' });
+    return;
+  }
+
+  const nextActive = req.body.is_active;
+  const cleanReason =
+    typeof req.body?.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim().slice(0, 200)
+      : 'manual_admin';
+
+  const stmt = nextActive
+    ? db.prepare(
+        `UPDATE students
+         SET is_active = 1,
+             missed_card_count = 0,
+             deactivated_reason = '',
+             first_login_at = CASE WHEN password_hash IS NULL THEN NULL ELSE first_login_at END,
+             reactivation_requested_at = NULL,
+             reactivation_note = '',
+             synced_to_supabase = 0
+         WHERE id = ?`
+      )
+    : db.prepare(
+        `UPDATE students
+         SET is_active = 0,
+             deactivated_reason = ?,
+             synced_to_supabase = 0
+         WHERE id = ?`
+      );
+
+  let updated = 0;
+  db.exec('BEGIN TRANSACTION');
+  try {
+    for (const id of ids) {
+      const info = nextActive ? stmt.run(id) : stmt.run(cleanReason, id);
+      if (Number(info.changes) > 0) updated++;
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Gagal memperbarui status siswa masal.',
+    });
+    return;
+  }
+
+  await Promise.allSettled(ids.map((id) => syncStudentToSupabase(id)));
+
+  res.json({
+    updated,
+    is_active: nextActive,
+    message: nextActive
+      ? `${updated} siswa berhasil diaktifkan.`
+      : `${updated} siswa berhasil dinonaktifkan.`,
   });
 });
 
@@ -4126,7 +4602,7 @@ apiRouter.get('/settings', requireAuth, async (req: AuthRequest, res) => {
   await syncFromSupabaseToLocal({ throttleMs: 12_000 }).catch(() => {});
   const settings = db
     .prepare(
-      'SELECT school_name, school_address, created_by, check_in_limit, check_out_start, student_idle_timeout_minutes FROM settings WHERE id = 1'
+      'SELECT school_name, school_address, created_by, check_in_limit, check_out_start, student_idle_timeout_minutes, password_change_deadline_hours FROM settings WHERE id = 1'
     )
     .get() as {
     school_name: string;
@@ -4135,6 +4611,7 @@ apiRouter.get('/settings', requireAuth, async (req: AuthRequest, res) => {
     check_in_limit: string;
     check_out_start: string;
     student_idle_timeout_minutes: number;
+    password_change_deadline_hours: number;
   };
   const schoolDays = getSchoolDays();
   const holidays = db
@@ -4157,9 +4634,16 @@ apiRouter.get('/settings', requireAuth, async (req: AuthRequest, res) => {
 
 apiRouter.put('/settings', requireAuth, requireAdmin, async (req, res) => {
   const existing = db
-    .prepare('SELECT school_address, created_by, student_idle_timeout_minutes FROM settings WHERE id = 1')
+    .prepare(
+      'SELECT school_address, created_by, student_idle_timeout_minutes, password_change_deadline_hours FROM settings WHERE id = 1'
+    )
     .get() as
-    | { school_address?: string; created_by?: string; student_idle_timeout_minutes?: number }
+    | {
+        school_address?: string;
+        created_by?: string;
+        student_idle_timeout_minutes?: number;
+        password_change_deadline_hours?: number;
+      }
     | undefined;
 
   const schoolName = typeof req.body?.school_name === 'string' ? req.body.school_name.trim() : '';
@@ -4185,6 +4669,15 @@ apiRouter.put('/settings', requireAuth, requireAdmin, async (req, res) => {
       : typeof existing?.student_idle_timeout_minutes === 'number'
         ? existing.student_idle_timeout_minutes
         : 15;
+  const rawPwDeadline = req.body?.password_change_deadline_hours;
+  const passwordChangeDeadlineHours =
+    typeof rawPwDeadline === 'number' && Number.isFinite(rawPwDeadline)
+      ? rawPwDeadline <= 0
+        ? 0
+        : Math.min(720, Math.max(1, Math.round(rawPwDeadline)))
+      : typeof existing?.password_change_deadline_hours === 'number'
+        ? existing.password_change_deadline_hours
+        : 48;
 
   const timePattern = /^\d{2}:\d{2}$/;
   if (!schoolName || !timePattern.test(checkInLimit) || !timePattern.test(checkOutStart)) {
@@ -4197,7 +4690,7 @@ apiRouter.put('/settings', requireAuth, requireAdmin, async (req, res) => {
   }
 
   db.prepare(
-    'UPDATE settings SET school_name = ?, school_address = ?, created_by = ?, check_in_limit = ?, check_out_start = ?, school_days = ?, student_idle_timeout_minutes = ?, synced_to_supabase = 0 WHERE id = 1'
+    'UPDATE settings SET school_name = ?, school_address = ?, created_by = ?, check_in_limit = ?, check_out_start = ?, school_days = ?, student_idle_timeout_minutes = ?, password_change_deadline_hours = ?, synced_to_supabase = 0 WHERE id = 1'
   ).run(
     schoolName,
     schoolAddress,
@@ -4205,7 +4698,8 @@ apiRouter.put('/settings', requireAuth, requireAdmin, async (req, res) => {
     checkInLimit,
     checkOutStart,
     JSON.stringify(rawSchoolDays),
-    studentIdleTimeoutMinutes
+    studentIdleTimeoutMinutes,
+    passwordChangeDeadlineHours
   );
 
   invalidateScheduleCache();
@@ -4219,6 +4713,7 @@ apiRouter.put('/settings', requireAuth, requireAdmin, async (req, res) => {
     check_out_start: checkOutStart,
     school_days: rawSchoolDays,
     student_idle_timeout_minutes: studentIdleTimeoutMinutes,
+    password_change_deadline_hours: passwordChangeDeadlineHours,
   });
 });
 

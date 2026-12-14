@@ -125,7 +125,8 @@ export function touchStudentDashboardCache(
 export function updateCachedStudentPendingPassword(
   studentId: number,
   requestedAt: string,
-  rfidUid?: string | null
+  rfidUid?: string | null,
+  autoVerifyAt?: string | null
 ): void {
   if (inMemoryStudentProfile && inMemoryStudentProfile.id === studentId && rfidUid !== undefined) {
     inMemoryStudentProfile = {
@@ -144,7 +145,30 @@ export function updateCachedStudentPendingPassword(
         ...(rfidUid !== undefined ? { rfid_uid: rfidUid } : {}),
         pending_password_change: true,
         pending_password_requested_at: requestedAt,
+        ...(autoVerifyAt !== undefined ? { pending_password_auto_verify_at: autoVerifyAt } : {}),
         password_change_required: false,
+      },
+    });
+  }
+}
+
+export function updateCachedStudentReactivation(
+  studentId: number,
+  requestedAt: string,
+  autoVerifyAt: string | null,
+  note: string
+): void {
+  const periods: StudentPeriodType[] = ['daily', 'weekly', 'monthly'];
+  for (const period of periods) {
+    const existing = readStudentDashboardCache(studentId, period);
+    if (!existing) continue;
+    writeStudentDashboardCache(studentId, period, '', {
+      ...existing.data,
+      student: {
+        ...existing.data.student,
+        reactivation_requested_at: requestedAt,
+        reactivation_auto_verify_at: autoVerifyAt,
+        reactivation_note: note,
       },
     });
   }
